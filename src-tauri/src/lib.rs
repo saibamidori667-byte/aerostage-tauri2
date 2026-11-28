@@ -36,11 +36,15 @@ async fn analyze_media_file(app: AppHandle, file_path: String) -> Result<Analysi
     }
 
     let app_clone = app.clone();
-    let model_path = app
-        .path()
-        .resource_dir()
-        .map_err(|e| e.to_string())?
-        .join("resources/models/htdemucs_6s.onnx");
+    let cached_model = cache_root.join("htdemucs_6s.onnx");
+    let model_path = if cached_model.exists() {
+        cached_model
+    } else {
+        app.path()
+            .resource_dir()
+            .map_err(|e| e.to_string())?
+            .join("resources/models/htdemucs_6s.onnx")
+    };
 
     // Run heavy audio decode + ONNX stem separation + transcription on blocking worker thread
     tauri::async_runtime::spawn_blocking(move || -> Result<AnalysisResult, String> {
