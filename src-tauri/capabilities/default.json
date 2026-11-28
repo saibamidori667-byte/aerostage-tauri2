@@ -1,3 +1,4 @@
+
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
@@ -7,6 +8,9 @@
     "core:default",
     "dialog:allow-open",
     "fs:allow-read-file",
+    "fs:allow-exists",
+    "fs:allow-copy-file",
+    "fs:allow-resource-read-recursive",
     "fs:allow-appcache-read-recursive",
     "fs:allow-appcache-write-recursive"
   ]
