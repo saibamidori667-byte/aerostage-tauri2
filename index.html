@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>AeroStage 3D — 本地多乐器可视化钢琴演奏台</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
@@ -56,6 +56,20 @@
     .sr-file-input {
       position: fixed; width: 1px; height: 1px; padding: 0; margin: -1px;
       overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+    }
+    @media (max-width: 768px) {
+  header.fixed {
+    top: max(calc(env(safe-area-inset-top) + 8px), 44px) !important;
+  }
+  footer.fixed {
+    bottom: max(calc(env(safe-area-inset-bottom) + 10px), 16px) !important;
+  }
+  #daw-2d-view {
+    padding-top: max(calc(env(safe-area-inset-top) + 106px), 146px) !important;
+  }
+  #toast-box {
+    top: max(calc(env(safe-area-inset-top) + 96px), 134px) !important;
+  }
     }
   </style>
 </head>
@@ -1869,7 +1883,16 @@
         analyzeTitle.textContent = 'Rust 原生 6 轨 AI 分离中（中负载温控）';
         analyzeBar.style.width = '5%';
 
-        const res = await window.__TAURI__.core.invoke('analyze_media_file', { filePath: selected });
+        let targetPath = selected;
+        if (typeof selected === 'string' && selected.startsWith('content://')) {
+          analyzeDesc.textContent = '正在读取安卓媒体文件到本地缓存...';
+          const bytes = await window.__TAURI__.fs.readFile(selected);
+          await window.__TAURI__.fs.writeFile('import_tmp.media', bytes, {
+            baseDir: window.__TAURI__.path.BaseDirectory.AppCache
+          });
+          targetPath = '__APPCACHE__/import_tmp.media';
+        }
+        const res = await window.__TAURI__.core.invoke('analyze_media_file', { filePath: targetPath });
         state.playing = false;
         stopExternalAudio();
         state.duration = res.duration;
