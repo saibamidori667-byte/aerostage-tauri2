@@ -22,7 +22,13 @@ pub fn decode_media_to_44100_stereo(path: &Path) -> Result<DecodedStereoAudio> {
 
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-        hint.with_extension(ext);
+        let lower = ext.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "mp4" | "m4a" | "mov" | "mp3" | "wav" | "flac" | "ogg" | "webm" | "mkv" | "aac"
+        ) {
+            hint.with_extension(&lower);
+        }
     }
 
     let probed = symphonia::default::get_probe().format(
@@ -36,7 +42,7 @@ pub fn decode_media_to_44100_stereo(path: &Path) -> Result<DecodedStereoAudio> {
     let track = format
         .tracks()
         .iter()
-        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL && t.codec_params.channels.is_some())
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| anyhow!("未在媒体文件中找到可解码的音频轨道"))?;
 
     let track_id = track.id;
