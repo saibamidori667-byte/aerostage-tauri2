@@ -36,14 +36,13 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK 27 & Build Tools
+      - name: Configure pre-installed Android SDK & NDK
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> "$GITHUB_ENV"
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK="${ANDROID_NDK_LATEST_HOME:-$(ls -d "$SDK"/ndk/* | sort -V | tail -n 1)}"
+          echo "NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "Using SDK=$SDK NDK=$NDK"
 
       - name: Install frontend dependencies & download htdemucs_6s.onnx
         run: |
@@ -60,14 +59,15 @@ jobs:
       - name: Sign Release APK for direct Android installation
         run: |
           mkdir -p release-apk
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
           UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*release-unsigned.apk" | head -n 1)
           if [ -n "$UNSIGNED_APK" ]; then
             keytool -genkey -v -keystore /tmp/aerostage.keystore -alias aerostage \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -storepass aerostage123 -keypass aerostage123 \
               -dname "CN=AeroStage3D, OU=Dev, O=AeroStage, L=Local, ST=Local, C=CN"
-            "$ANDROID_HOME/build-tools/34.0.0/zipalign" -v -p 4 "$UNSIGNED_APK" /tmp/aligned.apk
-            "$ANDROID_HOME/build-tools/34.0.0/apksigner" sign \
+            "$BUILD_TOOLS/zipalign" -v -p 4 "$UNSIGNED_APK" /tmp/aligned.apk
+            "$BUILD_TOOLS/apksigner" sign \
               --ks /tmp/aerostage.keystore --ks-pass pass:aerostage123 --key-pass pass:aerostage123 \
               --out release-apk/AeroStage3D-arm64-signed.apk /tmp/aligned.apk
           else
