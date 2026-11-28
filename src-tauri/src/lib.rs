@@ -18,8 +18,12 @@ struct ProgressPayload {
 
 #[tauri::command]
 async fn analyze_media_file(app: AppHandle, file_path: String) -> Result<AnalysisResult, String> {
-    let path = PathBuf::from(&file_path);
     let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let path = if let Some(rel) = file_path.strip_prefix("__APPCACHE__/") {
+        cache_root.join(rel)
+    } else {
+        PathBuf::from(&file_path)
+    };
     let song_hash = compute_fast_file_hash(&path).map_err(|e| e.to_string())?;
 
     // 1. Instant 0-CPU playback if already analyzed before!
