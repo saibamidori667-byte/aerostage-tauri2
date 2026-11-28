@@ -1,5 +1,4 @@
-use anyhow::Result;
-use ndarray::Array3;
+use anyhow::{anyhow, Result};
 use ort::session::{builder::GraphOptimizationLevel, Session};
 use ort::value::Tensor;
 use std::path::Path;
@@ -9,10 +8,6 @@ use std::time::Duration;
 use crate::audio_decode::{write_stereo_wav, DecodedStereoAudio};
 use crate::cache::StemPaths;
 
-/// Mobile Medium-Load Thermal Profile:
-/// - 7.8s chunking (343,980 samples @ 44.1kHz, standard htdemucs segment) with 15% overlap-add
-/// - Caps CPU intra-op threads to half of available cores (max 4 on mobile) so SoC never hits thermal wall
-/// - Inserts a tiny 45ms thermal breather between chunks on mobile so skin temperature stays comfortable
 #[derive(Debug, Clone, Copy)]
 pub struct ThermalProfile {
     pub max_threads: usize,
@@ -33,7 +28,6 @@ impl ThermalProfile {
 }
 
 pub struct SeparatedStems {
-    // 6 stems in htdemucs_6s canonical order: drums, bass, other, vocals, guitar, piano
     pub drums: Vec<f32>,
     pub bass: Vec<f32>,
     pub other: Vec<f32>,
@@ -43,7 +37,6 @@ pub struct SeparatedStems {
     pub paths: StemPaths,
 }
 
-/// Runs htdemucs_6s.onnx in 7.8s sliding chunks with overlap-add and hardware acceleration (CoreML / NNAPI / DirectML)
 pub fn separate_with_htdemucs_6s<F>(
     model_path: &Path,
     audio: &DecodedStereoAudio,
@@ -56,22 +49,24 @@ where
 {
     on_progress(0.10, "正在初始化本地 ONNX 硬件加速引擎（中负载温控模式）...");
 
-    let mut session = Session::builder()?
-        .with_optimization_level(GraphOptimizationLevel::Level3)?
-        .with_intra_threads(profile.max_threads)?
-        .commit_from_file(model_path)?;
+    let mut session = Session::builder()
+        .map_err(|e| anyhow!("{e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| anyhow!("{e}"))?
+        .with_intra_threads(profile.max_threads)
+        .map_err(|e| anyhow!("{e}"))?
+        .commit_from_file(model_path)
+        .map_err(|e| anyhow!("{e}"))?;
 
     let total = audio.left.len();
-    let seg_len: usize = 343_980; // 7.8 seconds @ 44.1 kHz
+    let seg_len: usize = 343_980;
     let overlap = ((seg_len as f32) * profile.overlap_ratio) as usize;
     let hop = seg_len - overlap;
 
-    // 6 stems x 2 channels
     let mut out_l = vec![vec![0.0f32; total]; 6];
     let mut out_r = vec![vec![0.0f32; total]; 6];
     let mut weight = vec![0.0f32; total];
 
-    // Linear crossfade window for seamless chunk stitching
     let mut win = vec![1.0f32; seg_len];
     for i in 0..overlap {
         let ramp = i as f32 / overlap as f32;
@@ -84,16 +79,20 @@ where
         let end = (start + seg_len).min(total);
         let len = end - start;
 
-        let mut input = Array3::<f32>::zeros((1, 2, seg_len));
+        let mut input_vec = vec![0.0f32; 2 * seg_len];
         for i in 0..len {
-            input[[0, 0, i]] = audio.left[start + i];
-            input[[0, 1, i]] = audio.right[start + i];
+            input_vec[i] = audio.left[start + i];
+            input_vec[seg_len + i] = audio.right[start + i];
         }
 
-        let input_tensor = Tensor::from_array(input)?;
-        let outputs = session.run(ort::inputs![input_tensor])?;
-        // Expected shape: [1, 6, 2, seg_len] -> (drums, bass, other, vocals, guitar, piano)
-        let (_shape, flat) = outputs[0].try_extract_tensor::<f32>()?;
+        let input_tensor = Tensor::from_array(([1usize, 2, seg_len], input_vec))
+            .map_err(|e| anyhow!("{e}"))?;
+        let outputs = session
+            .run(ort::inputs![input_tensor])
+            .map_err(|e| anyhow!("{e}"))?;
+        let (_shape, flat) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| anyhow!("{e}"))?;
 
         for stem_idx in 0..6 {
             let base_l = (stem_idx * 2) * seg_len;
@@ -119,7 +118,6 @@ where
         }
     }
 
-    // Normalize overlap-add weights & write 6 independent WAV stems to local cache
     for stem_idx in 0..6 {
         for i in 0..total {
             let w = weight[i].max(1e-6);
@@ -136,7 +134,6 @@ where
         path_strings.push(wav_path.to_string_lossy().to_string());
     }
 
-    // Return mono mixes for fast downstream transcription
     let to_mono = |l: &[f32], r: &[f32]| -> Vec<f32> {
         l.iter().zip(r.iter()).map(|(a, b)| (a + b) * 0.5).collect()
     };
