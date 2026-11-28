@@ -75,6 +75,10 @@ jobs:
             npx tauri android init --ci
           fi
           npx tauri android build --apk --target aarch64
+          curl -fSL "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.20.0/onnxruntime-android-1.20.0.aar" -o /tmp/ort-android.aar
+          mkdir -p src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
+          unzip -j -o /tmp/ort-android.aar "jni/arm64-v8a/libonnxruntime.so" -d src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/
+          rm -f /tmp/ort-android.aar
 
       - name: Sign Release APK for direct Android installation
         run: |
