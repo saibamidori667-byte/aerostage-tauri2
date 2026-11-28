@@ -49,8 +49,28 @@ jobs:
           npm install
           python3 scripts/prepare_models.py
 
-      - name: Initialize & Build Tauri 2.0 Android Release APK (arm64-v8a)
+      - name: Generate App Icon & Build Tauri 2.0 Android Release APK (arm64-v8a)
         run: |
+          mkdir -p src-tauri/icons
+          python3 - << 'PY'
+          import struct, zlib
+          w, h = 512, 512
+          rows = []
+          for y in range(h):
+              row = bytearray([0])
+              for x in range(w):
+                  r = int(20 + 180 * (x / w))
+                  g = int(120 + 110 * (1 - y / h))
+                  b = int(220)
+                  row.extend((r, g, b, 255))
+              rows.append(bytes(row))
+          raw = b''.join(rows)
+          def chunk(t, d):
+              return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+          png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(raw, 6)) + chunk(b'IEND', b'')
+          open('src-tauri/icons/icon.png', 'wb').write(png)
+          PY
+          npx tauri icon src-tauri/icons/icon.png
           if [ ! -d "src-tauri/gen/android" ]; then
             npx tauri android init --ci
           fi
