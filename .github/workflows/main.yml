@@ -1,0 +1,83 @@
+name: Build Android APK (AeroStage 3D)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Rust & Android aarch64 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Setup Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK 27 & Build Tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - name: Install frontend dependencies & download htdemucs_6s.onnx
+        run: |
+          npm install
+          python3 scripts/prepare_models.py
+
+      - name: Initialize & Build Tauri 2.0 Android Release APK (arm64-v8a)
+        run: |
+          if [ ! -d "src-tauri/gen/android" ]; then
+            npx tauri android init --ci
+          fi
+          npx tauri android build --apk --target aarch64
+
+      - name: Sign Release APK for direct Android installation
+        run: |
+          mkdir -p release-apk
+          UNSIGNED_APK=$(find src-tauri/gen/android/app/build/outputs/apk -name "*release-unsigned.apk" | head -n 1)
+          if [ -n "$UNSIGNED_APK" ]; then
+            keytool -genkey -v -keystore /tmp/aerostage.keystore -alias aerostage \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass aerostage123 -keypass aerostage123 \
+              -dname "CN=AeroStage3D, OU=Dev, O=AeroStage, L=Local, ST=Local, C=CN"
+            "$ANDROID_HOME/build-tools/34.0.0/zipalign" -v -p 4 "$UNSIGNED_APK" /tmp/aligned.apk
+            "$ANDROID_HOME/build-tools/34.0.0/apksigner" sign \
+              --ks /tmp/aerostage.keystore --ks-pass pass:aerostage123 --key-pass pass:aerostage123 \
+              --out release-apk/AeroStage3D-arm64-signed.apk /tmp/aligned.apk
+          else
+            find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" -exec cp -v {} release-apk/ \;
+          fi
+          ls -lh release-apk/
+
+      - name: Upload Signed Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AeroStage3D-Android-APK
+          path: release-apk/*.apk
+          retention-days: 30
