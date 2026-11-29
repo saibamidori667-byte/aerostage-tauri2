@@ -112,6 +112,10 @@ pub fn find_ort_dylib(search_dirs: &[PathBuf]) -> Option<PathBuf> {
         if sub.exists() {
             return Some(sub);
         }
+        let res_sub = dir.join("resources").join("ort").join(lib_name);
+        if res_sub.exists() {
+            return Some(res_sub);
+        }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {

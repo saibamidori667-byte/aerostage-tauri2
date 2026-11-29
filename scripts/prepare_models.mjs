@@ -76,10 +76,10 @@ if (fetchWinOrt && process.platform === 'win32') {
     const tmpZip = path.join(ortDir, 'ort_dml_1.22.1.zip');
     const tmpExtract = path.join(ortDir, '_extract');
     curlDownload(ORT_DML_NUPKG_URL, tmpZip);
-    execFileSync('powershell.exe', [
-      '-NoProfile', '-Command',
-      `Expand-Archive -Path '${tmpZip}' -DestinationPath '${tmpExtract}' -Force`
-    ], { stdio: 'inherit' });
+    fs.rmSync(tmpExtract, { recursive: true, force: true });
+    fs.mkdirSync(tmpExtract, { recursive: true });
+    // Use native Windows bsdtar (tar.exe) to avoid PowerShell 5.1 / 7 Expand-Archive module conflicts on CI
+    execFileSync('tar.exe', ['-xf', tmpZip, '-C', tmpExtract], { stdio: 'inherit' });
     const nativeDir = path.join(tmpExtract, 'runtimes', 'win-x64', 'native');
     for (const file of fs.readdirSync(nativeDir)) {
       if (file.endsWith('.dll')) {
