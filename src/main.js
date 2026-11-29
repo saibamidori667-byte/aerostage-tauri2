@@ -7,12 +7,14 @@ import {
   buildDemoSong,
   createEmptyNotes,
   detectChordAtTime,
-  formatTime
+  formatTime,
+  midiToName
 } from './instruments.js';
 import { parseMidiFile, exportSongToMidiBytes } from './midi.js';
 import { AudioEngine, analyzeAudioBufferLocal } from './audioEngine.js';
 import { Stage3D } from './stage3d.js';
 import { Daw2DView } from './daw2d.js';
+import { RipxRibbonView } from './ripxView.js';
 
 // =============================================================================
 // 1. APPLICATION STATE
@@ -39,13 +41,14 @@ const DEMO_SONGS = [
 ];
 
 const state = {
-  viewMode: '3d', // '3d' | '2d'
+  viewMode: '3d', // '3d' | '2d' | 'ripx'
   playing: false,
   currentTime: 0,
   duration: 28,
   bpm: 124,
   title: '霓虹赛博摇滚',
   activeSongKey: 'demo:cyber_rock',
+  activeSongHash: null,
   cachedSongs: [],  // persisted Tauri AppCache songs
   sessionSongs: [], // in-memory MIDI / browser-imported songs for dropdown switching
   fallSpeed: 6.5,
@@ -68,6 +71,14 @@ const state = {
   notes: createEmptyNotes(),
   daw: {
     pxPerSec: 115,
+    scrollX: 0,
+    followPlayhead: true,
+    scrubbing: false
+  },
+  ripx: {
+    pxPerSec: 115,
+    pxPerSemi: 14,
+    centerMidi: 60,
     scrollX: 0,
     followPlayhead: true,
     scrubbing: false
@@ -114,8 +125,27 @@ const els = {
   zoomInBtn: $('zoom-in-btn'),
   zoomOutBtn: $('zoom-out-btn'),
   followToggle: $('follow-toggle'),
+  ripxView: $('ripx-view'),
+  ripxCanvas: $('ripx-canvas'),
+  ripxCanvasWrap: $('ripx-canvas-wrap'),
+  ripxSidebar: $('ripx-sidebar'),
+  ripxLayersList: $('ripx-layers-list'),
+  ripxLayersToggle: $('ripx-layers-toggle'),
+  ripxHintText: $('ripx-hint-text'),
+  ripxNoteActions: $('ripx-note-actions'),
+  ripxSelLabel: $('ripx-sel-label'),
+  ripxAuditionBtn: $('ripx-audition-btn'),
+  ripxShiftDownBtn: $('ripx-shift-down-btn'),
+  ripxShiftUpBtn: $('ripx-shift-up-btn'),
+  ripxMuteNoteBtn: $('ripx-mute-note-btn'),
+  ripxResetStemBtn: $('ripx-reset-stem-btn'),
+  ripxZoomXSlider: $('ripx-zoom-x-slider'),
+  ripxZoomXLabel: $('ripx-zoom-x-label'),
+  ripxZoomYSlider: $('ripx-zoom-y-slider'),
+  ripxFollowToggle: $('ripx-follow-toggle'),
   mode3dBtn: $('mode-3d-btn'),
   mode2dBtn: $('mode-2d-btn'),
+  modeRipxBtn: $('mode-ripx-btn'),
   camControls: $('cam-controls'),
   hintChip: $('hint-chip'),
   speedWrap: $('speed-wrap'),
@@ -250,6 +280,59 @@ const daw2d = new Daw2DView(
   }
 );
 
+function syncRipxSelectionUI(sel) {
+  if (!els.ripxNoteActions) return;
+  if (!sel || !sel.note) {
+    els.ripxNoteActions.classList.add('hidden');
+    els.ripxNoteActions.classList.remove('flex');
+    if (els.ripxHintText) els.ripxHintText.classList.remove('hidden');
+    return;
+  }
+  const inst = INSTRUMENTS.find((i) => i.id === sel.instId);
+  const name = inst ? inst.name : sel.instId;
+  els.ripxSelLabel.textContent = `${name} · ${midiToName(sel.note.midi)} (${formatTime(sel.note.time)})`;
+  els.ripxNoteActions.classList.remove('hidden');
+  els.ripxNoteActions.classList.add('flex');
+  if (els.ripxHintText) els.ripxHintText.classList.add('hidden');
+}
+
+const ripxView = new RipxRibbonView(
+  {
+    canvas: els.ripxCanvas,
+    wrap: els.ripxCanvasWrap,
+    layersList: els.ripxLayersList,
+    zoomXSlider: els.ripxZoomXSlider,
+    zoomXLabel: els.ripxZoomXLabel,
+    zoomYSlider: els.ripxZoomYSlider,
+    followToggle: els.ripxFollowToggle
+  },
+  state,
+  {
+    onSeek: (sec) => seekTo(sec),
+    onToggleMute: (id) => {
+      state.mute[id] = !state.mute[id];
+      if (state.solo === id && state.mute[id]) state.solo = null;
+      syncTrackButtonsUI();
+    },
+    onToggleSolo: (id) => {
+      state.solo = state.solo === id ? null : id;
+      syncTrackButtonsUI();
+    },
+    onResetMuteSolo: () => {
+      state.solo = null;
+      for (const inst of INSTRUMENTS) state.mute[inst.id] = false;
+      syncTrackButtonsUI();
+    },
+    onPlayPianoKey: (midi) => {
+      audio.playPiano(midi, 0.55, 0.85 * (state.volumes.piano ?? 1.0));
+    },
+    onAuditionNote: (instId, note) => {
+      audio.auditionNoteFromStem(instId, note);
+    },
+    onSelectNote: (sel) => syncRipxSelectionUI(sel)
+  }
+);
+
 // =============================================================================
 // 4. DYNAMIC 9-INSTRUMENT MIXER PILLS & VOLUME SLIDERS
 // =============================================================================
@@ -331,6 +414,7 @@ function syncTrackButtonsUI() {
     btn.style.outline = state.solo === id ? '2px solid #fbbf24' : 'none';
   });
   daw2d.syncHeaderButtons();
+  ripxView.syncLayersPanel();
   audio.updateLiveStemGains(state);
 }
 
@@ -415,7 +499,11 @@ function applyLoadedSong({ notes, duration, bpm, title, sourceMode, badgeText })
   state.title = title || '本地曲目';
   state.currentTime = 0;
   state.daw.scrollX = 0;
+  state.ripx.scrollX = 0;
   resetPlayedFlags(0);
+  ripxView.autoCenterPitch();
+  ripxView.clearSelection();
+  ripxView.syncLayersPanel();
 
   els.seekSlider.max = state.duration;
   els.seekSlider.value = 0;
@@ -504,7 +592,12 @@ function registerSessionSong({ title, shortTag, notes, duration, bpm, sourceMode
   rebuildSongSelectDropdown();
 }
 
+let activeSongLoadToken = 0;
+let pendingSongLoads = 0;
+
 function loadDemo(id) {
+  activeSongLoadToken++;
+  state.activeSongHash = null;
   audio.audioBuffer = null;
   audio.stemBuffers = null;
   const song = buildDemoSong(id);
@@ -562,7 +655,17 @@ if (isTauriApp && window.__TAURI__.webview && window.__TAURI__.webview.getCurren
   } catch (_) {}
 }
 
-async function applyTauriAnalysisResult(res) {
+async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) {
+  const loadToken = ++activeSongLoadToken;
+
+  // Immediately stop current playback and release old ~230 MB stereo PCM stems
+  // before decoding the next song, preventing WebView2 RAM spikes & decoder contention.
+  state.playing = false;
+  audio.stopAllExternal(els.hiddenVideo);
+  audio.stemBuffers = null;
+  audio.audioBuffer = null;
+  updatePlayButtonUI();
+
   const notes = {
     piano: (res.piano || []).map((n) => ({ ...n, played: false })),
     guitar: (res.guitar || []).map((n) => ({ ...n, ...assignFret(n.midi, GUITAR_OPEN_STRINGS), played: false })),
@@ -575,18 +678,31 @@ async function applyTauriAnalysisResult(res) {
     drums: (res.drums || []).map((d) => ({ ...d, played: false }))
   };
 
-  // Decode all 6 real WAV stems via Tauri asset protocol for true zero-bleed Mute / Solo / Volume!
+  // Decode the 6 stems SEQUENTIALLY (1 by 1) with cancellation checks and UI yields
+  // so Chromium/WebView2 never deadlocks on 6 concurrent decodeAudioData() jobs.
   const ctx = audio.ensureCtx();
-  const stemEntries = await Promise.all(
-    Object.entries(res.stems || {}).map(async ([k, p]) => {
-      const url = window.__TAURI__.core.convertFileSrc(p);
-      const r = await fetch(url);
-      if (!r.ok) throw new Error(`分轨音频读取失败 (${k}: HTTP ${r.status})`);
-      const buf = await ctx.decodeAudioData(await r.arrayBuffer());
-      return [k, buf];
-    })
-  );
-  audio.stemBuffers = Object.fromEntries(stemEntries);
+  const entries = Object.entries(res.stems || {});
+  const decodedStems = {};
+  for (let i = 0; i < entries.length; i++) {
+    if (loadToken !== activeSongLoadToken) return false;
+    const [k, p] = entries[i];
+    if (!els.analyzeOverlay.classList.contains('hidden')) {
+      els.analyzeDesc.textContent = `正在解码分轨音频 (${i + 1}/${entries.length}：${k})...`;
+      els.analyzeBar.style.width = `${Math.round(68 + ((i + 1) / Math.max(1, entries.length)) * 30)}%`;
+    }
+    const url = window.__TAURI__.core.convertFileSrc(p);
+    const r = await fetchWithTimeout(url, {}, 25000);
+    if (loadToken !== activeSongLoadToken) return false;
+    if (!r.ok) throw new Error(`分轨音频读取失败 (${k}: HTTP ${r.status})`);
+    const rawArr = await r.arrayBuffer();
+    if (loadToken !== activeSongLoadToken) return false;
+    decodedStems[k] = await ctx.decodeAudioData(rawArr);
+    // Yield a macrotask between stems so WebView2 compositor & input stay responsive
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  if (loadToken !== activeSongLoadToken) return false;
+
+  audio.stemBuffers = decodedStems;
   audio.audioBuffer = null;
   state.mixMode = 'stems';
 
@@ -597,6 +713,7 @@ async function applyTauriAnalysisResult(res) {
       : 'Rust 极速DSP 6轨');
 
   state.activeSongKey = `cache:${res.song_hash}`;
+  state.activeSongHash = res.song_hash || null;
   if (res.song_hash) {
     const noteCount = INSTRUMENTS.reduce((acc, inst) => acc + (notes[inst.id] ? notes[inst.id].length : 0), 0);
     state.cachedSongs = [
@@ -623,23 +740,40 @@ async function applyTauriAnalysisResult(res) {
   });
   rebuildSongSelectDropdown();
 
-  refreshRuntimeAndCacheUI();
+  if (!skipCacheRefresh) {
+    refreshRuntimeAndCacheUI();
+  }
+  if (ctx.state === 'suspended') {
+    await Promise.race([
+      ctx.resume().catch(() => {}),
+      new Promise((resolve) => setTimeout(resolve, 1200))
+    ]);
+  }
+  if (loadToken !== activeSongLoadToken) return false;
   togglePlay();
+  return true;
 }
 
 async function loadCachedSongByHash(songHash, fallbackTitle = '缓存曲目') {
+  pendingSongLoads++;
+  if (els.songSelect) els.songSelect.disabled = true;
   try {
     els.settingsModal.classList.add('hidden');
     els.settingsModal.classList.remove('flex');
-    showAnalyzeOverlay(`正在加载缓存：${fallbackTitle}`, '直接读取本地 6 轨音频与 9 乐器乐谱...', 65);
+    showAnalyzeOverlay(`正在加载缓存：${fallbackTitle}`, '正在读取本地 6 轨音频与 9 乐器乐谱...', 35);
     const full = await window.__TAURI__.core.invoke('load_cached_song', { songHash });
-    await applyTauriAnalysisResult(full);
-    hideAnalyzeOverlay();
-    showToast(`缓存秒开：${full.title || fallbackTitle}`);
+    const applied = await applyTauriAnalysisResult(full, { skipCacheRefresh: true });
+    if (applied) {
+      hideAnalyzeOverlay();
+      showToast(`缓存秒开：${full.title || fallbackTitle}`);
+    }
   } catch (err) {
     hideAnalyzeOverlay();
     showToast(`缓存加载失败：${err}`);
     rebuildSongSelectDropdown();
+  } finally {
+    pendingSongLoads = Math.max(0, pendingSongLoads - 1);
+    if (els.songSelect) els.songSelect.disabled = pendingSongLoads > 0;
   }
 }
 
@@ -927,7 +1061,7 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
       if (check.cached) {
         els.analyzeBar.style.width = '100%';
         els.analyzeDesc.textContent = '命中本地 4060 高精离线缓存，0 秒直接开播！';
-        await applyTauriAnalysisResult(check.cached);
+        await applyTauriAnalysisResult(check.cached, { skipCacheRefresh: true });
         hideAnalyzeOverlay();
         showToast(`离线缓存秒播（RTX 4060 高精版）：${check.cached.title}`);
         return;
@@ -1172,6 +1306,8 @@ async function processTauriSelectedPath(selected) {
 
     // 1. Direct MIDI (.mid / .midi / .kar) handling inside Tauri (never send MIDI to Symphonia audio decoder!)
     if (lower.endsWith('.mid') || lower.endsWith('.midi') || lower.endsWith('.kar')) {
+      activeSongLoadToken++;
+      state.activeSongHash = null;
       const bytes = await window.__TAURI__.fs.readFile(selected);
       const parsed = parseMidiFile(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
       audio.audioBuffer = null;
@@ -1501,6 +1637,7 @@ function syncDynamicLayoutMetrics() {
 
   stage3d.resize();
   if (state.viewMode === '2d') daw2d.resize();
+  if (state.viewMode === 'ripx') ripxView.resize();
 }
 
 const layoutObserver = new ResizeObserver(() => {
@@ -1513,6 +1650,7 @@ const layoutObserver = new ResizeObserver(() => {
     document.documentElement.style.setProperty('--footer-h', `${Math.ceil(window.innerHeight - footerRect.top + 6)}px`);
   }
   if (state.viewMode === '2d') daw2d.resize();
+  if (state.viewMode === 'ripx') ripxView.resize();
 });
 layoutObserver.observe(els.header);
 layoutObserver.observe(els.footer);
@@ -1532,31 +1670,199 @@ if (screen.orientation && screen.orientation.addEventListener) {
 // =============================================================================
 // 9. UI EVENT BINDINGS
 // =============================================================================
+const INST_TO_STEM_KEY = {
+  piano: 'piano',
+  guitar: 'guitar',
+  bass: 'bass',
+  vocals: 'vocals',
+  strings: 'other',
+  brass: 'other',
+  woodwind: 'other',
+  synth: 'other',
+  drums: 'drums'
+};
+
+let ripxEditBusy = false;
+
+async function hotReloadSingleStem(stemKey, newFilePath) {
+  const ctx = audio.ensureCtx();
+  const url = window.__TAURI__.core.convertFileSrc(newFilePath);
+  const resp = await fetchWithTimeout(url, {}, 25000);
+  if (!resp.ok) throw new Error(`重载分轨失败 (${stemKey}: HTTP ${resp.status})`);
+  const decoded = await ctx.decodeAudioData(await resp.arrayBuffer());
+  if (!audio.stemBuffers) audio.stemBuffers = {};
+  audio.stemBuffers[stemKey] = decoded;
+  if (state.playing && state.sourceMode === 'tauriStems') {
+    audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
+  }
+}
+
+async function applyRipxHarmonicEdit(action, semitones = 0) {
+  const sel = ripxView.selected;
+  if (!sel || !sel.note || ripxEditBusy) return;
+  const { instId, note } = sel;
+  const stemKey = INST_TO_STEM_KEY[instId] || 'other';
+  const prevMidi = note.midi;
+
+  if (action === 'shift') {
+    const nextMidi = Math.max(21, Math.min(108, prevMidi + semitones));
+    if (nextMidi === prevMidi) return;
+    note.midi = nextMidi;
+    syncRipxSelectionUI(sel);
+  }
+
+  // If playing a cached Tauri multi-stem song, run real pure-Rust STFT harmonic resynthesis on the stem!
+  if (isTauriApp && state.activeSongHash && state.sourceMode === 'tauriStems') {
+    ripxEditBusy = true;
+    try {
+      const updatedPath = await window.__TAURI__.core.invoke('apply_ripx_note_edit', {
+        songHash: state.activeSongHash,
+        stemName: stemKey,
+        startSec: note.time,
+        durationSec: note.duration || 0.25,
+        midi: prevMidi,
+        pitchCurve: note.pitch_curve || null,
+        action,
+        semitones
+      });
+      await hotReloadSingleStem(stemKey, updatedPath);
+      if (action === 'mute') {
+        const list = state.notes[instId] || [];
+        const idx = list.indexOf(note);
+        if (idx >= 0) list.splice(idx, 1);
+        ripxView.clearSelection();
+        ripxView.syncLayersPanel();
+        showToast(`已从 ${stemKey} 原声分轨中谐波消除该音符（可点「还原分轨」恢复）`);
+      } else {
+        audio.auditionNoteFromStem(instId, note);
+        showToast(`原声谐波移调完成：${midiToName(prevMidi)} → ${midiToName(note.midi)}`);
+      }
+    } catch (err) {
+      if (action === 'shift') {
+        note.midi = prevMidi;
+        syncRipxSelectionUI(sel);
+      }
+      showToast(`音符重合成失败：${err}`);
+    } finally {
+      ripxEditBusy = false;
+    }
+  } else {
+    // Pure MIDI / Demo / Browser mode: direct instant note edit + studio synth audition
+    if (action === 'mute') {
+      const list = state.notes[instId] || [];
+      const idx = list.indexOf(note);
+      if (idx >= 0) list.splice(idx, 1);
+      ripxView.clearSelection();
+      ripxView.syncLayersPanel();
+      showToast('已删除选中音符');
+    } else {
+      audio.auditionNoteFromStem(instId, note);
+      showToast(`已移调：${midiToName(prevMidi)} → ${midiToName(note.midi)}`);
+    }
+  }
+}
+
+async function resetRipxSelectedStem() {
+  const sel = ripxView.selected;
+  if (!sel || ripxEditBusy) return;
+  if (!isTauriApp || !state.activeSongHash || state.sourceMode !== 'tauriStems') {
+    showToast('仅对已分离缓存的原声分轨支持还原');
+    return;
+  }
+  const stemKey = INST_TO_STEM_KEY[sel.instId] || 'other';
+  ripxEditBusy = true;
+  try {
+    const origPath = await window.__TAURI__.core.invoke('reset_ripx_stem_edits', {
+      songHash: state.activeSongHash,
+      stemName: stemKey
+    });
+    await hotReloadSingleStem(stemKey, origPath);
+    showToast(`已还原 ${stemKey} 原始未编辑音频`);
+  } catch (err) {
+    showToast(`还原失败：${err}`);
+  } finally {
+    ripxEditBusy = false;
+  }
+}
+
 function setViewMode(mode) {
   state.viewMode = mode;
+  const is3d = mode === '3d';
   const is2d = mode === '2d';
+  const isRipx = mode === 'ripx';
+
   els.daw2dView.classList.toggle('hidden', !is2d);
   els.daw2dView.classList.toggle('flex', is2d);
-  els.camControls.classList.toggle('hidden', is2d);
-  els.hintChip.classList.toggle('hidden', is2d);
-  els.speedWrap.classList.toggle('hidden', is2d);
+  if (els.ripxView) {
+    els.ripxView.classList.toggle('hidden', !isRipx);
+    els.ripxView.classList.toggle('flex', isRipx);
+  }
+  els.camControls.classList.toggle('hidden', !is3d);
+  els.hintChip.classList.toggle('hidden', !is3d);
+  els.speedWrap.classList.toggle('hidden', !is3d);
 
-  els.mode3dBtn.className = !is2d
-    ? 'pill-btn text-xs px-2 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold whitespace-nowrap cursor-pointer'
-    : 'pill-btn text-xs px-2 py-1 rounded-lg text-slate-300 hover:text-white whitespace-nowrap cursor-pointer';
-  els.mode2dBtn.className = is2d
-    ? 'pill-btn text-xs px-2 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold whitespace-nowrap cursor-pointer'
-    : 'pill-btn text-xs px-2 py-1 rounded-lg text-slate-300 hover:text-white whitespace-nowrap cursor-pointer';
+  const activeCls = 'pill-btn text-xs px-2 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold whitespace-nowrap cursor-pointer';
+  const activeRipxCls = 'pill-btn text-xs px-2 py-1 rounded-lg bg-fuchsia-500 text-white font-semibold whitespace-nowrap cursor-pointer';
+  const idleCls = 'pill-btn text-xs px-2 py-1 rounded-lg text-slate-300 hover:text-white whitespace-nowrap cursor-pointer';
+
+  els.mode3dBtn.className = is3d ? activeCls : idleCls;
+  els.mode2dBtn.className = is2d ? activeCls : idleCls;
+  if (els.modeRipxBtn) els.modeRipxBtn.className = isRipx ? activeRipxCls : idleCls;
 
   if (is2d) {
     syncDynamicLayoutMetrics();
     daw2d.resize();
     daw2d.render(isTrackAudible);
+  } else if (isRipx) {
+    syncDynamicLayoutMetrics();
+    ripxView.syncLayersPanel();
+    ripxView.resize();
+    ripxView.render(isTrackAudible);
   }
 }
 
 els.mode3dBtn.addEventListener('click', () => setViewMode('3d'));
 els.mode2dBtn.addEventListener('click', () => setViewMode('2d'));
+if (els.modeRipxBtn) els.modeRipxBtn.addEventListener('click', () => setViewMode('ripx'));
+
+// RipX Toolbar & Mobile Layers Drawer Bindings
+if (els.ripxLayersToggle && els.ripxSidebar) {
+  els.ripxLayersToggle.addEventListener('click', () => {
+    const isHidden = els.ripxSidebar.classList.contains('hidden');
+    els.ripxSidebar.classList.toggle('hidden', !isHidden);
+    els.ripxSidebar.classList.toggle('flex', isHidden);
+    setTimeout(() => ripxView.resize(), 20);
+  });
+}
+if (els.ripxZoomXSlider) {
+  els.ripxZoomXSlider.addEventListener('input', (e) => {
+    state.ripx.pxPerSec = parseInt(e.target.value, 10);
+    if (els.ripxZoomXLabel) els.ripxZoomXLabel.textContent = `${state.ripx.pxPerSec}px/s`;
+  });
+}
+if (els.ripxZoomYSlider) {
+  els.ripxZoomYSlider.addEventListener('input', (e) => {
+    state.ripx.pxPerSemi = parseInt(e.target.value, 10);
+  });
+}
+if (els.ripxFollowToggle) {
+  els.ripxFollowToggle.addEventListener('click', () => {
+    state.ripx.followPlayhead = !state.ripx.followPlayhead;
+    els.ripxFollowToggle.textContent = state.ripx.followPlayhead ? '跟随: 开' : '跟随: 关';
+    els.ripxFollowToggle.className = state.ripx.followPlayhead
+      ? 'pill-btn text-[11px] px-2 py-1 rounded-lg bg-cyan-500/20 text-cyan-300 border border-cyan-400/40 whitespace-nowrap cursor-pointer'
+      : 'pill-btn text-[11px] px-2 py-1 rounded-lg bg-slate-800 text-slate-400 border border-slate-700 whitespace-nowrap cursor-pointer';
+  });
+}
+if (els.ripxAuditionBtn) {
+  els.ripxAuditionBtn.addEventListener('click', () => {
+    if (ripxView.selected) audio.auditionNoteFromStem(ripxView.selected.instId, ripxView.selected.note);
+  });
+}
+if (els.ripxShiftDownBtn) els.ripxShiftDownBtn.addEventListener('click', () => applyRipxHarmonicEdit('shift', -1));
+if (els.ripxShiftUpBtn) els.ripxShiftUpBtn.addEventListener('click', () => applyRipxHarmonicEdit('shift', 1));
+if (els.ripxMuteNoteBtn) els.ripxMuteNoteBtn.addEventListener('click', () => applyRipxHarmonicEdit('mute', 0));
+if (els.ripxResetStemBtn) els.ripxResetStemBtn.addEventListener('click', () => resetRipxSelectedStem());
 
 els.importBtn.addEventListener('click', () => {
   audio.ensureCtx();
@@ -1603,6 +1909,7 @@ els.speedSlider.addEventListener('input', (e) => { state.fallSpeed = parseFloat(
 
 els.songSelect.addEventListener('change', async (e) => {
   const val = e.target.value || '';
+  els.songSelect.blur();
   if (val.startsWith('cache:')) {
     const hash = val.slice(6);
     const meta = (state.cachedSongs || []).find((s) => s.song_hash === hash);
@@ -1610,6 +1917,8 @@ els.songSelect.addEventListener('change', async (e) => {
     return;
   }
   if (val.startsWith('session:')) {
+    activeSongLoadToken++;
+    state.activeSongHash = null;
     const sid = val.slice(8);
     const item = (state.sessionSongs || []).find((s) => s.id === sid);
     if (item) {
@@ -1737,6 +2046,7 @@ els.ecoToggle.addEventListener('click', () => {
   state.ecoMode = !state.ecoMode;
   stage3d.setEcoMode(state.ecoMode);
   if (state.viewMode === '2d') daw2d.resize();
+  if (state.viewMode === 'ripx') ripxView.resize();
   els.ecoToggle.textContent = state.ecoMode ? '省电: 开' : '省电: 关';
   els.ecoToggle.className = state.ecoMode
     ? 'pill-btn text-xs px-2 py-1 rounded-xl text-slate-950 bg-emerald-400 font-semibold border border-emerald-300 whitespace-nowrap cursor-pointer'
@@ -2020,7 +2330,7 @@ function onTriggerNote(instId, note) {
   const shouldPlaySynth = state.sourceMode === 'synth'
     || (state.sourceMode === 'tauriStems' && (state.mixMode === 'synth' || state.mixMode === 'hybrid'));
   if (!shouldPlaySynth) return;
-  const gainScale = state.sourceMode === 'tauriStems' && state.mixMode === 'hybrid' ? 0.45 : 1.0;
+  const gainScale = state.sourceMode === 'tauriStems' && state.mixMode === 'hybrid' ? 0.38 : 1.0;
   audio.playNote(instId, note, (state.volumes[instId] ?? 1.0) * gainScale);
 }
 
@@ -2082,6 +2392,8 @@ function animate(now) {
 
   if (state.viewMode === '2d') {
     daw2d.render(isTrackAudible);
+  } else if (state.viewMode === 'ripx') {
+    ripxView.render(isTrackAudible);
   }
 }
 

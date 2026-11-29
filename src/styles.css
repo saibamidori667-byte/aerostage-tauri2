@@ -38,7 +38,8 @@ body {
   touch-action: none;
 }
 
-#daw-2d-view {
+#daw-2d-view,
+#ripx-view {
   position: fixed;
   inset: 0;
   width: 100%;
@@ -246,7 +247,8 @@ body.hud-hidden #hud-restore-btn {
     display: none !important;
   }
 
-  #daw-toolbar {
+  #daw-toolbar,
+  #ripx-toolbar {
     padding-top: 3px !important;
     padding-bottom: 3px !important;
   }

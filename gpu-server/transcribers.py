@@ -40,11 +40,28 @@ def _resolve_bp_onnx() -> Path:
     env_p = os.environ.get("AEROSTAGE_BASIC_PITCH_ONNX", "").strip()
     if env_p and Path(env_p).is_file():
         return Path(env_p)
-    for cand in (
+    cands = [
         DEFAULT_BP_ONNX,
         Path(__file__).resolve().parent / "basic_pitch_nmp.onnx",
         Path(__file__).resolve().parent.parent / "models" / "basic_pitch_nmp.onnx",
-    ):
+    ]
+    # Also auto-discover Windows Tauri AppCache / installed app resource locations
+    # so standalone `start_4060.ps1` / `start_4060.bat` always finds Basic Pitch ONNX.
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        la = Path(local_app)
+        cands.extend(
+            [
+                la / "com.aerostage.piano3d" / "basic_pitch_nmp.onnx",
+                la / "AeroStage 3D" / "resources" / "models" / "basic_pitch_nmp.onnx",
+                la / "Programs" / "AeroStage 3D" / "resources" / "models" / "basic_pitch_nmp.onnx",
+            ]
+        )
+    prog_files = os.environ.get("ProgramFiles", "").strip()
+    if prog_files:
+        cands.append(Path(prog_files) / "AeroStage 3D" / "resources" / "models" / "basic_pitch_nmp.onnx")
+
+    for cand in cands:
         if cand.is_file():
             return cand
     return DEFAULT_BP_ONNX
@@ -123,6 +140,55 @@ def get_transcriber_capabilities() -> Dict[str, Any]:
 # =============================================================================
 # 1. DEDICATED PIANO: BYTEDANCE PIANO TRANSCRIPTION (CUDA FP16)
 # =============================================================================
+BYTEDANCE_PIANO_URL = (
+    "https://zenodo.org/records/4034264/files/"
+    "CRNN_note_F1%3D0.9677_pedal_F1%3D0.9186.pth?download=1"
+)
+
+
+def _ensure_bytedance_piano_checkpoint() -> Optional[str]:
+    """
+    On Windows, `piano_transcription_inference` tries to call Linux `wget` CLI to fetch its
+    165 MB checkpoint and fails with `'wget' is not recognized`.
+    Pre-download cleanly via Python `urllib.request` (honoring HTTP_PROXY/HTTPS_PROXY) into
+    `~/piano_transcription_inference_data/note_F1=0.9677_pedal_F1=0.9186.pth`.
+    """
+    if PIANO_CKPT and Path(PIANO_CKPT).is_file():
+        return PIANO_CKPT
+
+    default_path = (
+        Path.home()
+        / "piano_transcription_inference_data"
+        / "note_F1=0.9677_pedal_F1=0.9186.pth"
+    )
+    if default_path.is_file() and default_path.stat().st_size > 100 * 1024 * 1024:
+        return str(default_path)
+
+    try:
+        import urllib.request
+
+        default_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = default_path.with_suffix(".pth.part")
+        logger.info("正在通过 Python 下载字节钢琴转录权重 (165 MB) -> %s ...", default_path)
+        req = urllib.request.Request(
+            BYTEDANCE_PIANO_URL, headers={"User-Agent": "AeroStage3D-GPUServer/2.2"}
+        )
+        with urllib.request.urlopen(req, timeout=180) as resp, open(tmp_path, "wb") as out:
+            while True:
+                chunk = resp.read(512 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+        if tmp_path.stat().st_size > 100 * 1024 * 1024:
+            os.replace(tmp_path, default_path)
+            logger.info("字节钢琴转录权重下载完成: %s", default_path)
+            return str(default_path)
+        tmp_path.unlink(missing_ok=True)
+    except Exception as exc:
+        logger.warning("自动下载字节钢琴权重失败（将自动回退 Basic Pitch）: %s", exc)
+    return None
+
+
 def transcribe_piano_bytedance(mono_44100: np.ndarray) -> Optional[List[Dict[str, Any]]]:
     """
     Runs ByteDance `piano_transcription_inference` (Kong et al., 2021) under CUDA FP16
@@ -136,12 +202,16 @@ def transcribe_piano_bytedance(mono_44100: np.ndarray) -> Optional[List[Dict[str
     except Exception:
         return None
 
+    ckpt_path = _ensure_bytedance_piano_checkpoint()
+    if not ckpt_path:
+        return None
+
     device = "cuda" if torch.cuda.is_available() else "cpu"
     use_amp = device == "cuda" and USE_FP16
     transcriptor = None
     try:
         audio_16k = signal.resample_poly(mono_44100, int(pt_sr), 44100).astype(np.float32)
-        transcriptor = PianoTranscription(device=device, checkpoint_path=PIANO_CKPT)
+        transcriptor = PianoTranscription(device=device, checkpoint_path=ckpt_path)
         with torch.inference_mode():
             if use_amp:
                 try:
@@ -347,9 +417,110 @@ def _enforce_polyphony(notes: List[Dict[str, Any]], max_polyphony: int) -> List[
 # =============================================================================
 # 3. BASIC PITCH ONNX (HYSTERESIS DECODER) + HIGH-RES FFT FALLBACK
 # =============================================================================
+def _extract_basic_pitch_curve(
+    note_frames: np.ndarray,
+    contour_frames: Optional[np.ndarray],
+    p: int,
+    t_start: int,
+    t_end: int,
+    frame_sec: float,
+    peak_vel: float,
+) -> Optional[List[List[float]]]:
+    """
+    Extracts compact RipX-style continuous pitch/amplitude ribbon `[[dt, semitone_offset, amp], ...]`
+    from Basic Pitch's 264-bin fine contour matrix (3 bins/semitone) + note activation envelope.
+    """
+    n_len = t_end - t_start
+    if n_len < 3:
+        return None
+
+    inv_peak = 1.0 / max(0.15, float(peak_vel))
+    raw_amp = np.clip(note_frames[t_start:t_end, p] * inv_peak, 0.18, 1.0).astype(np.float32)
+    raw_off = np.zeros(n_len, dtype=np.float32)
+
+    if contour_frames is not None and contour_frames.shape[1] >= 264:
+        center = p * 3 + 1
+        b_lo = max(0, center - 4)
+        b_hi = min(263, center + 4)
+        sub = contour_frames[t_start:t_end, b_lo : b_hi + 1].astype(np.float32)
+        w = sub * sub
+        bins = np.arange(b_lo, b_hi + 1, dtype=np.float32) - float(center)
+        den = np.sum(w, axis=1)
+        valid = den > 1e-4
+        if np.any(valid):
+            raw_off[valid] = np.clip((np.sum(w[valid] * bins, axis=1) / den[valid]) / 3.0, -1.25, 1.25)
+
+    # 3-tap smoothing removes 1-frame jitter while preserving 5-7 Hz vibrato & bends
+    sm_off = raw_off.copy()
+    sm_amp = raw_amp.copy()
+    if n_len >= 3:
+        sm_off[1:-1] = 0.25 * raw_off[:-2] + 0.50 * raw_off[1:-1] + 0.25 * raw_off[2:]
+        sm_amp[1:-1] = 0.25 * raw_amp[:-2] + 0.50 * raw_amp[1:-1] + 0.25 * raw_amp[2:]
+
+    step = max(3, int(math.ceil(n_len / 40.0)))
+    idxs = list(range(0, n_len, step))
+    if idxs[-1] != n_len - 1 and (n_len - 1 - idxs[-1]) * frame_sec > 0.015:
+        idxs.append(n_len - 1)
+
+    return [
+        [round(float(i * frame_sec), 3), round(float(sm_off[i]), 3), round(float(sm_amp[i]), 2)]
+        for i in idxs
+    ]
+
+
+def attach_audio_envelope_curves(
+    notes: List[Dict[str, Any]],
+    mono_44100: np.ndarray,
+    sr: int = 44100,
+) -> List[Dict[str, Any]]:
+    """
+    Attaches real stem-derived amplitude breathing + micro-pitch contour curves to notes
+    produced by transcribers that don't emit Basic Pitch's contour matrix (e.g., ByteDance Piano, YourMT3+).
+    """
+    if not notes or mono_44100.size < 2048:
+        return notes
+    missing = [n for n in notes if not n.get("pitch_curve")]
+    if not missing:
+        return notes
+
+    hop = 1024  # ~23.2 ms
+    win = 2048
+    n_frames = max(1, (mono_44100.size - win) // hop + 1)
+    # Fast RMS envelope per hop frame
+    strided = np.lib.stride_tricks.sliding_window_view(mono_44100, win)[::hop]
+    rms_env = np.sqrt(np.mean(strided.astype(np.float32) ** 2, axis=1) + 1e-10)
+    frame_sec = hop / float(sr)
+
+    for n in missing:
+        t0 = float(n["time"])
+        dur = float(n["duration"])
+        if dur < 0.06:
+            continue
+        f0 = max(0, min(n_frames - 1, int(t0 / frame_sec)))
+        f1 = max(f0 + 2, min(n_frames, int((t0 + dur) / frame_sec) + 1))
+        seg = rms_env[f0:f1]
+        pk = float(np.max(seg)) if seg.size else 1.0
+        norm = np.clip(seg / max(1e-5, pk), 0.18, 1.0)
+        step = max(1, int(math.ceil(norm.size / 32.0)))
+        idxs = list(range(0, norm.size, step))
+        if idxs[-1] != norm.size - 1:
+            idxs.append(norm.size - 1)
+        curve = [
+            [
+                round(min(dur, float(i * frame_sec)), 3),
+                0.0,
+                round(float(norm[i]), 2),
+            ]
+            for i in idxs
+        ]
+        n["pitch_curve"] = curve
+    return notes
+
+
 def decode_basic_pitch_posteriorgrams(
     note_frames: np.ndarray,
     onset_frames: np.ndarray,
+    contour_frames: Optional[np.ndarray],
     frame_sec: float,
     min_midi: int,
     max_midi: int,
@@ -407,14 +578,18 @@ def decode_basic_pitch_posteriorgrams(
             clean_end = max(t + 1, end - misses)
             if clean_end - t >= min_note_frames:
                 used[t:clean_end, p] = True
-                notes.append(
-                    {
-                        "midi": int(p + 21),
-                        "time": round(float(t * frame_sec), 4),
-                        "duration": round(min(6.0, float((clean_end - t) * frame_sec)), 4),
-                        "velocity": round(max(0.32, min(0.96, peak_vel)), 4),
-                    }
+                curve = _extract_basic_pitch_curve(
+                    note_frames, contour_frames, p, t, clean_end, frame_sec, peak_vel
                 )
+                item: Dict[str, Any] = {
+                    "midi": int(p + 21),
+                    "time": round(float(t * frame_sec), 4),
+                    "duration": round(min(6.0, float((clean_end - t) * frame_sec)), 4),
+                    "velocity": round(max(0.32, min(0.96, peak_vel)), 4),
+                }
+                if curve:
+                    item["pitch_curve"] = curve
+                notes.append(item)
             t = max(t + 1, clean_end)
 
     legato_thresh = min(0.82, frame_thresh + 0.09)
@@ -440,14 +615,18 @@ def decode_basic_pitch_posteriorgrams(
                 end += 1
             clean_end = max(t + 1, end - misses)
             if clean_end - t >= min_note_frames + 3:
-                notes.append(
-                    {
-                        "midi": int(p + 21),
-                        "time": round(float(t * frame_sec), 4),
-                        "duration": round(min(6.0, float((clean_end - t) * frame_sec)), 4),
-                        "velocity": round(max(0.30, min(0.94, peak_vel * 0.92)), 4),
-                    }
+                curve = _extract_basic_pitch_curve(
+                    note_frames, contour_frames, p, t, clean_end, frame_sec, peak_vel
                 )
+                item2: Dict[str, Any] = {
+                    "midi": int(p + 21),
+                    "time": round(float(t * frame_sec), 4),
+                    "duration": round(min(6.0, float((clean_end - t) * frame_sec)), 4),
+                    "velocity": round(max(0.30, min(0.94, peak_vel * 0.92)), 4),
+                }
+                if curve:
+                    item2["pitch_curve"] = curve
+                notes.append(item2)
             t = max(t + 1, clean_end)
 
     return _enforce_polyphony(notes, max_polyphony)
@@ -471,6 +650,19 @@ class BasicPitchOnnxTranscriber:
         ]
         self.note_idx = next((i for i, n in idx_88 if n.endswith(":1") or "note" in n), 1)
         self.onset_idx = next((i for i, n in idx_88 if n.endswith(":2") or "onset" in n), 0)
+        self.contour_idx: Optional[int] = next(
+            (
+                i
+                for i, o in enumerate(outputs)
+                if "contour" in o.name or (len(o.shape) == 3 and o.shape[-1] == 264)
+            ),
+            None,
+        )
+        if self.contour_idx is None and len(outputs) >= 3:
+            self.contour_idx = next(
+                (i for i in range(len(outputs)) if i not in (self.note_idx, self.onset_idx)),
+                None,
+            )
 
     def transcribe(
         self,
@@ -498,6 +690,7 @@ class BasicPitchOnnxTranscriber:
 
         note_chunks: List[np.ndarray] = []
         onset_chunks: List[np.ndarray] = []
+        contour_chunks: List[np.ndarray] = []
         swapped: Optional[bool] = None
 
         for b0 in range(0, len(starts), 24):
@@ -514,13 +707,24 @@ class BasicPitchOnnxTranscriber:
             nf, of = (raw_b, raw_a) if swapped else (raw_a, raw_b)
             note_chunks.append(nf[:, half_ov : hop_frames - half_ov, :].reshape(-1, 88))
             onset_chunks.append(of[:, half_ov : hop_frames - half_ov, :].reshape(-1, 88))
+            if self.contour_idx is not None and self.contour_idx < len(outs):
+                cf = outs[self.contour_idx]
+                if cf.ndim == 3 and cf.shape[-1] == 264:
+                    contour_chunks.append(cf[:, half_ov : hop_frames - half_ov, :].reshape(-1, 264))
 
         all_notes = np.concatenate(note_chunks, axis=0)
         all_onsets = np.concatenate(onset_chunks, axis=0)
+        all_contours = np.concatenate(contour_chunks, axis=0) if contour_chunks else None
         max_valid = min(all_notes.shape[0], int(math.ceil(audio_22k.size / fft_hop)))
+        contours_slice = (
+            all_contours[:max_valid]
+            if (all_contours is not None and all_contours.shape[0] >= max_valid)
+            else None
+        )
         return decode_basic_pitch_posteriorgrams(
             all_notes[:max_valid],
             all_onsets[:max_valid],
+            contours_slice,
             fft_hop / 22050.0,
             min_midi,
             max_midi,
@@ -860,8 +1064,11 @@ def run_stage2_transcription(
     """
     mono = {k: 0.5 * (v[0] + v[1]) for k, v in stems.items()}
 
-    # Whole-mix relative RMS gate (-26 dB instruments / -22.5 dB vocals) + peak norm + -35 dB noise gate
-    g_piano = prepare_gated_normalized_stem(mono["piano"], mix_rms, -26.0, normalize_peak=True)
+    # Whole-mix relative RMS gate (-26 dB instruments / -22.5 dB vocals) + peak norm + dynamic noise gate
+    # Use -42 dB frame gate for piano so quiet intro/verse piano isn't chopped by loud chorus drops!
+    g_piano = prepare_gated_normalized_stem(
+        mono["piano"], mix_rms, -26.0, normalize_peak=True, frame_gate_db=-42.0
+    )
     g_guitar = prepare_gated_normalized_stem(mono["guitar"], mix_rms, -26.0, normalize_peak=True)
     g_bass = prepare_gated_normalized_stem(mono["bass"], mix_rms, -26.0, normalize_peak=True)
     g_vocals = prepare_gated_normalized_stem(mono["vocals"], mix_rms, -22.5, normalize_peak=True)
@@ -945,7 +1152,7 @@ def run_stage2_transcription(
 
     try:
         if piano_raw is None:
-            piano_raw = tr_melodic(g_piano, "piano", 36, 96, 0.48, 0.33, 6)
+            piano_raw = tr_melodic(g_piano, "piano", 36, 96, 0.42, 0.28, 6)
 
         on_progress(0.62, "阶段 2B/4 · 正在转录电吉他（含 HPSS 回流谐波）与贝斯...")
         g_on, g_fr = (0.37, 0.26) if g_guitar["rel_db"] >= -13.0 else (0.49, 0.34)
@@ -975,6 +1182,13 @@ def run_stage2_transcription(
             on_progress(0.78, "阶段 2C/4 · 鼓轨 SFM 频谱平坦度防爆检测与 52–116 动态力度映射...")
             drums_raw = extract_drum_events_sfm(g_drums["gated_raw"], 44100)
         release_gpu_memory()
+
+    # Ensure every melodic track (including ByteDance Piano / YourMT3+ / FFT) has RipX breathing ribbons
+    attach_audio_envelope_curves(piano_raw, g_piano["audio"])
+    attach_audio_envelope_curves(guitar_raw, g_guitar["audio"])
+    attach_audio_envelope_curves(bass_raw, g_bass["audio"])
+    attach_audio_envelope_curves(vocals_raw, g_vocals["audio"])
+    attach_audio_envelope_curves(other_raw, g_other["audio"])
 
     raw_tracks = {
         "piano": piano_raw,

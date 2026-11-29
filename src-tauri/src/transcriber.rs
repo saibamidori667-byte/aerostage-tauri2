@@ -172,6 +172,7 @@ pub struct BasicPitchSession {
     profile: ThermalProfile,
     note_out_idx: usize,
     onset_out_idx: usize,
+    contour_out_idx: Option<usize>,
     pub accelerator: String,
 }
 
@@ -185,11 +186,16 @@ impl BasicPitchSession {
         let (session, accelerator) = build_ort_session(model_path, profile)?;
 
         let mut idx_88 = Vec::new();
+        let mut contour_out_idx = None;
         for (idx, o) in session.outputs.iter().enumerate() {
             let name = o.name.as_str();
+            let ty_str = format!("{:?}", o.output_type);
+            if ty_str.contains(", 264]") || name.contains("contour") {
+                contour_out_idx = Some(idx);
+            }
             if name.ends_with(":1")
                 || name.ends_with(":2")
-                || format!("{:?}", o.output_type).contains(", 88]")
+                || ty_str.contains(", 88]")
             {
                 idx_88.push((idx, name.to_string()));
             }
@@ -204,6 +210,10 @@ impl BasicPitchSession {
             .find(|(_, n)| n.ends_with(":2") || n.contains("onset"))
             .map(|(i, _)| *i)
             .unwrap_or(0);
+        if contour_out_idx.is_none() && session.outputs.len() >= 3 {
+            contour_out_idx = (0..session.outputs.len())
+                .find(|&i| i != note_out_idx && i != onset_out_idx);
+        }
 
         Ok(Self {
             session,
@@ -211,6 +221,7 @@ impl BasicPitchSession {
             profile,
             note_out_idx,
             onset_out_idx,
+            contour_out_idx,
             accelerator,
         })
     }
@@ -238,6 +249,7 @@ impl BasicPitchSession {
         const FFT_HOP: usize = 256;
         const HOP_SAMPLES: usize = WIN_SAMPLES - OVERLAP_FRAMES * FFT_HOP; // 36164
         const N_PITCHES: usize = 88; // MIDI 21..=108
+        const N_CONTOUR: usize = 264; // 88 * 3 (33.3 cents/bin)
         const BATCH_SIZE: usize = 16;
 
         let pad_front = HALF_OV * FFT_HOP;
@@ -260,6 +272,7 @@ impl BasicPitchSession {
 
         let mut all_note_frames: Vec<[f32; N_PITCHES]> = Vec::new();
         let mut all_onset_frames: Vec<[f32; N_PITCHES]> = Vec::new();
+        let mut all_contour_frames: Vec<[f32; N_CONTOUR]> = Vec::new();
         let mut auto_swapped: Option<bool> = None;
 
         for batch_starts in starts.chunks(BATCH_SIZE) {
@@ -274,7 +287,7 @@ impl BasicPitchSession {
                 input_vec
             };
 
-            let mut consume_outputs = |raw_a: &[f32], raw_b: &[f32]| {
+            let mut consume_outputs = |raw_a: &[f32], raw_b: &[f32], raw_c: Option<&[f32]>| {
                 let swapped = *auto_swapped.get_or_insert_with(|| {
                     let sum_a: f32 = raw_a.iter().copied().sum();
                     let sum_b: f32 = raw_b.iter().copied().sum();
@@ -287,6 +300,8 @@ impl BasicPitchSession {
                 };
 
                 let stride = HOP_FRAMES * N_PITCHES;
+                let c_stride = HOP_FRAMES * N_CONTOUR;
+                let has_c = raw_c.map(|c| c.len() >= bsz * c_stride).unwrap_or(false);
                 for bi in 0..bsz {
                     let f_start = HALF_OV;
                     let f_end = HOP_FRAMES - HALF_OV;
@@ -298,6 +313,14 @@ impl BasicPitchSession {
                         of.copy_from_slice(&onset_flat[base..base + N_PITCHES]);
                         all_note_frames.push(nf);
                         all_onset_frames.push(of);
+                        if has_c {
+                            if let Some(c_flat) = raw_c {
+                                let cbase = bi * c_stride + f * N_CONTOUR;
+                                let mut cf = [0.0f32; N_CONTOUR];
+                                cf.copy_from_slice(&c_flat[cbase..cbase + N_CONTOUR]);
+                                all_contour_frames.push(cf);
+                            }
+                        }
                     }
                 }
             };
@@ -314,7 +337,14 @@ impl BasicPitchSession {
                         let (_, raw_b) = outputs[self.onset_out_idx]
                             .try_extract_tensor::<f32>()
                             .map_err(|e| anyhow!("{e}"))?;
-                        consume_outputs(raw_a, raw_b);
+                        let raw_c = self.contour_out_idx.and_then(|ci| {
+                            if ci < outputs.len() {
+                                outputs[ci].try_extract_tensor::<f32>().ok().map(|(_, s)| s)
+                            } else {
+                                None
+                            }
+                        });
+                        consume_outputs(raw_a, raw_b, raw_c);
                     }
                     Err(_) if self.accelerator != "CPU" => {
                         need_cpu_fallback = true;
@@ -340,7 +370,14 @@ impl BasicPitchSession {
                 let (_, raw_b) = outputs[self.onset_out_idx]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| anyhow!("{e}"))?;
-                consume_outputs(raw_a, raw_b);
+                let raw_c = self.contour_out_idx.and_then(|ci| {
+                    if ci < outputs.len() {
+                        outputs[ci].try_extract_tensor::<f32>().ok().map(|(_, s)| s)
+                    } else {
+                        None
+                    }
+                });
+                consume_outputs(raw_a, raw_b, raw_c);
             }
         }
 
@@ -349,10 +386,20 @@ impl BasicPitchSession {
             .min(all_note_frames.len());
         all_note_frames.truncate(max_valid_frames);
         all_onset_frames.truncate(max_valid_frames);
+        if all_contour_frames.len() >= max_valid_frames {
+            all_contour_frames.truncate(max_valid_frames);
+        }
+
+        let contours_opt = if all_contour_frames.len() == all_note_frames.len() {
+            Some(all_contour_frames.as_slice())
+        } else {
+            None
+        };
 
         Ok(decode_basic_pitch_posteriorgrams(
             &all_note_frames,
             &all_onset_frames,
+            contours_opt,
             frame_sec,
             min_midi,
             max_midi,
@@ -363,10 +410,86 @@ impl BasicPitchSession {
     }
 }
 
+/// Extracts a compact RipX-style continuous pitch/amplitude ribbon `[[dt, semitone_offset, amp], ...]`
+/// directly from Basic Pitch's 264-bin (3 bins/semitone) fine contour matrix + note activations.
+fn extract_basic_pitch_curve(
+    note_frames: &[[f32; 88]],
+    contour_frames: Option<&[[f32; 264]]>,
+    p: usize,
+    t_start: usize,
+    t_end: usize,
+    frame_sec: f32,
+    peak_vel: f32,
+) -> Option<Vec<[f32; 3]>> {
+    let n_len = t_end.saturating_sub(t_start);
+    if n_len < 3 {
+        return None;
+    }
+
+    let center_bin = (p * 3 + 1) as isize;
+    let mut raw_off = vec![0.0f32; n_len];
+    let mut raw_amp = vec![0.0f32; n_len];
+    let inv_peak = 1.0 / peak_vel.max(0.15);
+
+    for i in 0..n_len {
+        let fi = t_start + i;
+        raw_amp[i] = (note_frames[fi][p] * inv_peak).clamp(0.18, 1.0);
+        if let Some(cf) = contour_frames {
+            let row = &cf[fi];
+            let b_lo = (center_bin - 4).max(0) as usize;
+            let b_hi = (center_bin + 4).min(263) as usize;
+            let mut num = 0.0f32;
+            let mut den = 0.0f32;
+            for b in b_lo..=b_hi {
+                let w = row[b] * row[b];
+                num += w * (b as isize - center_bin) as f32;
+                den += w;
+            }
+            if den > 1e-4 {
+                raw_off[i] = (num / den / 3.0).clamp(-1.25, 1.25);
+            }
+        }
+    }
+
+    // 3-tap smoothing removes 1-frame jitter while preserving 5-7 Hz vibrato and bends
+    let mut sm_off = vec![0.0f32; n_len];
+    let mut sm_amp = vec![0.0f32; n_len];
+    for i in 0..n_len {
+        let prev = i.saturating_sub(1);
+        let next = (i + 1).min(n_len - 1);
+        sm_off[i] = 0.25 * raw_off[prev] + 0.50 * raw_off[i] + 0.25 * raw_off[next];
+        sm_amp[i] = 0.25 * raw_amp[prev] + 0.50 * raw_amp[i] + 0.25 * raw_amp[next];
+    }
+
+    // Subsample to ~35ms steps (max 42 points/note) so JSON stays compact for Android AppCache
+    let step = ((n_len as f32 / 40.0).ceil() as usize).max(3);
+    let mut curve = Vec::with_capacity((n_len / step) + 2);
+    let mut idx = 0usize;
+    while idx < n_len {
+        let dt = ((idx as f32 * frame_sec) * 1000.0).round() / 1000.0;
+        let off = (sm_off[idx] * 1000.0).round() / 1000.0;
+        let amp = (sm_amp[idx] * 100.0).round() / 100.0;
+        curve.push([dt, off, amp]);
+        idx += step;
+    }
+    let last_i = n_len - 1;
+    let last_dt = ((last_i as f32 * frame_sec) * 1000.0).round() / 1000.0;
+    if curve.last().map(|p| (last_dt - p[0]).abs() > 0.015).unwrap_or(true) {
+        curve.push([
+            last_dt,
+            (sm_off[last_i] * 1000.0).round() / 1000.0,
+            (sm_amp[last_i] * 100.0).round() / 100.0,
+        ]);
+    }
+
+    Some(curve)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_basic_pitch_posteriorgrams(
     note_frames: &[[f32; 88]],
     onset_frames: &[[f32; 88]],
+    contour_frames: Option<&[[f32; 264]]>,
     frame_sec: f32,
     min_midi: u8,
     max_midi: u8,
@@ -433,11 +556,21 @@ fn decode_basic_pitch_posteriorgrams(
                     u[p] = true;
                 }
                 let dur = ((clean_end - t) as f32 * frame_sec).min(6.0);
+                let curve = extract_basic_pitch_curve(
+                    note_frames,
+                    contour_frames,
+                    p,
+                    t,
+                    clean_end,
+                    frame_sec,
+                    peak_vel,
+                );
                 notes.push(NoteEvent {
                     midi: (p + 21) as u8,
                     time: t as f32 * frame_sec,
                     duration: dur,
                     velocity: peak_vel.clamp(0.32, 0.96),
+                    pitch_curve: curve,
                 });
             }
             t = clean_end.max(t + 1);
@@ -472,11 +605,21 @@ fn decode_basic_pitch_posteriorgrams(
             let clean_end = end.saturating_sub(misses).max(t + 1);
             if clean_end - t >= min_note_frames + 3 {
                 let dur = ((clean_end - t) as f32 * frame_sec).min(6.0);
+                let curve = extract_basic_pitch_curve(
+                    note_frames,
+                    contour_frames,
+                    p,
+                    t,
+                    clean_end,
+                    frame_sec,
+                    peak_vel,
+                );
                 notes.push(NoteEvent {
                     midi: (p + 21) as u8,
                     time: t as f32 * frame_sec,
                     duration: dur,
                     velocity: (peak_vel * 0.92).clamp(0.30, 0.94),
+                    pitch_curve: curve,
                 });
             }
             t = clean_end.max(t + 1);
@@ -522,9 +665,32 @@ pub fn merge_legato_notes(mut notes: Vec<NoteEvent>, max_gap_sec: f32) -> Vec<No
             let prev_end = last.time + last.duration;
             let gap = n.time - prev_end;
             if last.midi == n.midi && gap <= max_gap_sec {
+                let dt_shift = (n.time - last.time).max(0.0);
                 let new_end = (n.time + n.duration).max(prev_end);
                 last.duration = (new_end - last.time).min(8.0);
                 last.velocity = last.velocity.max(n.velocity);
+                // Stitch continuous pitch_curve smoothly across legato merge
+                if let Some(next_curve) = n.pitch_curve {
+                    let base = last.pitch_curve.get_or_insert_with(Vec::new);
+                    for pt in next_curve {
+                        let shifted_t = ((pt[0] + dt_shift) * 1000.0).round() / 1000.0;
+                        if shifted_t <= last.duration + 0.02
+                            && base.last().map(|p| shifted_t > p[0] + 0.015).unwrap_or(true)
+                        {
+                            base.push([shifted_t, pt[1], pt[2]]);
+                        }
+                    }
+                    if base.len() > 56 {
+                        let step = (base.len() + 47) / 48;
+                        let last_pt = *base.last().unwrap();
+                        let mut compact: Vec<[f32; 3]> =
+                            base.iter().step_by(step).copied().collect();
+                        if compact.last().map(|p| p[0] < last_pt[0]).unwrap_or(true) {
+                            compact.push(last_pt);
+                        }
+                        *base = compact;
+                    }
+                }
                 continue;
             }
         }
@@ -586,14 +752,16 @@ pub fn deduplicate_cross_track_notes(
 
     let mut all = Vec::with_capacity(piano.len() + guitar.len() + synth.len() + strings.len());
 
-    let mut push_all = |track: u8, list: &Vec<NoteEvent>, stem: &[f32]| {
+    let mut push_all = |track: u8, list: &Vec<NoteEvent>, stem: &[f32], prio: f32| {
         for n in list {
             let rms = if stem.is_empty() {
                 1.0
             } else {
                 local_stem_rms(stem, n.time, n.duration).max(1e-4)
             };
-            let score = rms * (0.4 + 0.6 * n.velocity);
+            // Dedicated physical stems (piano/guitar) beat catch-all residual `other` stem when locally active
+            let eff_prio = if prio == 1.0 || rms >= 0.012 { prio } else { 0.75 };
+            let score = rms * eff_prio * (0.4 + 0.6 * n.velocity);
             all.push(Tagged {
                 track,
                 note: n.clone(),
@@ -602,10 +770,10 @@ pub fn deduplicate_cross_track_notes(
         }
     };
 
-    push_all(0, piano, piano_stem);
-    push_all(1, guitar, guitar_stem);
-    push_all(2, synth, other_stem);
-    push_all(3, strings, other_stem);
+    push_all(0, piano, piano_stem, 2.60);
+    push_all(1, guitar, guitar_stem, 2.10);
+    push_all(2, synth, other_stem, 1.00);
+    push_all(3, strings, other_stem, 1.00);
 
     // Highest physical stem energy * velocity wins!
     all.sort_by(|a, b| b.score.total_cmp(&a.score));
@@ -784,6 +952,7 @@ pub fn transcribe_clean_stem(
                             time: info.0,
                             duration: dur.min(4.0),
                             velocity: info.1,
+                            pitch_curve: None,
                         });
                     }
                     to_remove.push(m);
@@ -804,6 +973,7 @@ pub fn transcribe_clean_stem(
                 time: start_t,
                 duration: dur.min(4.0),
                 velocity: vel,
+                pitch_curve: None,
             });
         }
     }
@@ -1350,8 +1520,8 @@ mod tests {
     #[test]
     fn routes_other_stem_to_synth_and_sustained_strings_only() {
         let notes = vec![
-            NoteEvent { midi: 72, time: 0.1, duration: 0.22, velocity: 0.8 },
-            NoteEvent { midi: 60, time: 0.5, duration: 0.75, velocity: 0.7 },
+            NoteEvent { midi: 72, time: 0.1, duration: 0.22, velocity: 0.8, pitch_curve: None },
+            NoteEvent { midi: 60, time: 0.5, duration: 0.75, velocity: 0.7, pitch_curve: None },
         ];
         let split = route_other_stem_notes(notes);
         assert_eq!(split.synth.len(), 1);
@@ -1363,9 +1533,9 @@ mod tests {
     #[test]
     fn legato_merge_combines_short_gap_same_pitch() {
         let notes = vec![
-            NoteEvent { midi: 64, time: 1.0, duration: 0.18, velocity: 0.65 },
-            NoteEvent { midi: 64, time: 1.25, duration: 0.20, velocity: 0.85 }, // gap 70ms <= 100ms
-            NoteEvent { midi: 64, time: 1.70, duration: 0.18, velocity: 0.70 }, // gap 250ms > 100ms
+            NoteEvent { midi: 64, time: 1.0, duration: 0.18, velocity: 0.65, pitch_curve: None },
+            NoteEvent { midi: 64, time: 1.25, duration: 0.20, velocity: 0.85, pitch_curve: None }, // gap 70ms <= 100ms
+            NoteEvent { midi: 64, time: 1.70, duration: 0.18, velocity: 0.70, pitch_curve: None }, // gap 250ms > 100ms
         ];
         let merged = merge_legato_notes(notes, 0.100);
         assert_eq!(merged.len(), 2);
@@ -1375,9 +1545,9 @@ mod tests {
 
     #[test]
     fn cross_track_dedup_keeps_strongest_physical_stem() {
-        let mut piano = vec![NoteEvent { midi: 69, time: 0.50, duration: 0.3, velocity: 0.85 }];
-        let mut guitar = vec![NoteEvent { midi: 69, time: 0.52, duration: 0.3, velocity: 0.80 }];
-        let mut synth = vec![NoteEvent { midi: 69, time: 0.49, duration: 0.3, velocity: 0.75 }];
+        let mut piano = vec![NoteEvent { midi: 69, time: 0.50, duration: 0.3, velocity: 0.85, pitch_curve: None }];
+        let mut guitar = vec![NoteEvent { midi: 69, time: 0.52, duration: 0.3, velocity: 0.80, pitch_curve: None }];
+        let mut synth = vec![NoteEvent { midi: 69, time: 0.49, duration: 0.3, velocity: 0.75, pitch_curve: None }];
         let mut strings = Vec::new();
         let piano_stem = vec![0.02f32; 44100]; // quiet bleed
         let guitar_stem = vec![0.45f32; 44100]; // dominant guitar!
@@ -1395,6 +1565,32 @@ mod tests {
         assert_eq!(guitar.len(), 1);
         assert!(piano.is_empty());
         assert!(synth.is_empty());
+    }
+
+    #[test]
+    fn cross_track_dedup_prioritizes_active_piano_over_louder_other_residual() {
+        // Real EDM scenario (e.g. Nevada): isolated piano stem is 0.06 RMS while catch-all `other`
+        // (pads + synths + reverb) is 0.14 RMS. Active piano must beat residual `other`!
+        let mut piano = vec![NoteEvent { midi: 60, time: 0.50, duration: 0.5, velocity: 0.78, pitch_curve: None }];
+        let mut guitar = Vec::new();
+        let mut synth = vec![NoteEvent { midi: 60, time: 0.51, duration: 0.3, velocity: 0.72, pitch_curve: None }];
+        let mut strings = vec![NoteEvent { midi: 60, time: 0.49, duration: 0.6, velocity: 0.70, pitch_curve: None }];
+        let piano_stem = vec![0.06f32; 44100];
+        let guitar_stem = vec![0.001f32; 44100];
+        let other_stem = vec![0.14f32; 44100];
+
+        deduplicate_cross_track_notes(
+            &mut piano,
+            &mut guitar,
+            &mut synth,
+            &mut strings,
+            &piano_stem,
+            &guitar_stem,
+            &other_stem,
+        );
+        assert_eq!(piano.len(), 1, "active piano stem must not be erased by residual other stem");
+        assert!(synth.is_empty());
+        assert!(strings.is_empty());
     }
 
     #[test]

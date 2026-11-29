@@ -36,7 +36,7 @@ impl OfflineSf2Synth {
         Ok(Self { synth })
     }
 
-    /// 9-instrument General MIDI program mapping:
+    /// 9-instrument General MIDI program + studio pan / reverb / chorus / volume staging:
     /// Ch 0: Acoustic Grand Piano (0)
     /// Ch 1: Overdriven Guitar (29)
     /// Ch 2: Electric Bass Finger (33)
@@ -47,19 +47,28 @@ impl OfflineSf2Synth {
     /// Ch 7: Synth Saw Lead (81)
     /// Ch 9: GM Percussion (standard channel 10)
     pub fn setup_9_instrument_band(&mut self) {
-        let programs = [
-            (0, 0),
-            (1, 29),
-            (2, 33),
-            (3, 52),
-            (4, 48),
-            (5, 61),
-            (6, 73),
-            (7, 81),
+        // (channel, gm_program, pan_0_127, vol_0_127, reverb_cc91, chorus_cc93)
+        let melodic = [
+            (0, 0, 58, 108, 42, 12),   // Piano: slightly left-center, hall depth
+            (1, 29, 42, 98, 28, 22),   // Electric Guitar: left stage, subtle stereo chorus
+            (2, 33, 64, 112, 8, 4),    // Bass: dead center, tight & dry
+            (3, 52, 64, 100, 52, 28),  // Vocals: center, airy plate reverb
+            (4, 48, 84, 90, 68, 48),   // Strings: wide right, lush hall + chorus
+            (5, 61, 76, 96, 46, 16),   // Brass: right-center, punchy
+            (6, 73, 50, 96, 54, 14),   // Woodwind/Flute: left-center, airy
+            (7, 81, 88, 96, 48, 56),   // Synth Lead: wide right, lush chorus shimmer
         ];
-        for (ch, prog) in programs {
+        for (ch, prog, pan, vol, rev, cho) in melodic {
             self.synth.process_midi_message(ch, 0xC0, prog, 0);
+            self.synth.process_midi_message(ch, 0xB0, 10, pan); // CC 10: Stereo Pan
+            self.synth.process_midi_message(ch, 0xB0, 7, vol);  // CC 7: Channel Volume
+            self.synth.process_midi_message(ch, 0xB0, 91, rev); // CC 91: Reverb Send
+            self.synth.process_midi_message(ch, 0xB0, 93, cho); // CC 93: Chorus Send
         }
+        // Ch 9: GM Drums (tight studio room)
+        self.synth.process_midi_message(9, 0xB0, 10, 64);
+        self.synth.process_midi_message(9, 0xB0, 7, 114);
+        self.synth.process_midi_message(9, 0xB0, 91, 22);
     }
 
     pub fn render_song_to_wav(&mut self, song: &SynthRenderSong, out_wav: &Path) -> Result<()> {
@@ -115,6 +124,30 @@ impl OfflineSf2Synth {
             }
             self.synth.render(&mut left[pos..end], &mut right[pos..end]);
             pos = end;
+        }
+
+        // Transparent studio peak normalization to -0.8 dBFS (0.91) with soft-knee safety ceiling
+        let peak = left
+            .iter()
+            .chain(right.iter())
+            .fold(0.0f32, |m, &x| m.max(x.abs()));
+        if peak > 1e-4 {
+            let gain = (0.91 / peak).clamp(0.25, 3.2);
+            let soft_clip = |v: f32| -> f32 {
+                let y = v * gain;
+                let a = y.abs();
+                if a <= 0.88 {
+                    y
+                } else {
+                    y.signum() * (0.88 + 0.09 * ((a - 0.88) / 0.09).tanh())
+                }
+            };
+            for s in left.iter_mut() {
+                *s = soft_clip(*s);
+            }
+            for s in right.iter_mut() {
+                *s = soft_clip(*s);
+            }
         }
 
         write_stereo_wav(out_wav, &left, &right, sr as u32)

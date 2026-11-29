@@ -13,6 +13,9 @@ pub struct NoteEvent {
     pub time: f32,
     pub duration: f32,
     pub velocity: f32,
+    /// Optional RipX-style continuous pitch/amplitude ribbon: `[[dt_sec, pitch_offset_semitones, amp_0_1], ...]`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_curve: Option<Vec<[f32; 3]>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,6 +274,7 @@ mod tests {
                 time: 1.0,
                 duration: 0.5,
                 velocity: 0.85,
+                pitch_curve: Some(vec![[0.0, 0.0, 0.7], [0.25, 0.18, 1.0], [0.5, -0.05, 0.5]]),
             }],
             bass: vec![],
             vocals: vec![],

@@ -12,6 +12,13 @@ export class AudioEngine {
   constructor() {
     this.ctx = null;
     this.masterGain = null;
+    this.masterLimiter = null;
+    this.synthDryBus = null;
+    this.synthComp = null;
+    this.reverbSend = null;
+    this.reverbNode = null;
+    this.instChannels = null;
+    this.pianoWave = null;
     this.noiseBuffer = null;
     this.streamAnalyser = null;
     this.videoSourceNode = null;
@@ -28,16 +35,130 @@ export class AudioEngine {
     this.startOffset = 0;
     this.startCtxTime = 0;
 
-    this.guitarCurve = this._makeDistortionCurve(26);
+    this.guitarCurve = this._makeDistortionCurve(18);
+  }
+
+  _buildReverbImpulse(ctx, seconds = 1.65, decay = 2.8) {
+    const sr = ctx.sampleRate;
+    const len = Math.floor(sr * seconds);
+    const preDelay = Math.floor(sr * 0.018);
+    const buf = ctx.createBuffer(2, len, sr);
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buf.getChannelData(ch);
+      let lp = 0;
+      for (let i = preDelay; i < len; i++) {
+        const t = (i - preDelay) / Math.max(1, len - preDelay);
+        const env = Math.pow(1 - t, decay);
+        const white = Math.random() * 2 - 1;
+        // Progressive high-frequency air damping for natural hall tail
+        const alpha = 0.55 - 0.35 * t;
+        lp = lp + alpha * (white - lp);
+        data[i] = lp * env * 0.65;
+      }
+    }
+    return buf;
+  }
+
+  _buildPianoWave(ctx) {
+    // Rich concert-grand harmonic profile (fundamental + balanced upper partials)
+    const real = new Float32Array([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    const imag = new Float32Array([0, 1.0, 0.54, 0.30, 0.21, 0.13, 0.09, 0.06, 0.04, 0.025, 0.015]);
+    return ctx.createPeriodicWave(real, imag, { disableNormalization: false });
   }
 
   ensureCtx() {
     if (!this.ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       this.ctx = new AC();
+
+      // Master bus + gentle transparent safety limiter (AI stems connect directly here — 0 coloration!)
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = 0.78;
-      this.masterGain.connect(this.ctx.destination);
+      this.masterGain.gain.value = 0.86;
+      this.masterLimiter = this.ctx.createDynamicsCompressor();
+      this.masterLimiter.threshold.value = -2.5;
+      this.masterLimiter.knee.value = 8;
+      this.masterLimiter.ratio.value = 4.0;
+      this.masterLimiter.attack.value = 0.004;
+      this.masterLimiter.release.value = 0.12;
+      this.masterGain.connect(this.masterLimiter);
+      this.masterLimiter.connect(this.ctx.destination);
+
+      // Studio Synth Bus: Warmth Low-Shelf + Crisp Air High-Shelf + Glue Compressor
+      this.synthDryBus = this.ctx.createGain();
+      this.synthDryBus.gain.value = 1.0;
+
+      const synthBodyEq = this.ctx.createBiquadFilter();
+      synthBodyEq.type = 'lowshelf';
+      synthBodyEq.frequency.value = 135;
+      synthBodyEq.gain.value = 1.8;
+
+      const synthAirEq = this.ctx.createBiquadFilter();
+      synthAirEq.type = 'highshelf';
+      synthAirEq.frequency.value = 4600;
+      synthAirEq.gain.value = 3.4;
+
+      this.synthComp = this.ctx.createDynamicsCompressor();
+      this.synthComp.threshold.value = -14;
+      this.synthComp.knee.value = 14;
+      this.synthComp.ratio.value = 3.2;
+      this.synthComp.attack.value = 0.006;
+      this.synthComp.release.value = 0.16;
+
+      this.synthDryBus.connect(synthBodyEq);
+      synthBodyEq.connect(synthAirEq);
+      synthAirEq.connect(this.synthComp);
+      this.synthComp.connect(this.masterGain);
+
+      // Lush Stereo Algorithmic Hall Reverb Send (high-passed @ 230 Hz so bass never muddies!)
+      this.reverbSend = this.ctx.createGain();
+      this.reverbSend.gain.value = 1.0;
+      this.reverbNode = this.ctx.createConvolver();
+      this.reverbNode.buffer = this._buildReverbImpulse(this.ctx, 1.65, 2.75);
+      const revHp = this.ctx.createBiquadFilter();
+      revHp.type = 'highpass';
+      revHp.frequency.value = 230;
+      const revReturn = this.ctx.createGain();
+      revReturn.gain.value = 0.28;
+      this.reverbSend.connect(this.reverbNode);
+      this.reverbNode.connect(revHp);
+      revHp.connect(revReturn);
+      revReturn.connect(this.synthComp);
+
+      // Pre-built per-instrument stereo pan & reverb send strips (zero extra nodes per note!)
+      const stripSpecs = {
+        piano:    { pan: -0.08, wet: 0.32 },
+        guitar:   { pan: -0.34, wet: 0.24 },
+        bass:     { pan:  0.00, wet: 0.04 },
+        vocals:   { pan:  0.00, wet: 0.40 },
+        strings:  { pan:  0.34, wet: 0.54 },
+        brass:    { pan:  0.22, wet: 0.34 },
+        woodwind: { pan: -0.22, wet: 0.44 },
+        synth:    { pan:  0.26, wet: 0.38 },
+        drums:    { pan:  0.00, wet: 0.15 }
+      };
+      this.instChannels = {};
+      for (const [id, spec] of Object.entries(stripSpecs)) {
+        const input = this.ctx.createGain();
+        input.gain.value = 1.0;
+        if (typeof this.ctx.createStereoPanner === 'function') {
+          const pan = this.ctx.createStereoPanner();
+          pan.pan.value = spec.pan;
+          input.connect(pan);
+          pan.connect(this.synthDryBus);
+        } else {
+          input.connect(this.synthDryBus);
+        }
+        if (spec.wet > 0) {
+          const wet = this.ctx.createGain();
+          wet.gain.value = spec.wet;
+          input.connect(wet);
+          wet.connect(this.reverbSend);
+        }
+        this.instChannels[id] = input;
+      }
+
+      this.pianoWave = this._buildPianoWave(this.ctx);
+
       const len = this.ctx.sampleRate;
       this.noiseBuffer = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
       const data = this.noiseBuffer.getChannelData(0);
@@ -47,6 +168,10 @@ export class AudioEngine {
       this.ctx.resume().catch(() => {});
     }
     return this.ctx;
+  }
+
+  _instOut(id) {
+    return (this.instChannels && this.instChannels[id]) || this.masterGain;
   }
 
   _makeDistortionCurve(amount) {
@@ -163,7 +288,7 @@ export class AudioEngine {
   _computeStemGain(stemKey, state) {
     const isAudible = (id) => (state.solo ? state.solo === id : !state.mute[id]);
     const vol = (id) => (state.volumes[id] ?? 1.0);
-    const mixScale = state.mixMode === 'hybrid' ? 0.82 : 1.0;
+    const mixScale = state.mixMode === 'hybrid' ? 0.85 : 1.0;
 
     if (stemKey === 'other') {
       const subIds = ['strings', 'brass', 'woodwind', 'synth'];
@@ -194,6 +319,84 @@ export class AudioEngine {
     }
   }
 
+  /**
+   * RipX-style instant single-note original-audio harmonic audition (works 100% offline on Android & PC!).
+   * Slices the target note's exact time span from its real separated stem and isolates its
+   * fundamental + 2nd..4th harmonics through a narrow comb-bandpass bank.
+   */
+  auditionNoteFromStem(instId, note) {
+    const stemMap = {
+      piano: 'piano',
+      guitar: 'guitar',
+      bass: 'bass',
+      vocals: 'vocals',
+      strings: 'other',
+      brass: 'other',
+      woodwind: 'other',
+      synth: 'other',
+      drums: 'drums'
+    };
+    const stemKey = stemMap[instId] || 'other';
+    const buf = this.stemBuffers && this.stemBuffers[stemKey];
+    if (!buf) {
+      // Fallback to upgraded studio synth on pure MIDI / Demo songs
+      this.playNote(instId, note, 1.0);
+      return false;
+    }
+
+    const ctx = this.ensureCtx();
+    const now = ctx.currentTime + 0.008;
+    const startSec = Math.max(0, Math.min(buf.duration - 0.05, Number(note.time || 0)));
+    const dur = Math.max(0.14, Math.min(2.2, Number(note.duration || 0.35), buf.duration - startSec));
+
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+
+    const env = ctx.createGain();
+    const fade = Math.min(0.018, dur * 0.25);
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime(1.05, now + fade);
+    env.gain.setValueAtTime(1.0, now + Math.max(fade, dur - fade));
+    env.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.03);
+
+    if (instId === 'drums') {
+      src.connect(env);
+      env.connect(this.masterGain);
+    } else {
+      const f0 = this._midiToFreq(note.midi || 60);
+      const combSum = ctx.createGain();
+      combSum.gain.value = 1.0;
+
+      // Isolate fundamental + harmonics 2..4 so you hear the original instrument's real timbre
+      const harmonicWeights = [1.0, 0.72, 0.45, 0.28];
+      for (let h = 0; h < harmonicWeights.length; h++) {
+        const fh = f0 * (h + 1);
+        if (fh > 11000) break;
+        const bp = ctx.createBiquadFilter();
+        bp.type = 'bandpass';
+        bp.frequency.value = fh;
+        bp.Q.value = h === 0 ? 11.0 : 14.0;
+        const hg = ctx.createGain();
+        hg.gain.value = harmonicWeights[h] * 1.45;
+        src.connect(bp);
+        bp.connect(hg);
+        hg.connect(combSum);
+      }
+
+      // Subtle 22% natural stem context keeps transient attack & air realistic
+      const dryTap = ctx.createGain();
+      dryTap.gain.value = 0.22;
+      src.connect(dryTap);
+      dryTap.connect(combSum);
+
+      combSum.connect(env);
+      env.connect(this.masterGain);
+    }
+
+    src.start(now, startSec, dur + 0.04);
+    return true;
+  }
+
   // ===========================================================================
   // 9-INSTRUMENT WEB AUDIO SYNTHESIZER (ZERO EXTERNAL SAMPLES)
   // ===========================================================================
@@ -217,87 +420,184 @@ export class AudioEngine {
     const ctx = this.ensureCtx();
     const now = ctx.currentTime;
     const freq = this._midiToFreq(midi);
-    const dur = Math.min(Math.max(duration || 0.4, 0.12), 2.4);
+    const dur = Math.min(Math.max(duration || 0.42, 0.14), 2.8);
+    const vel = Math.max(0.12, Math.min(1.3, velocity));
+    const dest = this._instOut('piano');
+
+    // Dual detuned concert-grand strings with rich harmonic PeriodicWave
     const osc1 = ctx.createOscillator();
     const osc2 = ctx.createOscillator();
-    osc1.type = 'triangle';
-    osc2.type = 'sine';
+    if (this.pianoWave) {
+      osc1.setPeriodicWave(this.pianoWave);
+      osc2.setPeriodicWave(this.pianoWave);
+    } else {
+      osc1.type = 'triangle';
+      osc2.type = 'sawtooth';
+    }
     osc1.frequency.setValueAtTime(freq, now);
-    osc2.frequency.setValueAtTime(freq * 2, now);
+    osc2.frequency.setValueAtTime(freq * 1.0014, now); // +2.4 cents natural unison shimmer
+
     const filter = ctx.createBiquadFilter();
     filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(Math.min(freq * 6, 8000), now);
-    filter.frequency.exponentialRampToValueAtTime(Math.max(freq * 1.4, 300), now + dur);
+    const openHz = Math.min(13500, Math.max(2400, freq * (5.5 + 7.5 * vel)));
+    const tailHz = Math.min(openHz * 0.7, Math.max(900, freq * 2.4));
+    filter.frequency.setValueAtTime(openHz, now);
+    filter.frequency.exponentialRampToValueAtTime(tailHz, now + dur * 0.85 + 0.12);
+
     const gain = ctx.createGain();
-    const peak = 0.21 * velocity;
+    const peak = 0.22 * vel;
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(peak, now + 0.012);
-    gain.gain.exponentialRampToValueAtTime(peak * 0.35, now + dur * 0.55);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.16);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.006);
+    gain.gain.exponentialRampToValueAtTime(peak * 0.46, now + Math.min(0.28, dur * 0.45));
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.24);
+
     const g2 = ctx.createGain();
-    g2.gain.value = 0.2;
+    g2.gain.value = 0.55;
     osc1.connect(filter);
     osc2.connect(g2);
     g2.connect(filter);
     filter.connect(gain);
-    gain.connect(this.masterGain);
+    gain.connect(dest);
+
+    // Crisp felt-hammer percussive attack transient (adds bright acoustic clarity)
+    const hammer = ctx.createBufferSource();
+    hammer.buffer = this.noiseBuffer;
+    const hbp = ctx.createBiquadFilter();
+    hbp.type = 'bandpass';
+    hbp.frequency.value = Math.min(5200, Math.max(1800, freq * 5.2));
+    hbp.Q.value = 2.2;
+    const hg = ctx.createGain();
+    hg.gain.setValueAtTime(0.048 * vel, now);
+    hg.gain.exponentialRampToValueAtTime(0.0001, now + 0.018);
+    hammer.connect(hbp);
+    hbp.connect(hg);
+    hg.connect(dest);
+
     osc1.start(now);
     osc2.start(now);
-    osc1.stop(now + dur + 0.2);
-    osc2.stop(now + dur + 0.2);
+    hammer.start(now);
+    osc1.stop(now + dur + 0.28);
+    osc2.stop(now + dur + 0.28);
+    hammer.stop(now + 0.025);
   }
 
   playGuitar(midi, duration = 0.4, velocity = 0.65) {
     const ctx = this.ensureCtx();
     const now = ctx.currentTime;
     const freq = this._midiToFreq(midi);
-    const dur = Math.min(Math.max(duration || 0.4, 0.14), 1.8);
-    const osc = ctx.createOscillator();
-    osc.type = 'sawtooth';
-    osc.frequency.setValueAtTime(freq, now);
+    const dur = Math.min(Math.max(duration || 0.4, 0.14), 2.0);
+    const vel = Math.max(0.12, Math.min(1.3, velocity));
+    const dest = this._instOut('guitar');
+
+    // Double-tracked slight-detuned saw oscillators -> tube overdrive -> wide bright amp cabinet
+    const o1 = ctx.createOscillator();
+    const o2 = ctx.createOscillator();
+    o1.type = 'sawtooth';
+    o2.type = 'sawtooth';
+    o1.frequency.setValueAtTime(freq, now);
+    o2.frequency.setValueAtTime(freq * 1.0024, now);
+
     const shaper = ctx.createWaveShaper();
     shaper.curve = this.guitarCurve;
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(Math.min(freq * 3.5, 3200), now);
-    filter.Q.value = 1.6;
+
+    const cabHp = ctx.createBiquadFilter();
+    cabHp.type = 'highpass';
+    cabHp.frequency.value = 115;
+
+    const cabPresence = ctx.createBiquadFilter();
+    cabPresence.type = 'peaking';
+    cabPresence.frequency.value = 2700;
+    cabPresence.Q.value = 1.1;
+    cabPresence.gain.value = 3.8;
+
+    const cabLp = ctx.createBiquadFilter();
+    cabLp.type = 'lowpass';
+    cabLp.frequency.setValueAtTime(Math.min(7200, Math.max(3800, freq * 9.0)), now);
+    cabLp.frequency.exponentialRampToValueAtTime(Math.min(5400, Math.max(2200, freq * 4.5)), now + dur);
+
     const gain = ctx.createGain();
-    const peak = 0.13 * velocity;
+    const peak = 0.135 * vel;
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(peak, now + 0.008);
-    gain.gain.exponentialRampToValueAtTime(peak * 0.42, now + dur * 0.6);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.1);
-    osc.connect(shaper);
-    shaper.connect(filter);
-    filter.connect(gain);
-    gain.connect(this.masterGain);
-    osc.start(now);
-    osc.stop(now + dur + 0.14);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.006);
+    gain.gain.exponentialRampToValueAtTime(peak * 0.56, now + dur * 0.55);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.14);
+
+    o1.connect(shaper);
+    o2.connect(shaper);
+    shaper.connect(cabHp);
+    cabHp.connect(cabPresence);
+    cabPresence.connect(cabLp);
+    cabLp.connect(gain);
+    gain.connect(dest);
+
+    // Subtle pick transient click for crisp riff articulation
+    const pick = ctx.createBufferSource();
+    pick.buffer = this.noiseBuffer;
+    const pbp = ctx.createBiquadFilter();
+    pbp.type = 'bandpass';
+    pbp.frequency.value = 3600;
+    pbp.Q.value = 1.8;
+    const pg = ctx.createGain();
+    pg.gain.setValueAtTime(0.032 * vel, now);
+    pg.gain.exponentialRampToValueAtTime(0.0001, now + 0.012);
+    pick.connect(pbp);
+    pbp.connect(pg);
+    pg.connect(dest);
+
+    o1.start(now);
+    o2.start(now);
+    pick.start(now);
+    o1.stop(now + dur + 0.18);
+    o2.stop(now + dur + 0.18);
+    pick.stop(now + 0.02);
   }
 
   playBass(midi, duration = 0.45, velocity = 0.8) {
     const ctx = this.ensureCtx();
     const now = ctx.currentTime;
     const freq = this._midiToFreq(midi);
-    const dur = Math.min(Math.max(duration || 0.45, 0.15), 2.0);
+    const dur = Math.min(Math.max(duration || 0.45, 0.16), 2.2);
+    const vel = Math.max(0.12, Math.min(1.3, velocity));
+    const dest = this._instOut('bass');
+
+    // Layer 1: tight fundamental sine sub + Layer 2: articulate sawtooth finger/pick harmonics
+    const sub = ctx.createOscillator();
+    sub.type = 'sine';
+    sub.frequency.setValueAtTime(freq, now);
+
     const osc = ctx.createOscillator();
     osc.type = 'sawtooth';
     osc.frequency.setValueAtTime(freq, now);
+
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(Math.min(freq * 4.5, 900), now);
-    lp.frequency.exponentialRampToValueAtTime(Math.max(freq * 1.5, 140), now + dur);
+    lp.Q.value = 1.2;
+    lp.frequency.setValueAtTime(Math.min(2400, Math.max(950, freq * 9.0)), now);
+    lp.frequency.exponentialRampToValueAtTime(Math.max(380, freq * 2.4), now + dur * 0.8);
+
+    const subGain = ctx.createGain();
+    subGain.gain.value = 0.65;
+    const oscGain = ctx.createGain();
+    oscGain.gain.value = 0.45;
+
     const gain = ctx.createGain();
-    const peak = 0.27 * velocity;
+    const peak = 0.28 * vel;
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(peak, now + 0.015);
-    gain.gain.exponentialRampToValueAtTime(peak * 0.55, now + dur * 0.7);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.1);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.010);
+    gain.gain.exponentialRampToValueAtTime(peak * 0.62, now + dur * 0.68);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.12);
+
+    sub.connect(subGain);
+    subGain.connect(gain);
     osc.connect(lp);
-    lp.connect(gain);
-    gain.connect(this.masterGain);
+    lp.connect(oscGain);
+    oscGain.connect(gain);
+    gain.connect(dest);
+
+    sub.start(now);
     osc.start(now);
-    osc.stop(now + dur + 0.14);
+    sub.stop(now + dur + 0.16);
+    osc.stop(now + dur + 0.16);
   }
 
   playVocals(midi, duration = 0.65, velocity = 0.7) {
@@ -305,74 +605,96 @@ export class AudioEngine {
     const now = ctx.currentTime;
     const freq = this._midiToFreq(midi);
     const dur = Math.min(Math.max(duration || 0.6, 0.2), 2.8);
+    const vel = Math.max(0.12, Math.min(1.3, velocity));
+    const dest = this._instOut('vocals');
+
     const osc = ctx.createOscillator();
     osc.type = 'sawtooth';
     osc.frequency.setValueAtTime(freq, now);
-    // Gentle vocal vibrato LFO
+    const o2 = ctx.createOscillator();
+    o2.type = 'triangle';
+    o2.frequency.setValueAtTime(freq * 1.002, now);
+
+    // Gentle expressive vibrato LFO
     const lfo = ctx.createOscillator();
     const lfoGain = ctx.createGain();
-    lfo.frequency.value = 5.4;
-    lfoGain.gain.value = freq * 0.007;
+    lfo.frequency.value = 5.3;
+    lfoGain.gain.setValueAtTime(0.0, now);
+    lfoGain.gain.linearRampToValueAtTime(freq * 0.0065, now + Math.min(0.18, dur * 0.4));
     lfo.connect(lfoGain);
     lfoGain.connect(osc.frequency);
+    lfoGain.connect(o2.frequency);
 
-    // Dual vowel formant bandpass filters ("Ah/Oo")
+    // 3 vowel formants including bright 2800 Hz "singer's formant" for airy clarity
     const f1 = ctx.createBiquadFilter();
-    f1.type = 'bandpass';
-    f1.frequency.value = 720;
-    f1.Q.value = 4.2;
+    f1.type = 'bandpass'; f1.frequency.value = 690; f1.Q.value = 3.2;
     const f2 = ctx.createBiquadFilter();
-    f2.type = 'bandpass';
-    f2.frequency.value = 1280;
-    f2.Q.value = 5.0;
+    f2.type = 'bandpass'; f2.frequency.value = 1280; f2.Q.value = 3.8;
+    const f3 = ctx.createBiquadFilter();
+    f3.type = 'bandpass'; f3.frequency.value = 2800; f3.Q.value = 3.2;
 
     const gain = ctx.createGain();
-    const peak = 0.18 * velocity;
+    const peak = 0.19 * vel;
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(peak, now + Math.min(0.09, dur * 0.3));
-    gain.gain.setValueAtTime(peak * 0.85, now + dur * 0.75);
+    gain.gain.linearRampToValueAtTime(peak, now + Math.min(0.065, dur * 0.25));
+    gain.gain.setValueAtTime(peak * 0.86, now + dur * 0.76);
     gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.18);
 
-    osc.connect(f1);
-    osc.connect(f2);
-    f1.connect(gain);
-    f2.connect(gain);
-    gain.connect(this.masterGain);
+    osc.connect(f1); osc.connect(f2); osc.connect(f3);
+    o2.connect(f1);  o2.connect(f2);
+    f1.connect(gain); f2.connect(gain); f3.connect(gain);
+    gain.connect(dest);
 
     lfo.start(now);
     osc.start(now);
+    o2.start(now);
     lfo.stop(now + dur + 0.22);
     osc.stop(now + dur + 0.22);
+    o2.stop(now + dur + 0.22);
   }
 
   playStrings(midi, duration = 0.8, velocity = 0.55) {
     const ctx = this.ensureCtx();
     const now = ctx.currentTime;
     const freq = this._midiToFreq(midi);
-    const dur = Math.min(Math.max(duration || 0.8, 0.25), 3.0);
-    const o1 = ctx.createOscillator();
-    const o2 = ctx.createOscillator();
-    o1.type = 'sawtooth';
-    o2.type = 'sawtooth';
-    o1.frequency.setValueAtTime(freq, now);
-    o2.frequency.setValueAtTime(freq * 1.004, now);
+    const dur = Math.min(Math.max(duration || 0.8, 0.25), 3.4);
+    const vel = Math.max(0.12, Math.min(1.3, velocity));
+    const dest = this._instOut('strings');
+
+    // Lush 3-voice detuned silky string ensemble with airy highs up to 6800 Hz
+    const detunes = [0.996, 1.0, 1.0042];
+    const oscs = detunes.map((d) => {
+      const o = ctx.createOscillator();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(freq * d, now);
+      return o;
+    });
+
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.value = 180;
+
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.frequency.setValueAtTime(2200, now);
+    lp.frequency.setValueAtTime(3600, now);
+    lp.frequency.linearRampToValueAtTime(Math.min(7200, Math.max(4600, freq * 8)), now + Math.min(0.28, dur * 0.45));
+
     const gain = ctx.createGain();
-    const peak = 0.10 * velocity;
+    const peak = 0.095 * vel;
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(peak, now + Math.min(0.14, dur * 0.35));
-    gain.gain.setValueAtTime(peak * 0.85, now + dur * 0.75);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.25);
-    o1.connect(lp);
-    o2.connect(lp);
+    gain.gain.linearRampToValueAtTime(peak, now + Math.min(0.13, dur * 0.32));
+    gain.gain.setValueAtTime(peak * 0.88, now + dur * 0.78);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.32);
+
+    oscs.forEach((o) => o.connect(hp));
+    hp.connect(lp);
     lp.connect(gain);
-    gain.connect(this.masterGain);
-    o1.start(now);
-    o2.start(now);
-    o1.stop(now + dur + 0.28);
-    o2.stop(now + dur + 0.28);
+    gain.connect(dest);
+
+    oscs.forEach((o) => {
+      o.start(now);
+      o.stop(now + dur + 0.36);
+    });
   }
 
   playBrass(midi, duration = 0.5, velocity = 0.72) {
@@ -380,36 +702,39 @@ export class AudioEngine {
     const now = ctx.currentTime;
     const freq = this._midiToFreq(midi);
     const dur = Math.min(Math.max(duration || 0.45, 0.15), 2.2);
+    const vel = Math.max(0.12, Math.min(1.3, velocity));
+    const dest = this._instOut('brass');
+
     const o1 = ctx.createOscillator();
     const o2 = ctx.createOscillator();
     o1.type = 'sawtooth';
     o2.type = 'sawtooth';
     o1.frequency.setValueAtTime(freq, now);
-    o2.frequency.setValueAtTime(freq * 1.0025, now);
+    o2.frequency.setValueAtTime(freq * 1.0028, now);
 
-    // Classic brass filter swell
+    // Bright punchy horn swell up to 7500 Hz
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.Q.value = 2.0;
-    lp.frequency.setValueAtTime(Math.max(400, freq * 1.4), now);
-    lp.frequency.linearRampToValueAtTime(Math.min(4800, freq * 6.5), now + 0.065);
-    lp.frequency.exponentialRampToValueAtTime(Math.max(550, freq * 2.8), now + dur);
+    lp.Q.value = 1.8;
+    lp.frequency.setValueAtTime(Math.max(600, freq * 1.8), now);
+    lp.frequency.linearRampToValueAtTime(Math.min(7600, freq * 8.5), now + 0.055);
+    lp.frequency.exponentialRampToValueAtTime(Math.max(950, freq * 3.4), now + dur);
 
     const gain = ctx.createGain();
-    const peak = 0.14 * velocity;
+    const peak = 0.145 * vel;
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(peak, now + 0.035);
-    gain.gain.setValueAtTime(peak * 0.82, now + dur * 0.72);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.12);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.028);
+    gain.gain.setValueAtTime(peak * 0.84, now + dur * 0.72);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.14);
 
     o1.connect(lp);
     o2.connect(lp);
     lp.connect(gain);
-    gain.connect(this.masterGain);
+    gain.connect(dest);
     o1.start(now);
     o2.start(now);
-    o1.stop(now + dur + 0.16);
-    o2.stop(now + dur + 0.16);
+    o1.stop(now + dur + 0.18);
+    o2.stop(now + dur + 0.18);
   }
 
   playWoodwind(midi, duration = 0.55, velocity = 0.65) {
@@ -417,6 +742,9 @@ export class AudioEngine {
     const now = ctx.currentTime;
     const freq = this._midiToFreq(midi);
     const dur = Math.min(Math.max(duration || 0.5, 0.16), 2.4);
+    const vel = Math.max(0.12, Math.min(1.3, velocity));
+    const dest = this._instOut('woodwind');
+
     const osc = ctx.createOscillator();
     osc.type = 'sine';
     osc.frequency.setValueAtTime(freq, now);
@@ -425,39 +753,39 @@ export class AudioEngine {
     o2.type = 'triangle';
     o2.frequency.setValueAtTime(freq * 2, now);
     const g2 = ctx.createGain();
-    g2.gain.value = 0.12;
+    g2.gain.value = 0.16;
 
-    // Soft breathy chiff noise
+    // Airy flute embouchure chiff
     const breath = ctx.createBufferSource();
     breath.buffer = this.noiseBuffer;
     const bp = ctx.createBiquadFilter();
     bp.type = 'bandpass';
-    bp.frequency.value = Math.min(5500, freq * 2.5);
-    bp.Q.value = 4.0;
+    bp.frequency.value = Math.min(6800, Math.max(3000, freq * 3.2));
+    bp.Q.value = 3.2;
     const bg = ctx.createGain();
-    bg.gain.setValueAtTime(0.035 * velocity, now);
-    bg.gain.exponentialRampToValueAtTime(0.0001, now + 0.09);
+    bg.gain.setValueAtTime(0.042 * vel, now);
+    bg.gain.exponentialRampToValueAtTime(0.0001, now + 0.095);
 
     const gain = ctx.createGain();
-    const peak = 0.17 * velocity;
+    const peak = 0.175 * vel;
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(peak, now + 0.055);
-    gain.gain.setValueAtTime(peak * 0.84, now + dur * 0.72);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.14);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.045);
+    gain.gain.setValueAtTime(peak * 0.85, now + dur * 0.74);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.16);
 
     osc.connect(gain);
     o2.connect(g2);
     g2.connect(gain);
     breath.connect(bp);
     bp.connect(bg);
-    bg.connect(this.masterGain);
-    gain.connect(this.masterGain);
+    bg.connect(dest);
+    gain.connect(dest);
 
     osc.start(now);
     o2.start(now);
     breath.start(now);
-    osc.stop(now + dur + 0.18);
-    o2.stop(now + dur + 0.18);
+    osc.stop(now + dur + 0.2);
+    o2.stop(now + dur + 0.2);
     breath.stop(now + 0.12);
   }
 
@@ -465,96 +793,139 @@ export class AudioEngine {
     const ctx = this.ensureCtx();
     const now = ctx.currentTime;
     const freq = this._midiToFreq(midi);
-    const dur = Math.min(Math.max(duration || 0.4, 0.12), 2.0);
-    const osc = ctx.createOscillator();
-    osc.type = 'square';
-    osc.frequency.setValueAtTime(freq, now);
+    const dur = Math.min(Math.max(duration || 0.36, 0.12), 2.2);
+    const vel = Math.max(0.12, Math.min(1.3, velocity));
+    const dest = this._instOut('synth');
+
+    // Bright 3-voice EDM SuperSaw lead/pluck (crisp highs up to 11.5 kHz!)
+    const detunes = [0.9942, 1.0, 1.0058];
+    const oscs = detunes.map((d) => {
+      const o = ctx.createOscillator();
+      o.type = 'sawtooth';
+      o.frequency.setValueAtTime(freq * d, now);
+      return o;
+    });
+
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.Q.value = 3.2;
-    lp.frequency.setValueAtTime(Math.min(freq * 5, 5200), now);
-    lp.frequency.exponentialRampToValueAtTime(Math.max(freq * 1.5, 400), now + dur);
+    lp.Q.value = 1.6;
+    const startHz = Math.min(11500, Math.max(3600, freq * (8 + 6 * vel)));
+    const endHz = Math.min(startHz * 0.75, Math.max(1500, freq * 3.0));
+    lp.frequency.setValueAtTime(startHz, now);
+    lp.frequency.exponentialRampToValueAtTime(endHz, now + dur * 0.85 + 0.08);
+
     const gain = ctx.createGain();
-    const peak = 0.095 * velocity;
+    const peak = 0.095 * vel;
     gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(peak, now + 0.015);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.12);
-    osc.connect(lp);
+    gain.gain.linearRampToValueAtTime(peak, now + 0.007);
+    gain.gain.exponentialRampToValueAtTime(peak * 0.58, now + dur * 0.55);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.16);
+
+    oscs.forEach((o) => o.connect(lp));
     lp.connect(gain);
-    gain.connect(this.masterGain);
-    osc.start(now);
-    osc.stop(now + dur + 0.15);
+    gain.connect(dest);
+    oscs.forEach((o) => {
+      o.start(now);
+      o.stop(now + dur + 0.2);
+    });
   }
 
   playDrum(type, velocity = 0.8) {
     const ctx = this.ensureCtx();
     const now = ctx.currentTime;
+    const vel = Math.max(0.15, Math.min(1.3, velocity));
+    const dest = this._instOut('drums');
+
     if (type === 'kick') {
+      // Deep punchy sine drop + crisp beater click transient
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
       osc.type = 'sine';
-      osc.frequency.setValueAtTime(148, now);
-      osc.frequency.exponentialRampToValueAtTime(42, now + 0.12);
-      gain.gain.setValueAtTime(0.5 * velocity, now);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.26);
+      osc.frequency.setValueAtTime(158, now);
+      osc.frequency.exponentialRampToValueAtTime(44, now + 0.11);
+      gain.gain.setValueAtTime(0.56 * vel, now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.28);
       osc.connect(gain);
-      gain.connect(this.masterGain);
+      gain.connect(dest);
       osc.start(now);
-      osc.stop(now + 0.28);
+      osc.stop(now + 0.30);
+
+      const click = ctx.createBufferSource();
+      click.buffer = this.noiseBuffer;
+      const cbp = ctx.createBiquadFilter();
+      cbp.type = 'bandpass';
+      cbp.frequency.value = 2600;
+      cbp.Q.value = 1.5;
+      const cg = ctx.createGain();
+      cg.gain.setValueAtTime(0.16 * vel, now);
+      cg.gain.exponentialRampToValueAtTime(0.0001, now + 0.014);
+      click.connect(cbp);
+      cbp.connect(cg);
+      cg.connect(dest);
+      click.start(now);
+      click.stop(now + 0.02);
     } else if (type === 'tom_low' || type === 'tom_high') {
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
-      osc.type = 'sine';
-      const startF = type === 'tom_high' ? 235 : 155;
-      const endF = type === 'tom_high' ? 128 : 82;
+      osc.type = 'triangle';
+      const startF = type === 'tom_high' ? 245 : 162;
+      const endF = type === 'tom_high' ? 128 : 80;
       osc.frequency.setValueAtTime(startF, now);
-      osc.frequency.exponentialRampToValueAtTime(endF, now + 0.18);
-      gain.gain.setValueAtTime(0.36 * velocity, now);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.26);
+      osc.frequency.exponentialRampToValueAtTime(endF, now + 0.17);
+      gain.gain.setValueAtTime(0.38 * vel, now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.27);
       osc.connect(gain);
-      gain.connect(this.masterGain);
+      gain.connect(dest);
       osc.start(now);
-      osc.stop(now + 0.28);
+      osc.stop(now + 0.29);
     } else if (type === 'snare') {
+      // Crisp bright snare wires (high-passed air + mid crack) + warm shell body
       const noise = ctx.createBufferSource();
       noise.buffer = this.noiseBuffer;
       const hp = ctx.createBiquadFilter();
       hp.type = 'highpass';
-      hp.frequency.value = 1100;
+      hp.frequency.value = 1600;
+      const shelf = ctx.createBiquadFilter();
+      shelf.type = 'highshelf';
+      shelf.frequency.value = 5000;
+      shelf.gain.value = 4.5;
       const ng = ctx.createGain();
-      ng.gain.setValueAtTime(0.25 * velocity, now);
-      ng.gain.exponentialRampToValueAtTime(0.0001, now + 0.15);
+      ng.gain.setValueAtTime(0.28 * vel, now);
+      ng.gain.exponentialRampToValueAtTime(0.0001, now + 0.16);
       noise.connect(hp);
-      hp.connect(ng);
-      ng.connect(this.masterGain);
+      hp.connect(shelf);
+      shelf.connect(ng);
+      ng.connect(dest);
       noise.start(now);
-      noise.stop(now + 0.17);
+      noise.stop(now + 0.18);
+
       const osc = ctx.createOscillator();
       const og = ctx.createGain();
       osc.type = 'triangle';
-      osc.frequency.setValueAtTime(210, now);
-      osc.frequency.exponentialRampToValueAtTime(115, now + 0.08);
-      og.gain.setValueAtTime(0.2 * velocity, now);
+      osc.frequency.setValueAtTime(220, now);
+      osc.frequency.exponentialRampToValueAtTime(125, now + 0.075);
+      og.gain.setValueAtTime(0.24 * vel, now);
       og.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
       osc.connect(og);
-      og.connect(this.masterGain);
+      og.connect(dest);
       osc.start(now);
       osc.stop(now + 0.14);
     } else {
+      // Crisp airy cymbals (hihat / ride / crash) with bright top sheen
       const noise = ctx.createBufferSource();
       noise.buffer = this.noiseBuffer;
       const hp = ctx.createBiquadFilter();
       hp.type = 'highpass';
-      hp.frequency.value = type === 'crash' ? 3800 : type === 'ride' ? 5400 : 7500;
-      const dur = type === 'crash' ? 0.52 : type === 'ride' ? 0.28 : 0.065;
+      hp.frequency.value = type === 'crash' ? 4200 : type === 'ride' ? 5800 : 8200;
+      const dur = type === 'crash' ? 0.58 : type === 'ride' ? 0.30 : 0.072;
       const ng = ctx.createGain();
-      ng.gain.setValueAtTime((type === 'crash' ? 0.21 : type === 'ride' ? 0.14 : 0.12) * velocity, now);
+      ng.gain.setValueAtTime((type === 'crash' ? 0.22 : type === 'ride' ? 0.15 : 0.13) * vel, now);
       ng.gain.exponentialRampToValueAtTime(0.0001, now + dur);
       noise.connect(hp);
       hp.connect(ng);
-      ng.connect(this.masterGain);
+      ng.connect(dest);
       noise.start(now);
-      noise.stop(now + dur + 0.03);
+      noise.stop(now + dur + 0.04);
     }
   }
 }

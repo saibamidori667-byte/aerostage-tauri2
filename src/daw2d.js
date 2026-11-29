@@ -68,8 +68,11 @@ export class Daw2DView {
     const rect = this.wrap.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const dpr = Math.min(window.devicePixelRatio || 1, this.state.ecoMode ? 1.0 : 1.5);
-    this.canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-    this.canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+    const nextW = Math.max(1, Math.floor(rect.width * dpr));
+    const nextH = Math.max(1, Math.floor(rect.height * dpr));
+    if (this.canvas.width === nextW && this.canvas.height === nextH) return;
+    this.canvas.width = nextW;
+    this.canvas.height = nextH;
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
@@ -271,9 +274,10 @@ export class Daw2DView {
       ctx.fillText(label, x + 4, this.RULER_H - 13);
     }
 
-    // 4. Draw Notes across all 9 lanes
+    // 4. Draw Notes across all 9 lanes (batched per lane — zero per-note CanvasGradient allocations at 144 FPS!)
     const visStartT = scrollX / pxPerSec - 2;
     const visEndT = (scrollX + W) / pxPerSec + 1;
+    const hitNotes = [];
 
     for (let idx = 0; idx < laneCount; idx++) {
       const inst = INSTRUMENTS[idx];
@@ -282,7 +286,19 @@ export class Daw2DView {
       const padY = Math.min(6, laneH * 0.14);
       const usableH = Math.max(10, laneH - padY * 2);
       const notes = this.state.notes[inst.id] || [];
+      if (notes.length === 0) continue;
+
       const barH = Math.max(4.5, Math.min(11, usableH * 0.22));
+      const minW = inst.id === 'drums' ? 8 : 5;
+      const midiSpan = Math.max(1, inst.maxMidi - inst.minMidi);
+      const yRange = usableH - barH;
+      hitNotes.length = 0;
+
+      // Batch 1: main note bodies for this lane in a single path + fill
+      ctx.globalAlpha = audible ? 0.85 : 0.16;
+      ctx.fillStyle = inst.color;
+      ctx.beginPath();
+      let drawnBody = false;
 
       for (let i = 0; i < notes.length; i++) {
         const n = notes[i];
@@ -291,16 +307,52 @@ export class Daw2DView {
         if (nEnd < visStartT || n.time > visEndT) continue;
 
         const x = n.time * pxPerSec - scrollX;
-        const w = Math.max(inst.id === 'drums' ? 8 : 5, dur * pxPerSec);
-        const normPitch = Math.max(0, Math.min(1, (n.midi - inst.minMidi) / Math.max(1, inst.maxMidi - inst.minMidi)));
-        const y = y0 + padY + (1 - normPitch) * (usableH - barH);
-        const isHit = audible && t >= n.time && t <= nEnd;
+        const w = Math.max(minW, dur * pxPerSec);
+        const normPitch = Math.max(0, Math.min(1, (n.midi - inst.minMidi) / midiSpan));
+        const y = y0 + padY + (1 - normPitch) * yRange;
 
+        if (audible && t >= n.time && t <= nEnd) {
+          hitNotes.push({ n, x, y, w });
+          continue;
+        }
+        if (w < 7) {
+          ctx.rect(x, y, w, barH);
+        } else {
+          ctx.roundRect(x, y, w, barH, 2.5);
+        }
+        drawnBody = true;
+      }
+      if (drawnBody) ctx.fill();
+
+      // Subtle top neon highlight strip for non-hit notes when audible (also 1 batched fill)
+      if (audible && drawnBody) {
+        ctx.globalAlpha = 0.42;
+        ctx.fillStyle = inst.glow;
+        ctx.beginPath();
+        for (let i = 0; i < notes.length; i++) {
+          const n = notes[i];
+          const dur = n.duration || 0.16;
+          const nEnd = n.time + dur;
+          if (nEnd < visStartT || n.time > visEndT) continue;
+          if (t >= n.time && t <= nEnd) continue;
+          const x = n.time * pxPerSec - scrollX;
+          const w = Math.max(minW, dur * pxPerSec);
+          const normPitch = Math.max(0, Math.min(1, (n.midi - inst.minMidi) / midiSpan));
+          const y = y0 + padY + (1 - normPitch) * yRange;
+          ctx.rect(x + 1, y, Math.max(2, w - 2), 1.6);
+        }
+        ctx.fill();
+      }
+
+      // Active hit notes rendered on top with glow + pitch/drum tag
+      if (hitNotes.length > 0) {
         ctx.save();
-        if (!audible) ctx.globalAlpha = 0.16;
-        if (isHit) {
+        ctx.globalAlpha = 1.0;
+        ctx.font = 'bold 9.5px ui-monospace, monospace';
+        for (let h = 0; h < hitNotes.length; h++) {
+          const { n, x, y, w } = hitNotes[h];
           ctx.shadowColor = inst.color;
-          ctx.shadowBlur = 14;
+          ctx.shadowBlur = 12;
           ctx.fillStyle = '#ffffff';
           ctx.beginPath();
           ctx.roundRect(x - 1, y - 1, w + 2, barH + 2, 3);
@@ -313,22 +365,13 @@ export class Daw2DView {
 
           ctx.shadowBlur = 0;
           ctx.fillStyle = '#ffffff';
-          ctx.font = 'bold 9.5px ui-monospace, monospace';
           const tag = inst.id === 'drums' ? (n.type || 'HIT').toUpperCase().replace('_', ' ') : midiToName(n.midi);
           ctx.fillText(tag, Math.max(4, x + w + 4), y + barH);
-        } else {
-          const grad = ctx.createLinearGradient(x, y, x + w, y);
-          grad.addColorStop(0, inst.color);
-          grad.addColorStop(1, inst.glow);
-          ctx.fillStyle = grad;
-          ctx.globalAlpha = audible ? 0.84 : 0.16;
-          ctx.beginPath();
-          ctx.roundRect(x, y, w, barH, 2.5);
-          ctx.fill();
         }
         ctx.restore();
       }
     }
+    ctx.globalAlpha = 1.0;
 
     // 5. Glowing Vertical Playhead Line
     const playX = t * pxPerSec - scrollX;

@@ -325,6 +325,16 @@ pub fn start_server(
             cmd.env("AEROSTAGE_BASIC_PITCH_ONNX", bp);
         }
     }
+    if let Some(ff) = crate::audio_decode::resolve_ffmpeg_binary() {
+        if ff.is_file() {
+            cmd.env("AEROSTAGE_FFMPEG_BIN", &ff);
+            if let Some(parent) = ff.parent() {
+                let cur_path = std::env::var("PATH").unwrap_or_default();
+                let sep = if cfg!(target_os = "windows") { ";" } else { ":" };
+                cmd.env("PATH", format!("{}{sep}{cur_path}", parent.display()));
+            }
+        }
+    }
     if let Some(t) = token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.env("AEROSTAGE_API_TOKEN", t);
     }

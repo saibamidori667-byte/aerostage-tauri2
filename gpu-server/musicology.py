@@ -264,13 +264,19 @@ def soft_quantize_notes_16th(
     out: List[Dict[str, Any]] = []
     for n in notes:
         t_on = float(n["time"])
-        t_off = t_on + float(n["duration"])
+        old_dur = max(0.02, float(n["duration"]))
+        t_off = t_on + old_dur
         q_on = _snap_time_soft(t_on, grid_16th, strength)
         q_off = _snap_time_soft(t_off, grid_16th, strength)
         dur = max(min_dur, min(8.0, q_off - q_on))
         item = dict(n)
         item["time"] = round(q_on, 4)
         item["duration"] = round(dur, 4)
+        if item.get("pitch_curve"):
+            scale = dur / old_dur
+            item["pitch_curve"] = [
+                [round(float(pt[0]) * scale, 3), pt[1], pt[2]] for pt in item["pitch_curve"]
+            ]
         out.append(item)
 
     out.sort(key=lambda x: x["time"])
@@ -319,9 +325,24 @@ def merge_legato_notes(notes: List[Dict[str, Any]], max_gap_sec: float) -> List[
             last = merged[-1]
             prev_end = last["time"] + last["duration"]
             if last["midi"] == n["midi"] and (n["time"] - prev_end) <= max_gap_sec:
+                dt_shift = max(0.0, float(n["time"]) - float(last["time"]))
                 new_end = max(prev_end, n["time"] + n["duration"])
                 last["duration"] = round(min(8.0, new_end - last["time"]), 4)
                 last["velocity"] = round(max(last["velocity"], n["velocity"]), 4)
+                next_curve = n.get("pitch_curve")
+                if next_curve:
+                    base = list(last.get("pitch_curve") or [])
+                    for pt in next_curve:
+                        st = round(float(pt[0]) + dt_shift, 3)
+                        if st <= last["duration"] + 0.02 and (not base or st > base[-1][0] + 0.015):
+                            base.append([st, pt[1], pt[2]])
+                    if len(base) > 56:
+                        step = (len(base) + 47) // 48
+                        compact = base[::step]
+                        if compact[-1][0] < base[-1][0]:
+                            compact.append(base[-1])
+                        base = compact
+                    last["pitch_curve"] = base
                 continue
         merged.append(dict(n))
     merged = [n for n in merged if n["duration"] >= 0.085]
@@ -357,19 +378,28 @@ def deduplicate_cross_track_notes(
     guitar_stem_raw: np.ndarray,
     other_stem_raw: np.ndarray,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """50ms cross-track same-MIDI deduplication ranked by unnormalized physical stem local RMS * velocity."""
+    """
+    50ms cross-track same-MIDI deduplication ranked by unnormalized physical stem RMS * velocity.
+    Crucially, `piano` and `guitar` are dedicated physical instrument stems whereas `other`
+    (`synth`/`strings`) is a catch-all residual bucket (pads + reverb + synths summed together,
+    naturally 2x–3x louder RMS!). When a dedicated stem has genuine local energy (rms >= 0.012),
+    grant it a dedicated-stem priority multiplier (piano 2.6x, guitar 2.1x) so layered EDM pads
+    in `other` never wipe out real piano chords (like Nevada's intro/verse piano!).
+    """
     items: List[Tuple[float, int, Dict[str, Any]]] = []
-    for idx, (lst, stem) in enumerate(
-        [
-            (piano, piano_stem_raw),
-            (guitar, guitar_stem_raw),
-            (synth, other_stem_raw),
-            (strings, other_stem_raw),
-        ]
-    ):
+    # (track_idx, notes, raw_stem, dedicated_priority_boost)
+    specs = [
+        (0, piano, piano_stem_raw, 2.60),
+        (1, guitar, guitar_stem_raw, 2.10),
+        (2, synth, other_stem_raw, 1.00),
+        (3, strings, other_stem_raw, 1.00),
+    ]
+    for idx, lst, stem, prio in specs:
         for n in lst:
             rms = 1.0 if stem.size == 0 else max(1e-4, _local_stem_rms(stem, n["time"], n["duration"]))
-            score = rms * (0.4 + 0.6 * float(n["velocity"]))
+            # Only apply dedicated-stem priority when the stem actually has real local energy (not silent bleed)
+            eff_prio = prio if (prio == 1.0 or rms >= 0.012) else 0.75
+            score = rms * eff_prio * (0.4 + 0.6 * float(n["velocity"]))
             items.append((score, idx, n))
 
     items.sort(key=lambda x: -x[0])
@@ -510,9 +540,9 @@ def run_stage3_musicology(
     other_q = soft_quantize_notes_16th(raw_tracks["other"], grid_16th, strength=0.75)
     drums_q = soft_quantize_drums_16th(raw_tracks["drums"], grid_16th, strength=0.75)
 
-    # Legato merge (100ms piano/guitar/synth; 130ms bass/strings/vocals) + faithful 6-stem other routing
+    # Legato merge (100ms piano/synth, 115ms guitar riffs, 130ms bass/strings/vocals) + faithful 6-stem other routing
     piano = merge_legato_notes(piano_q, 0.100)
-    guitar = merge_legato_notes(guitar_q, 0.100)
+    guitar = merge_legato_notes(guitar_q, 0.115)
     bass = merge_legato_notes(bass_q, 0.130)
     vocals = merge_legato_notes(vocals_q, 0.130)
     strings, synth = route_other_stem_notes(other_q)

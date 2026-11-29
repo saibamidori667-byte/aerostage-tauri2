@@ -60,13 +60,105 @@ def release_gpu_memory() -> None:
         pass
 
 
+_CACHED_FFMPEG_BIN: str | None = None
+
+
+def _discover_windows_ffmpeg() -> str | None:
+    """Dynamically discovers ffmpeg.exe on Windows even if winget installed it after the parent app started."""
+    if os.name != "nt":
+        return None
+
+    # 1. Read live Windows Registry User + Machine PATH (picks up winget updates without app restart)
+    reg_dirs: list[str] = []
+    try:
+        import winreg
+
+        for root, subkey in (
+            (winreg.HKEY_CURRENT_USER, r"Environment"),
+            (
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
+        ):
+            try:
+                with winreg.OpenKey(root, subkey) as key:
+                    val, _ = winreg.QueryValueEx(key, "Path")
+                    if isinstance(val, str):
+                        for part in val.split(";"):
+                            expanded = os.path.expandvars(part.strip().strip('"'))
+                            if expanded and os.path.isdir(expanded):
+                                reg_dirs.append(expanded)
+            except OSError:
+                continue
+    except Exception:
+        pass
+
+    for d in reg_dirs:
+        cand = Path(d) / "ffmpeg.exe"
+        if cand.is_file():
+            return str(cand)
+
+    # 2. Scan common Windows WinGet / Chocolatey / Scoop / manual FFmpeg install locations
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    user_prof = os.environ.get("USERPROFILE", "")
+    direct_candidates = [
+        Path(local_app) / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe",
+        Path(r"C:\ffmpeg\bin\ffmpeg.exe"),
+        Path(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"),
+        Path(user_prof) / "scoop" / "shims" / "ffmpeg.exe",
+    ]
+    for cand in direct_candidates:
+        if str(cand) and cand.is_file():
+            return str(cand)
+
+    winget_pkgs = Path(local_app) / "Microsoft" / "WinGet" / "Packages"
+    if winget_pkgs.is_dir():
+        for match in winget_pkgs.glob("*FFmpeg*/*/bin/ffmpeg.exe"):
+            if match.is_file():
+                return str(match)
+        for match in winget_pkgs.glob("*FFmpeg*/*/*/bin/ffmpeg.exe"):
+            if match.is_file():
+                return str(match)
+
+    return None
+
+
 def require_ffmpeg() -> str:
-    ff = shutil.which("ffmpeg")
-    if not ff:
-        raise RuntimeError(
-            "未找到 ffmpeg 可执行文件，请先安装 FFmpeg（Windows 可运行: winget install Gyan.FFmpeg）"
-        )
-    return ff
+    global _CACHED_FFMPEG_BIN
+    if _CACHED_FFMPEG_BIN and Path(_CACHED_FFMPEG_BIN).is_file():
+        return _CACHED_FFMPEG_BIN
+
+    # Priority 1: Explicit env override
+    env_ff = os.environ.get("AEROSTAGE_FFMPEG_BIN", "").strip()
+    if env_ff and Path(env_ff).is_file():
+        _CACHED_FFMPEG_BIN = env_ff
+    else:
+        # Priority 2: Current PATH -> Priority 3: Live Windows Registry & WinGet scan
+        ff = shutil.which("ffmpeg") or _discover_windows_ffmpeg()
+        # Priority 4: Bundled static ffmpeg inside `.venv` via imageio-ffmpeg (zero PATH issues!)
+        if not ff:
+            try:
+                import imageio_ffmpeg  # type: ignore
+
+                cand = imageio_ffmpeg.get_ffmpeg_exe()
+                if cand and Path(cand).is_file():
+                    ff = str(cand)
+            except Exception:
+                ff = None
+        if not ff:
+            raise RuntimeError(
+                "未找到 ffmpeg 可执行文件。请重启 AeroStage 3D（让刚安装的 WinGet FFmpeg PATH 生效），"
+                "或在 .venv 中执行 `pip install imageio-ffmpeg` / `winget install Gyan.FFmpeg`。"
+            )
+        _CACHED_FFMPEG_BIN = ff
+
+    # Prepend ffmpeg parent dir to PATH so audio-separator / librosa also locate it seamlessly
+    ff_dir = str(Path(_CACHED_FFMPEG_BIN).resolve().parent)
+    cur_path = os.environ.get("PATH", "")
+    if ff_dir and ff_dir.lower() not in cur_path.lower():
+        os.environ["PATH"] = f"{ff_dir}{os.pathsep}{cur_path}"
+
+    return _CACHED_FFMPEG_BIN
 
 
 def decode_to_wav_44100_stereo(input_path: Path, out_wav: Path) -> None:
@@ -253,11 +345,13 @@ def prepare_gated_normalized_stem(
     mix_rms: float,
     hard_cutoff_db: float = -26.0,
     normalize_peak: bool = True,
+    frame_gate_db: float = -35.0,
 ) -> Dict[str, Any]:
     """
     Stage 2 pre-conditioning:
     1. Relative RMS gate vs whole-mix RMS (< hard_cutoff_db -> skip empty stem).
-    2. Dynamic -35 dB frame noise gate (20ms frames with 1-frame holdover + 4ms smooth ramp).
+    2. Dynamic frame noise gate (20ms frames with 1-frame holdover + 4ms smooth ramp;
+       -42 dB for high-dynamic-range piano so soft intro/verse piano isn't cut by loud chorus peaks).
     3. Peak normalization to 0.92 for optimal neural transcriber SNR while retaining
        unnormalized `gated_raw` for true physical-energy cross-track deduplication!
     """
@@ -289,7 +383,7 @@ def prepare_gated_normalized_stem(
     else:
         thresh_boost = 0.0
 
-    # Dynamic -35 dB 20ms frame noise gate
+    # Dynamic 20ms frame noise gate
     win = 882  # 20ms @ 44.1 kHz
     n_frames = (mono.size + win - 1) // win
     padded = np.pad(mono, (0, n_frames * win - mono.size))
@@ -297,7 +391,7 @@ def prepare_gated_normalized_stem(
     frame_rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
     peak_rms = float(np.max(frame_rms)) if frame_rms.size else 0.0
 
-    gate = max(peak_rms * (10.0 ** (-35.0 / 20.0)), mix_rms * (10.0 ** (-45.0 / 20.0)))
+    gate = max(peak_rms * (10.0 ** (frame_gate_db / 20.0)), mix_rms * (10.0 ** (-48.0 / 20.0)))
     active = frame_rms >= gate
     if n_frames > 1:
         active_dilated = active.copy()

@@ -2,6 +2,7 @@ mod audio_decode;
 mod cache;
 mod local_gpu_server;
 mod model_pack;
+mod resynth;
 mod separator;
 mod synth;
 mod transcriber;
@@ -144,7 +145,7 @@ where
     } else {
         (0.49, 0.34)
     };
-    let mut piano = transcribe_one(&mut bp_session, &g_piano, 36, 96, 0.48, 0.33, 6, false, false);
+    let mut piano = transcribe_one(&mut bp_session, &g_piano, 36, 96, 0.42, 0.28, 6, false, false);
     emit_p(0.86, "正在提取电吉他（含 HPSS 回流谐波）与贝斯音符...");
     let mut guitar = transcribe_one(
         &mut bp_session,
@@ -267,42 +268,57 @@ fn resolve_model_and_search_dirs(app: &AppHandle) -> Result<(PathBuf, Vec<PathBu
 }
 
 #[tauri::command]
-fn get_runtime_status(app: AppHandle) -> Result<RuntimeStatus, String> {
+async fn get_runtime_status(app: AppHandle) -> Result<RuntimeStatus, String> {
     let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
     let (model_path, search_dirs) = resolve_model_and_search_dirs(&app)?;
-    let has_ort_lib = find_ort_dylib(&search_dirs).is_some()
-        || cfg!(any(target_os = "android", target_os = "ios"));
-    let cached_songs_count = list_cached_songs(&cache_root).len();
+    let has_basic_pitch = resolve_basic_pitch_path(&app).is_some();
 
-    Ok(RuntimeStatus {
-        has_model: model_path.exists(),
-        model_path: model_path.to_string_lossy().to_string(),
-        has_basic_pitch: resolve_basic_pitch_path(&app).is_some(),
-        has_ort_lib,
-        has_ffmpeg: audio_decode::check_ffmpeg_available(),
-        platform: std::env::consts::OS.to_string(),
-        preferred_accelerator: preferred_accelerator_name().to_string(),
-        cached_songs_count,
+    tauri::async_runtime::spawn_blocking(move || {
+        let has_ort_lib = find_ort_dylib(&search_dirs).is_some()
+            || cfg!(any(target_os = "android", target_os = "ios"));
+        let cached_songs_count = list_cached_songs(&cache_root).len();
+        RuntimeStatus {
+            has_model: model_path.exists(),
+            model_path: model_path.to_string_lossy().to_string(),
+            has_basic_pitch,
+            has_ort_lib,
+            has_ffmpeg: audio_decode::check_ffmpeg_available(),
+            platform: std::env::consts::OS.to_string(),
+            preferred_accelerator: preferred_accelerator_name().to_string(),
+            cached_songs_count,
+        }
     })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_cached_songs(app: AppHandle) -> Result<Vec<CachedSongSummary>, String> {
+async fn get_cached_songs(app: AppHandle) -> Result<Vec<CachedSongSummary>, String> {
     let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
-    Ok(list_cached_songs(&cache_root))
+    tauri::async_runtime::spawn_blocking(move || list_cached_songs(&cache_root))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn load_cached_song(app: AppHandle, song_hash: String) -> Result<AnalysisResult, String> {
+async fn load_cached_song(app: AppHandle, song_hash: String) -> Result<AnalysisResult, String> {
     let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
-    load_cached_result(&cache_root, &song_hash)
-        .ok_or_else(|| "缓存文件已失效或已被清理".to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        load_cached_result(&cache_root, &song_hash)
+            .ok_or_else(|| "缓存文件已失效或已被清理".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn clear_cache(app: AppHandle) -> Result<u64, String> {
+async fn clear_cache(app: AppHandle) -> Result<u64, String> {
     let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
-    clear_song_cache(&cache_root).map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        clear_song_cache(&cache_root).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[derive(Clone, Serialize)]
@@ -323,17 +339,24 @@ fn sanitize_cache_token(raw: &str) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn prepare_remote_cache_check(app: AppHandle, file_path: String) -> Result<RemoteCacheCheck, String> {
+async fn prepare_remote_cache_check(
+    app: AppHandle,
+    file_path: String,
+) -> Result<RemoteCacheCheck, String> {
     let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
-    let path = if let Some(rel) = file_path.strip_prefix("__APPCACHE__/") {
-        cache_root.join(rel)
-    } else {
-        PathBuf::from(&file_path)
-    };
-    let base_hash = compute_fast_file_hash(&path).map_err(|e| e.to_string())?;
-    let song_hash = format!("{base_hash}_gpu");
-    let cached = load_cached_result(&cache_root, &song_hash);
-    Ok(RemoteCacheCheck { song_hash, cached })
+    tauri::async_runtime::spawn_blocking(move || {
+        let path = if let Some(rel) = file_path.strip_prefix("__APPCACHE__/") {
+            cache_root.join(rel)
+        } else {
+            PathBuf::from(&file_path)
+        };
+        let base_hash = compute_fast_file_hash(&path).map_err(|e| e.to_string())?;
+        let song_hash = format!("{base_hash}_gpu");
+        let cached = load_cached_result(&cache_root, &song_hash);
+        Ok(RemoteCacheCheck { song_hash, cached })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -404,27 +427,37 @@ async fn save_remote_stem_atomic(
 }
 
 #[tauri::command]
-fn commit_remote_analysis_atomic(
+async fn commit_remote_analysis_atomic(
     app: AppHandle,
     mut result: AnalysisResult,
 ) -> Result<AnalysisResult, String> {
     let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
-    result.song_hash = sanitize_cache_token(&result.song_hash)?;
-    result.schema_version = CACHE_SCHEMA_VERSION;
-    if !result.stems.all_exist() {
-        return Err("远程分轨缓存文件不完整，无法提交原子缓存".to_string());
-    }
-    save_cached_result(&cache_root, &result).map_err(|e| format!("原子保存乐谱缓存失败: {e}"))?;
-    Ok(result)
+    tauri::async_runtime::spawn_blocking(move || {
+        result.song_hash = sanitize_cache_token(&result.song_hash)?;
+        result.schema_version = CACHE_SCHEMA_VERSION;
+        if !result.stems.all_exist() {
+            return Err("远程分轨缓存文件不完整，无法提交原子缓存".to_string());
+        }
+        save_cached_result(&cache_root, &result)
+            .map_err(|e| format!("原子保存乐谱缓存失败: {e}"))?;
+        Ok(result)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn get_local_gpu_server_status(
+async fn get_local_gpu_server_status(
     app: AppHandle,
-    state: tauri::State<'_, local_gpu_server::LocalGpuServerState>,
     port: Option<u16>,
-) -> local_gpu_server::LocalGpuServerStatus {
-    local_gpu_server::get_status(&app, &state, port.unwrap_or(8765))
+) -> Result<local_gpu_server::LocalGpuServerStatus, String> {
+    let p = port.unwrap_or(8765);
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<local_gpu_server::LocalGpuServerState>();
+        local_gpu_server::get_status(&app, &state, p)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -480,6 +513,54 @@ async fn import_model_file(
     .map_err(|e| e.to_string())?
     .map_err(|e| format!("导入模型失败: {e}"))?;
     Ok(report)
+}
+
+#[tauri::command]
+async fn apply_ripx_note_edit(
+    app: AppHandle,
+    song_hash: String,
+    stem_name: String,
+    start_sec: f32,
+    duration_sec: f32,
+    midi: u8,
+    pitch_curve: Option<Vec<[f32; 3]>>,
+    action: String,
+    semitones: f32,
+) -> Result<String, String> {
+    let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let safe_hash = sanitize_cache_token(&song_hash)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        resynth::apply_note_edit_to_cached_stem(
+            &cache_root,
+            &safe_hash,
+            &stem_name,
+            start_sec,
+            duration_sec,
+            midi,
+            pitch_curve.as_deref(),
+            &action,
+            semitones,
+        )
+        .map_err(|e| format!("音符谐波重合成失败: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn reset_ripx_stem_edits(
+    app: AppHandle,
+    song_hash: String,
+    stem_name: String,
+) -> Result<String, String> {
+    let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let safe_hash = sanitize_cache_token(&song_hash)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        resynth::reset_cached_stem_edits(&cache_root, &safe_hash, &stem_name)
+            .map_err(|e| format!("还原原始分轨失败: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -869,6 +950,8 @@ pub fn run() {
             load_cached_song,
             clear_cache,
             import_model_file,
+            apply_ripx_note_edit,
+            reset_ripx_stem_edits,
             render_midi_with_sf2
         ])
         .run(tauri::generate_context!())

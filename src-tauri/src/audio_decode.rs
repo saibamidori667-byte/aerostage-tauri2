@@ -17,17 +17,82 @@ pub struct DecodedStereoAudio {
     pub right: Vec<f32>,
 }
 
+/// Resolves `ffmpeg` executable on desktop, including newly WinGet-installed paths not yet in inherited PATH.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn resolve_ffmpeg_binary() -> Option<std::path::PathBuf> {
+    if let Ok(env_p) = std::env::var("AEROSTAGE_FFMPEG_BIN") {
+        let p = std::path::PathBuf::from(env_p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut probe = std::process::Command::new("ffmpeg");
+    probe
+        .arg("-version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        probe.creation_flags(0x0800_0000);
+    }
+    if probe.status().map(|s| s.success()).unwrap_or(false) {
+        return Some(std::path::PathBuf::from("ffmpeg"));
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let local_app = std::env::var("LOCALAPPDATA").unwrap_or_default();
+        let user_prof = std::env::var("USERPROFILE").unwrap_or_default();
+        let direct = [
+            std::path::PathBuf::from(&local_app)
+                .join("Microsoft")
+                .join("WinGet")
+                .join("Links")
+                .join("ffmpeg.exe"),
+            std::path::PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"),
+            std::path::PathBuf::from(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"),
+            std::path::PathBuf::from(&user_prof)
+                .join("scoop")
+                .join("shims")
+                .join("ffmpeg.exe"),
+        ];
+        for cand in direct {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        // Scan WinGet Packages folder for Gyan.FFmpeg*\*\bin\ffmpeg.exe
+        let winget_pkgs = std::path::PathBuf::from(&local_app)
+            .join("Microsoft")
+            .join("WinGet")
+            .join("Packages");
+        if let Ok(entries) = std::fs::read_dir(&winget_pkgs) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_lowercase();
+                if !name.contains("ffmpeg") {
+                    continue;
+                }
+                if let Ok(subs) = std::fs::read_dir(e.path()) {
+                    for s in subs.flatten() {
+                        let cand = s.path().join("bin").join("ffmpeg.exe");
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// Checks if `ffmpeg` CLI is available on desktop for extended formats (AVI/WMV/FLV/AC3/WMA/APE/TS/etc.)
 pub fn check_ffmpeg_available() -> bool {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+        resolve_ffmpeg_binary().is_some()
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -255,9 +320,7 @@ fn downmix_interleaved_to_stereo(
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn decode_with_ffmpeg_fallback(path: &Path) -> Result<DecodedStereoAudio> {
-    if !check_ffmpeg_available() {
-        return Err(anyhow!("未检测到 FFmpeg"));
-    }
+    let ffmpeg_bin = resolve_ffmpeg_binary().ok_or_else(|| anyhow!("未检测到 FFmpeg"))?;
 
     let tmp_name = format!(
         "aerostage_ffmpeg_{}_{}.wav",
@@ -269,7 +332,7 @@ fn decode_with_ffmpeg_fallback(path: &Path) -> Result<DecodedStereoAudio> {
     );
     let tmp_wav = std::env::temp_dir().join(tmp_name);
 
-    let status = std::process::Command::new("ffmpeg")
+    let status = std::process::Command::new(&ffmpeg_bin)
         .args(["-nostdin", "-v", "error", "-y", "-i"])
         .arg(path)
         .args(["-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le"])

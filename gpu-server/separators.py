@@ -35,8 +35,9 @@ BS_ROFORMER_MODEL = os.environ.get("AEROSTAGE_BS_ROFORMER_MODEL", "BS-Roformer-S
 BS_ROFORMER_CONFIG = os.environ.get("AEROSTAGE_BS_ROFORMER_CONFIG", "").strip()
 MODEL_CACHE_DIR = os.environ.get("AEROSTAGE_MODEL_DIR", "").strip()
 
-# Optional DrumSep (6-piece drum sub-stem splitter)
-ENABLE_DRUMSEP = os.environ.get("AEROSTAGE_ENABLE_DRUMSEP", "0").strip().lower() in (
+# DrumSep (6-piece physical drum sub-stem splitter: kick/snare/hh/toms/ride/crash)
+# Enabled by default on RTX 4060 (gracefully falls back to SFM adaptive detector if unavailable)
+ENABLE_DRUMSEP = os.environ.get("AEROSTAGE_ENABLE_DRUMSEP", "1").strip().lower() in (
     "1",
     "true",
     "yes",

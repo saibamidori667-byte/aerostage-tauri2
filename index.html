@@ -50,6 +50,56 @@
     </div>
   </div>
 
+  <!-- RipX PRO Style Unified 88-Key Continuous Pitch-Ribbon View (Desktop + Android Touch) -->
+  <div id="ripx-view" class="hidden flex-col">
+    <div id="ripx-toolbar" class="px-2.5 sm:px-4 py-1.5 border-b border-slate-800/90 bg-slate-950/85 flex flex-wrap items-center justify-between gap-2 shrink-0">
+      <div class="flex items-center gap-1.5 sm:gap-2 text-xs text-slate-300 min-w-0">
+        <button id="ripx-layers-toggle" type="button" class="pill-btn sm:hidden text-[11px] px-2 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 cursor-pointer shrink-0">图层</button>
+        <span class="px-2 py-0.5 rounded-md bg-fuchsia-500/20 text-fuchsia-200 border border-fuchsia-400/35 font-medium shrink-0">RipX 音符卷帘</span>
+        <span id="ripx-hint-text" class="text-[11px] text-slate-400 hidden lg:inline truncate">点选丝带听原声 · 拖动平移音高/时间 · 双指捏合缩放</span>
+
+        <!-- Selected Note Harmonic Action Bar -->
+        <div id="ripx-note-actions" class="hidden items-center gap-1 bg-slate-900/95 border border-cyan-500/40 rounded-lg px-2 py-0.5 text-[11px] overflow-x-auto no-scrollbar">
+          <span id="ripx-sel-label" class="font-mono text-cyan-200 font-semibold whitespace-nowrap">--</span>
+          <button id="ripx-audition-btn" type="button" class="pill-btn px-1.5 py-0.5 rounded bg-cyan-500/25 hover:bg-cyan-500/35 text-cyan-200 whitespace-nowrap cursor-pointer" title="谐波隔离试听该音符原曲音色">原声试听</button>
+          <button id="ripx-shift-down-btn" type="button" class="pill-btn px-1.5 py-0.5 rounded bg-violet-500/25 hover:bg-violet-500/35 text-violet-200 whitespace-nowrap cursor-pointer" title="将该音符真实原声降 1 半音">-1半音</button>
+          <button id="ripx-shift-up-btn" type="button" class="pill-btn px-1.5 py-0.5 rounded bg-violet-500/25 hover:bg-violet-500/35 text-violet-200 whitespace-nowrap cursor-pointer" title="将该音符真实原声升 1 半音">+1半音</button>
+          <button id="ripx-mute-note-btn" type="button" class="pill-btn px-1.5 py-0.5 rounded bg-rose-500/25 hover:bg-rose-500/35 text-rose-200 whitespace-nowrap cursor-pointer" title="谐波消除该音符原声">消除</button>
+          <button id="ripx-reset-stem-btn" type="button" class="pill-btn px-1.5 py-0.5 rounded bg-slate-700 hover:bg-slate-600 text-slate-200 whitespace-nowrap cursor-pointer" title="还原该分轨未编辑的原始音频">还原分轨</button>
+        </div>
+      </div>
+
+      <div class="flex items-center gap-2 shrink-0">
+        <div class="flex items-center gap-1">
+          <span class="text-[10px] text-slate-400 hidden sm:inline">横</span>
+          <input id="ripx-zoom-x-slider" type="range" min="45" max="320" step="5" value="115" class="w-14 sm:w-20 cursor-pointer" title="时间轴缩放" />
+          <span id="ripx-zoom-x-label" class="text-[10px] font-mono text-cyan-300 w-11 hidden md:inline">115px/s</span>
+        </div>
+        <div class="flex items-center gap-1">
+          <span class="text-[10px] text-slate-400 hidden sm:inline">纵</span>
+          <input id="ripx-zoom-y-slider" type="range" min="8" max="28" step="1" value="14" class="w-12 sm:w-16 cursor-pointer" title="音高缩放" />
+        </div>
+        <button id="ripx-follow-toggle" type="button" class="pill-btn text-[11px] px-2 py-1 rounded-lg bg-cyan-500/20 text-cyan-300 border border-cyan-400/40 whitespace-nowrap cursor-pointer">
+          跟随: 开
+        </button>
+      </div>
+    </div>
+
+    <div class="flex-1 flex min-h-0 overflow-hidden relative">
+      <aside id="ripx-sidebar" class="hidden sm:flex w-36 md:w-44 shrink-0 border-r border-slate-800/90 bg-slate-950/92 flex-col overflow-y-auto p-2 z-10">
+        <div class="text-[10px] font-semibold text-slate-400 uppercase tracking-wider px-1 pb-1.5 flex items-center justify-between">
+          <span>Layers 图层</span>
+          <span class="font-mono text-slate-500">M / S</span>
+        </div>
+        <div id="ripx-layers-list" class="space-y-0.5"></div>
+      </aside>
+
+      <div id="ripx-canvas-wrap" class="flex-1 relative min-w-0 bg-[#060911] overflow-hidden cursor-pointer touch-none">
+        <canvas id="ripx-canvas" class="w-full h-full block"></canvas>
+      </div>
+    </div>
+  </div>
+
   <!-- Drag & Drop Overlay -->
   <div id="drop-overlay" class="fixed inset-0 z-40 bg-slate-950/82 backdrop-blur-md hidden items-center justify-center p-6 pointer-events-none">
     <div class="border-2 border-dashed border-cyan-400/80 rounded-3xl px-8 py-10 text-center bg-cyan-950/25 max-w-md">
@@ -102,6 +152,7 @@
       <div class="flex items-center bg-slate-900/90 rounded-xl p-0.5 border border-slate-700/70 shrink-0">
         <button id="mode-3d-btn" type="button" class="pill-btn text-xs px-2 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold whitespace-nowrap cursor-pointer">3D</button>
         <button id="mode-2d-btn" type="button" class="pill-btn text-xs px-2 py-1 rounded-lg text-slate-300 hover:text-white whitespace-nowrap cursor-pointer">2D</button>
+        <button id="mode-ripx-btn" type="button" class="pill-btn text-xs px-2 py-1 rounded-lg text-slate-300 hover:text-white whitespace-nowrap cursor-pointer" title="RipX 88键连续弯音丝带视图（支持单音原声试听与谐波编辑）">RipX</button>
       </div>
 
       <div id="cam-controls" class="flex items-center gap-1 shrink-0">
