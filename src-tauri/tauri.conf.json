@@ -32,7 +32,6 @@
     "active": true,
     "targets": "all",
     "resources": [
-      "resources/models/*"
     ]
   }
 }
