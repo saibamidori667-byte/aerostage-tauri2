@@ -356,14 +356,16 @@ def separate_drum_sub_stems(
     drums_stereo: np.ndarray,
     work_dir: Path,
     on_progress: Callable[[float, str], None],
-) -> Optional[Dict[str, np.ndarray]]:
+) -> Tuple[Optional[Dict[str, np.ndarray]], Optional[Dict[str, np.ndarray]]]:
     """
-    Optional DrumSep stage: splits the isolated `drums` stem into dedicated kit pieces
+    DrumSep stage: splits the isolated `drums` stem into dedicated physical kit pieces
     (kick, snare, toms, hh, ride, crash) under CUDA FP16, then immediately clears VRAM.
-    Enabled via `AEROSTAGE_ENABLE_DRUMSEP=1`. Returns None if disabled or unavailable.
+    Returns `(mono_pieces_for_onset_detection, stereo_4piece_kit_audio)` where
+    `stereo_4piece_kit_audio` has `{kick, snare, hihat, drums_other}` aligned to `drums_stereo`
+    so Desktop & Android RipX Layers can independently Mute/Solo real Kick/Snare/Hi-Hat audio!
     """
     if not ENABLE_DRUMSEP or not _has_module("audio_separator"):
-        return None
+        return None, None
 
     from audio_separator.separator import Separator
 
@@ -389,10 +391,25 @@ def separate_drum_sub_stems(
     except Exception as exc:
         logger.warning("DrumSep 鼓件细分失败，自动切回 SFM 多频段自适应检测: %s", exc)
         shutil.rmtree(drum_dir, ignore_errors=True)
-        return None
+        return None, None
     finally:
         del separator
         release_gpu_memory()
+
+    target_len = drums_stereo.shape[1]
+
+    def _align_stereo(arr: np.ndarray) -> np.ndarray:
+        arr = np.asarray(arr, dtype=np.float32)
+        if arr.ndim == 1:
+            arr = np.stack([arr, arr], axis=0)
+        if arr.shape[0] != 2 and arr.shape[1] == 2:
+            arr = arr.T
+        n = arr.shape[1]
+        if n > target_len:
+            arr = arr[:, :target_len]
+        elif n < target_len:
+            arr = np.pad(arr, ((0, 0), (0, target_len - n)))
+        return np.ascontiguousarray(arr, dtype=np.float32)
 
     # Map DrumSep stem filenames to canonical drum piece keys
     piece_aliases = {
@@ -403,7 +420,8 @@ def separate_drum_sub_stems(
         "ride": ("ride",),
         "crash": ("crash", "cymbal", "overhead"),
     }
-    sub_stems: Dict[str, np.ndarray] = {}
+    sub_mono: Dict[str, np.ndarray] = {}
+    sub_stereo_raw: Dict[str, np.ndarray] = {}
     for rel_or_abs in files:
         p = Path(rel_or_abs)
         if not p.is_absolute():
@@ -416,8 +434,25 @@ def separate_drum_sub_stems(
                 st, sr = read_stereo_wav(p)
                 if sr != 44100:
                     st = signal.resample_poly(st, 44100, sr, axis=1).astype(np.float32)
-                sub_stems[piece] = 0.5 * (st[0] + st[1])
+                st_al = _align_stereo(st)
+                sub_stereo_raw[piece] = st_al
+                sub_mono[piece] = 0.5 * (st_al[0] + st_al[1])
                 break
 
     shutil.rmtree(drum_dir, ignore_errors=True)
-    return sub_stems if len(sub_stems) >= 2 else None
+    if len(sub_mono) < 2:
+        return None, None
+
+    # Build clean 4-piece physical kit stems: kick, snare, hihat, drums_other (toms + ride + crash)
+    zeros = np.zeros((2, target_len), dtype=np.float32)
+    kit_stereo: Dict[str, np.ndarray] = {
+        "kick": sub_stereo_raw.get("kick", zeros.copy()),
+        "snare": sub_stereo_raw.get("snare", zeros.copy()),
+        "hihat": sub_stereo_raw.get("hihat", zeros.copy()),
+    }
+    other_sum = np.zeros((2, target_len), dtype=np.float32)
+    for extra_k in ("tom_low", "ride", "crash"):
+        if extra_k in sub_stereo_raw:
+            other_sum += sub_stereo_raw[extra_k]
+    kit_stereo["drums_other"] = np.clip(other_sum, -1.0, 1.0)
+    return sub_mono, kit_stereo

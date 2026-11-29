@@ -286,11 +286,33 @@ export class AudioEngine {
   }
 
   _computeStemGain(stemKey, state) {
-    const isAudible = (id) => (state.solo ? state.solo === id : !state.mute[id]);
+    const isDrumSolo = typeof state.solo === 'string' && state.solo.startsWith('drum:');
+    const isAudible = (id) => {
+      if (state.solo) {
+        if (isDrumSolo) return id === 'drums';
+        return state.solo === id;
+      }
+      return !state.mute[id];
+    };
     const vol = (id) => (state.volumes[id] ?? 1.0);
     const mixScale = state.mixMode === 'hybrid' ? 0.85 : 1.0;
 
+    // Physical DrumSep kit sub-stems: kick / snare / hihat / drums_other
+    if (stemKey === 'kick' || stemKey === 'snare' || stemKey === 'hihat' || stemKey === 'drums_other') {
+      const subMute = (state.drumSubMute && state.drumSubMute[stemKey]) || false;
+      let audible;
+      if (state.solo) {
+        if (state.solo === 'drums') audible = !subMute;
+        else if (isDrumSolo) audible = state.solo === `drum:${stemKey}`;
+        else audible = false;
+      } else {
+        audible = !state.mute.drums && !subMute;
+      }
+      return audible ? vol('drums') * mixScale : 0;
+    }
+
     if (stemKey === 'other') {
+      if (isDrumSolo) return 0;
       const subIds = ['strings', 'brass', 'woodwind', 'synth'];
       let activeVolSum = 0;
       let activeCount = 0;
@@ -336,7 +358,15 @@ export class AudioEngine {
       synth: 'other',
       drums: 'drums'
     };
-    const stemKey = stemMap[instId] || 'other';
+    let stemKey = stemMap[instId] || 'other';
+    if (instId === 'drums' && this.stemBuffers) {
+      const t = note.type || '';
+      if ((t === 'kick' || t === 'snare' || t === 'hihat') && this.stemBuffers[t]) {
+        stemKey = t;
+      } else if (this.stemBuffers.drums_other) {
+        stemKey = 'drums_other';
+      }
+    }
     const buf = this.stemBuffers && this.stemBuffers[stemKey];
     if (!buf) {
       // Fallback to upgraded studio synth on pure MIDI / Demo songs

@@ -10,7 +10,7 @@ mod transcriber;
 use cache::{
     clear_song_cache, compute_fast_file_hash, list_cached_songs, load_cached_result,
     save_cached_result, song_cache_dir, write_bytes_atomic, AnalysisResult, CachedSongSummary,
-    DrumEvent, NoteEvent, CACHE_SCHEMA_VERSION,
+    DrumEvent, NoteEvent, RipxPartial, CACHE_SCHEMA_VERSION,
 };
 use separator::{
     find_ort_dylib, preferred_accelerator_name, separate_with_fast_dsp, separate_with_htdemucs_6s,
@@ -49,6 +49,7 @@ struct TranscribedTracks {
     woodwind: Vec<NoteEvent>,
     synth: Vec<NoteEvent>,
     drums: Vec<DrumEvent>,
+    ripx_partials: Vec<RipxPartial>,
     bpm: f32,
     transcriber_tag: String,
     stem_rel_dbs: [(&'static str, f32, bool); 6],
@@ -193,6 +194,8 @@ where
         transcriber::extract_drum_events(&g_drums.audio)
     };
     let bpm = transcriber::estimate_bpm(&drums, &stems.drums);
+    let ripx_partials =
+        transcriber::extract_all_ripx_partials(&g_piano, &g_guitar, &g_bass, &g_vocals, &g_other);
 
     TranscribedTracks {
         piano,
@@ -204,6 +207,7 @@ where
         woodwind: other_split.woodwind,
         synth: other_split.synth,
         drums,
+        ripx_partials,
         bpm,
         transcriber_tag,
         stem_rel_dbs,
@@ -726,6 +730,8 @@ async fn analyze_media_file(
             mode: stems.mode,
             accelerator: format!("{}{}", stems.accelerator, tracks.transcriber_tag),
             stems: stems.paths,
+            drum_stems: None,
+            ripx_partials: tracks.ripx_partials,
             piano: tracks.piano,
             guitar: tracks.guitar,
             bass: tracks.bass,

@@ -224,18 +224,18 @@ def write_stereo_wav(wav_path: Path, stereo: np.ndarray, sr: int = 44100) -> Non
 
 
 def encode_stem_compressed(
-    stereo: np.ndarray, out_path: Path, fmt: str = "mp3", sr: int = 44100
+    stereo: np.ndarray, out_path: Path, fmt: str = "mp3", sr: int = 44100, bitrate: str = "192k"
 ) -> Path:
-    """Writes stereo float32 stem and compresses via FFmpeg into 192kbps MP3 or OGG (atomic rename)."""
+    """Writes stereo float32 stem and compresses via FFmpeg into MP3 or OGG (atomic rename)."""
     ff = require_ffmpeg()
     tmp_wav = out_path.with_suffix(".src.wav")
     tmp_out = out_path.with_name(out_path.name + ".tmp")
     write_stereo_wav(tmp_wav, stereo, sr)
     try:
         if fmt == "ogg":
-            codec_args = ["-f", "ogg", "-c:a", "libvorbis", "-b:a", "192k"]
+            codec_args = ["-f", "ogg", "-c:a", "libvorbis", "-b:a", bitrate]
         else:
-            codec_args = ["-f", "mp3", "-c:a", "libmp3lame", "-b:a", "192k"]
+            codec_args = ["-f", "mp3", "-c:a", "libmp3lame", "-b:a", bitrate]
         cmd = [
             ff,
             "-y",

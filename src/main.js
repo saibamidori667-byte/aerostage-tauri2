@@ -66,6 +66,9 @@ const state = {
   remoteStemFormat: savedEngineCfg.remoteStemFormat === 'ogg' ? 'ogg' : 'mp3',
   localGpuProxy: savedEngineCfg.localGpuProxy || '',
   mute: Object.fromEntries(INSTRUMENTS.map((i) => [i.id, false])),
+  drumSubMute: { kick: false, snare: false, hihat: false, drums_other: false },
+  hasDrumSubStems: false,
+  ripxPartials: [],
   volumes: Object.fromEntries(INSTRUMENTS.map((i) => [i.id, 1.0])),
   solo: null,
   notes: createEmptyNotes(),
@@ -81,6 +84,7 @@ const state = {
     centerMidi: 60,
     scrollX: 0,
     followPlayhead: true,
+    showPartials: true,
     scrubbing: false
   },
   fpsAccumulator: 0,
@@ -103,7 +107,12 @@ function saveEngineConfig() {
 }
 
 function isTrackAudible(id) {
-  if (state.solo) return state.solo === id;
+  if (state.solo) {
+    if (typeof state.solo === 'string' && state.solo.startsWith('drum:')) {
+      return id === 'drums';
+    }
+    return state.solo === id;
+  }
   return !state.mute[id];
 }
 
@@ -142,6 +151,7 @@ const els = {
   ripxZoomXSlider: $('ripx-zoom-x-slider'),
   ripxZoomXLabel: $('ripx-zoom-x-label'),
   ripxZoomYSlider: $('ripx-zoom-y-slider'),
+  ripxPartialsToggle: $('ripx-partials-toggle'),
   ripxFollowToggle: $('ripx-follow-toggle'),
   mode3dBtn: $('mode-3d-btn'),
   mode2dBtn: $('mode-2d-btn'),
@@ -321,7 +331,25 @@ const ripxView = new RipxRibbonView(
     onResetMuteSolo: () => {
       state.solo = null;
       for (const inst of INSTRUMENTS) state.mute[inst.id] = false;
+      state.drumSubMute = { kick: false, snare: false, hihat: false, drums_other: false };
       syncTrackButtonsUI();
+    },
+    onToggleDrumSubMute: (piece) => {
+      state.drumSubMute[piece] = !state.drumSubMute[piece];
+      if (state.solo === `drum:${piece}` && state.drumSubMute[piece]) state.solo = null;
+      syncTrackButtonsUI();
+    },
+    onToggleDrumSubSolo: (piece) => {
+      const tag = `drum:${piece}`;
+      state.solo = state.solo === tag ? null : tag;
+      if (state.solo === tag) {
+        state.mute.drums = false;
+        state.drumSubMute[piece] = false;
+      }
+      syncTrackButtonsUI();
+    },
+    onDragPitchShift: (deltaSemitones) => {
+      applyRipxHarmonicEdit('shift', deltaSemitones);
     },
     onPlayPianoKey: (midi) => {
       audio.playPiano(midi, 0.55, 0.85 * (state.volumes.piano ?? 1.0));
@@ -598,6 +626,9 @@ let pendingSongLoads = 0;
 function loadDemo(id) {
   activeSongLoadToken++;
   state.activeSongHash = null;
+  state.ripxPartials = [];
+  state.hasDrumSubStems = false;
+  state.drumSubMute = { kick: false, snare: false, hihat: false, drums_other: false };
   audio.audioBuffer = null;
   audio.stemBuffers = null;
   const song = buildDemoSong(id);
@@ -678,10 +709,19 @@ async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) 
     drums: (res.drums || []).map((d) => ({ ...d, played: false }))
   };
 
-  // Decode the 6 stems SEQUENTIALLY (1 by 1) with cancellation checks and UI yields
-  // so Chromium/WebView2 never deadlocks on 6 concurrent decodeAudioData() jobs.
+  // Decode stems SEQUENTIALLY (1 by 1) with cancellation checks and UI yields
+  // so Chromium/WebView2 never deadlocks on concurrent decodeAudioData() jobs.
+  // Android RAM protection: when DrumSep physical sub-stems (kick/snare/hihat/drums_other)
+  // are present, decode them INSTEAD of the redundant summed `drums` stem!
   const ctx = audio.ensureCtx();
-  const entries = Object.entries(res.stems || {});
+  const drumSubObj = res.drum_stems && typeof res.drum_stems === 'object' ? res.drum_stems : null;
+  const drumSubEntries = drumSubObj
+    ? ['kick', 'snare', 'hihat', 'drums_other'].filter((k) => drumSubObj[k]).map((k) => [k, drumSubObj[k]])
+    : [];
+  const hasDrumSubs = drumSubEntries.length >= 3;
+
+  const baseEntries = Object.entries(res.stems || {}).filter(([k]) => !(hasDrumSubs && k === 'drums'));
+  const entries = hasDrumSubs ? [...baseEntries, ...drumSubEntries] : baseEntries;
   const decodedStems = {};
   for (let i = 0; i < entries.length; i++) {
     if (loadToken !== activeSongLoadToken) return false;
@@ -705,6 +745,9 @@ async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) 
   audio.stemBuffers = decodedStems;
   audio.audioBuffer = null;
   state.mixMode = 'stems';
+  state.hasDrumSubStems = hasDrumSubs;
+  state.drumSubMute = { kick: false, snare: false, hihat: false, drums_other: false };
+  state.ripxPartials = Array.isArray(res.ripx_partials) ? res.ripx_partials : [];
 
   const modeLabel = (res.mode || '').startsWith('remote')
     ? `4060 GPU · ${res.accelerator || '云端高精'}`
@@ -1179,6 +1222,44 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
       savedPaths[sName] = localPath;
     }
 
+    // Also download & atomically cache DrumSep physical kit sub-stems (kick/snare/hihat/drums_other) if present
+    let savedDrumPaths = null;
+    if (jobResult.drum_stems && typeof jobResult.drum_stems === 'object') {
+      const kitNames = ['kick', 'snare', 'hihat', 'drums_other'].filter((k) => jobResult.drum_stems[k]);
+      if (kitNames.length >= 3) {
+        savedDrumPaths = {};
+        for (let i = 0; i < kitNames.length; i++) {
+          const kName = kitNames[i];
+          els.analyzeDesc.textContent = `正在回传 DrumSep 物理鼓子轨 (${i + 1}/${kitNames.length}：${kName})...`;
+          try {
+            const dResp = await fetchWithTimeout(
+              `${baseUrl}/api/files/${encodeURIComponent(jobId)}/${encodeURIComponent(kName)}`,
+              { method: 'GET', headers: buildRemoteHeaders() },
+              45000
+            );
+            if (!dResp.ok) throw new Error(`HTTP ${dResp.status}`);
+            const ct = (dResp.headers.get('content-type') || '').toLowerCase();
+            const actualExt = ct.includes('ogg') ? 'ogg' : ct.includes('wav') ? 'wav' : stemExt;
+            const buf = await dResp.arrayBuffer();
+            savedDrumPaths[kName] = await window.__TAURI__.core.invoke(
+              'save_remote_stem_atomic',
+              new Uint8Array(buf),
+              {
+                headers: {
+                  'x-song-hash': finalHash,
+                  'x-stem-name': kName,
+                  'x-stem-ext': actualExt
+                }
+              }
+            );
+          } catch (_) {
+            savedDrumPaths = null;
+            break;
+          }
+        }
+      }
+    }
+
     els.analyzeDesc.textContent = '正在原子写入多轨乐谱至手机离线缓存...';
     els.analyzeBar.style.width = '98%';
 
@@ -1191,6 +1272,8 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
       mode: jobResult.mode || 'remote_gpu_bs_roformer',
       accelerator: jobResult.accelerator || 'RTX 4060 GPU (FP16)',
       stems: savedPaths,
+      drum_stems: savedDrumPaths,
+      ripx_partials: jobResult.ripx_partials || [],
       piano: jobResult.piano || [],
       guitar: jobResult.guitar || [],
       bass: jobResult.bass || [],
@@ -1798,8 +1881,9 @@ function setViewMode(mode) {
     els.ripxView.classList.toggle('flex', isRipx);
   }
   els.camControls.classList.toggle('hidden', !is3d);
-  els.hintChip.classList.toggle('hidden', !is3d);
-  els.speedWrap.classList.toggle('hidden', !is3d);
+  // Explicitly set inline display so Tailwind `md:block` / `md:flex` never leaks 3D-only HUD into 2D/RipX!
+  els.hintChip.style.display = is3d ? '' : 'none';
+  els.speedWrap.style.display = is3d ? '' : 'none';
 
   const activeCls = 'pill-btn text-xs px-2 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold whitespace-nowrap cursor-pointer';
   const activeRipxCls = 'pill-btn text-xs px-2 py-1 rounded-lg bg-fuchsia-500 text-white font-semibold whitespace-nowrap cursor-pointer';
@@ -1814,6 +1898,17 @@ function setViewMode(mode) {
     daw2d.resize();
     daw2d.render(isTrackAudible);
   } else if (isRipx) {
+    // RipX mode is built for real-audio stem editing/audition: auto-switch off synth-only mode if stems are loaded!
+    if (state.sourceMode === 'tauriStems' && state.mixMode === 'synth') {
+      state.mixMode = 'stems';
+      updateMixModeUI();
+      if (state.playing) {
+        audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
+      } else {
+        audio.updateLiveStemGains(state);
+      }
+      showToast('RipX 视图已自动切回「AI 原声分轨」实时播控');
+    }
     syncDynamicLayoutMetrics();
     ripxView.syncLayersPanel();
     ripxView.resize();
@@ -1843,6 +1938,15 @@ if (els.ripxZoomXSlider) {
 if (els.ripxZoomYSlider) {
   els.ripxZoomYSlider.addEventListener('input', (e) => {
     state.ripx.pxPerSemi = parseInt(e.target.value, 10);
+  });
+}
+if (els.ripxPartialsToggle) {
+  els.ripxPartialsToggle.addEventListener('click', () => {
+    state.ripx.showPartials = !state.ripx.showPartials;
+    els.ripxPartialsToggle.textContent = state.ripx.showPartials ? '全谐波: 开' : '全谐波: 关';
+    els.ripxPartialsToggle.className = state.ripx.showPartials
+      ? 'pill-btn text-[11px] px-2 py-1 rounded-lg bg-fuchsia-500/20 text-fuchsia-200 border border-fuchsia-400/40 whitespace-nowrap cursor-pointer'
+      : 'pill-btn text-[11px] px-2 py-1 rounded-lg bg-slate-800 text-slate-400 border border-slate-700 whitespace-nowrap cursor-pointer';
   });
 }
 if (els.ripxFollowToggle) {
@@ -2307,6 +2411,11 @@ window.addEventListener('keydown', (e) => {
   const tag = document.activeElement && document.activeElement.tagName;
   if (tag === 'SELECT' || tag === 'INPUT') return;
   if (e.code === 'Space') { e.preventDefault(); togglePlay(); return; }
+  if ((e.key === 'Delete' || e.key === 'Backspace') && state.viewMode === 'ripx' && ripxView.selected) {
+    e.preventDefault();
+    applyRipxHarmonicEdit('mute', 0);
+    return;
+  }
   if (e.key === 'Escape') {
     document.body.classList.remove('hud-hidden');
     els.settingsModal.classList.add('hidden');
@@ -2330,6 +2439,11 @@ function onTriggerNote(instId, note) {
   const shouldPlaySynth = state.sourceMode === 'synth'
     || (state.sourceMode === 'tauriStems' && (state.mixMode === 'synth' || state.mixMode === 'hybrid'));
   if (!shouldPlaySynth) return;
+  if (instId === 'drums') {
+    const piece = note.type === 'kick' ? 'kick' : (note.type === 'snare' ? 'snare' : 'hihat');
+    if (state.drumSubMute && state.drumSubMute[piece]) return;
+    if (typeof state.solo === 'string' && state.solo.startsWith('drum:') && state.solo !== `drum:${piece}`) return;
+  }
   const gainScale = state.sourceMode === 'tauriStems' && state.mixMode === 'hybrid' ? 0.38 : 1.0;
   audio.playNote(instId, note, (state.volumes[instId] ?? 1.0) * gainScale);
 }

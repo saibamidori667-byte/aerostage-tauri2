@@ -54,15 +54,43 @@ impl StemPaths {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DrumSubStemPaths {
+    #[serde(default)]
+    pub kick: String,
+    #[serde(default)]
+    pub snare: String,
+    #[serde(default)]
+    pub hihat: String,
+    #[serde(default)]
+    pub drums_other: String,
+}
+
+/// High-density unquantized RipX harmonic partial ribbon extracted directly from real stem audio.
+/// Brightness scales dynamically with local loudness (`amp`), completely decoupled from clean MIDI export!
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RipxPartial {
+    pub inst: String,     // "vocals" | "guitar" | "piano" | "bass" | "strings" | "synth"
+    pub t: f32,           // start time (sec)
+    pub d: f32,           // duration (sec)
+    pub m: f32,           // mean continuous MIDI pitch
+    pub v: f32,           // peak normalized loudness (0.0..1.0)
+    pub c: Vec<[f32; 3]>, // [[dt_sec, continuous_midi, local_amp_0_1], ...]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnalysisResult {
     pub schema_version: u32,
     pub song_hash: String,
     pub title: String,
     pub duration: f32,
     pub bpm: f32,
-    pub mode: String,        // "htdemucs_6s" | "fast_dsp"
+    pub mode: String,        // "htdemucs_6s" | "fast_dsp" | "remote_gpu_bs_roformer"
     pub accelerator: String, // "DirectML" | "CoreML" | "NNAPI" | "CPU" | "Rust DSP"
     pub stems: StemPaths,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drum_stems: Option<DrumSubStemPaths>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ripx_partials: Vec<RipxPartial>,
     pub piano: Vec<NoteEvent>,
     pub guitar: Vec<NoteEvent>,
     pub bass: Vec<NoteEvent>,
@@ -268,6 +296,8 @@ mod tests {
                 vocals: stem_paths[4].clone(),
                 other: stem_paths[5].clone(),
             },
+            drum_stems: None,
+            ripx_partials: vec![],
             piano: vec![],
             guitar: vec![NoteEvent {
                 midi: 64,

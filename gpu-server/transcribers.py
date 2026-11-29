@@ -1046,6 +1046,178 @@ def extract_drum_events_sfm(drums_mono: np.ndarray, sr: int = 44100) -> List[Dic
     return _finalize_drum_hits(raw_hits, drums_mono.size / float(sr))
 
 
+def extract_ripx_partials_for_stem(
+    mono_44100: np.ndarray,
+    inst_name: str,
+    min_midi: float,
+    max_midi: float,
+    max_partials_per_frame: int = 7,
+    sr: int = 44100,
+) -> List[Dict[str, Any]]:
+    """
+    Fast vectorized STFT multi-peak harmonic partial tracker producing dense, unquantized
+    RipX-style continuous ribbons whose brightness scales with real local loudness.
+    Completely separate from the clean MIDI export layer!
+    """
+    n_fft = 4096
+    hop = 2048  # ~46.4ms
+    if mono_44100.size < n_fft:
+        return []
+
+    freqs, times, z = signal.stft(
+        mono_44100, fs=sr, window="hann", nperseg=n_fft, noverlap=n_fft - hop, boundary=None
+    )
+    mags = np.abs(z).astype(np.float32)
+    if mags.size == 0:
+        return []
+
+    bin_hz = sr / float(n_fft)
+    min_hz = 440.0 * (2.0 ** ((min_midi - 69.5) / 12.0))
+    max_hz = 440.0 * (2.0 ** ((max_midi - 68.5) / 12.0))
+    b_lo = max(2, int(math.floor(min_hz / bin_hz)))
+    b_hi = min(mags.shape[0] - 2, int(math.ceil(max_hz / bin_hz)))
+    if b_lo >= b_hi:
+        return []
+
+    band = mags[b_lo : b_hi + 1, :]
+    global_peak = float(np.max(band)) if band.size else 0.0
+    if global_peak < 1e-4:
+        return []
+    abs_floor = global_peak * 0.022
+    inv_peak = 1.0 / global_peak
+
+    # Vectorized local-maximum mask across all frames
+    is_pk = (band >= mags[b_lo - 1 : b_hi, :]) & (band >= mags[b_lo + 1 : b_hi + 2, :])
+    frame_max = np.max(band, axis=0, keepdims=True)
+    is_pk &= band > np.maximum(frame_max * 0.06, abs_floor)
+
+    active: List[Dict[str, Any]] = []
+    finished: List[Dict[str, Any]] = []
+    frame_sec = hop / float(sr)
+
+    def _flush(tr: Dict[str, Any]) -> None:
+        pts = tr["pts"]
+        dur = min(12.0, tr["last_t"] - tr["t_start"] + frame_sec)
+        if len(pts) >= 2 and dur >= 0.08 and tr["peak_amp"] >= 0.04:
+            mean_m = sum(p[1] for p in pts) / len(pts)
+            step = max(1, int(math.ceil(len(pts) / 42.0)))
+            c = pts[::step]
+            if c[-1][0] < pts[-1][0] - 0.01:
+                c.append(pts[-1])
+            routed = ("strings" if dur >= 0.45 else "synth") if inst_name == "other" else inst_name
+            finished.append(
+                {
+                    "inst": routed,
+                    "t": round(tr["t_start"], 3),
+                    "d": round(dur, 3),
+                    "m": round(mean_m, 2),
+                    "v": round(float(tr["peak_amp"] ** 0.58), 2),
+                    "c": c,
+                }
+            )
+
+    for fi in range(band.shape[1]):
+        t = float(times[fi])
+        pk_rel = np.nonzero(is_pk[:, fi])[0]
+        peaks: List[Tuple[float, float]] = []
+        if pk_rel.size > 0:
+            vals = band[pk_rel, fi]
+            if pk_rel.size > max_partials_per_frame:
+                top_i = np.argpartition(vals, -max_partials_per_frame)[-max_partials_per_frame:]
+                pk_rel = pk_rel[top_i]
+            for rel_b in pk_rel:
+                b = int(b_lo + rel_b)
+                y0 = float(mags[b - 1, fi])
+                y1 = float(mags[b, fi])
+                y2 = float(mags[b + 1, fi])
+                denom = y0 - 2.0 * y1 + y2
+                delta = max(-0.5, min(0.5, 0.5 * (y0 - y2) / denom)) if abs(denom) > 1e-6 else 0.0
+                hz = (b + delta) * bin_hz
+                if 30.0 <= hz <= 4600.0:
+                    midi = 69.0 + 12.0 * math.log2(hz / 440.0)
+                    if min_midi <= midi <= max_midi:
+                        peaks.append((midi, y1))
+            peaks.sort(key=lambda x: -x[1])
+
+        used = [False] * len(peaks)
+        for tr in active:
+            best_i = -1
+            best_d = 0.58
+            for pi, (pm, _) in enumerate(peaks):
+                if used[pi]:
+                    continue
+                d = abs(pm - tr["last_m"])
+                if d < best_d:
+                    best_d = d
+                    best_i = pi
+            if best_i >= 0:
+                used[best_i] = True
+                pm, pv = peaks[best_i]
+                na = max(0.0, min(1.0, pv * inv_peak))
+                loud = max(0.08, min(1.0, na ** 0.58))
+                tr["pts"].append([round(t - tr["t_start"], 3), round(pm, 2), round(loud, 2)])
+                tr["last_m"] = pm
+                tr["last_t"] = t
+                if na > tr["peak_amp"]:
+                    tr["peak_amp"] = na
+                tr["misses"] = 0
+            else:
+                tr["misses"] += 1
+
+        next_active: List[Dict[str, Any]] = []
+        for tr in active:
+            if tr["misses"] > 1 or (tr["last_t"] - tr["t_start"]) > 10.0:
+                _flush(tr)
+            else:
+                next_active.append(tr)
+        active = next_active
+
+        for pi, (pm, pv) in enumerate(peaks):
+            if used[pi]:
+                continue
+            na = max(0.0, min(1.0, pv * inv_peak))
+            loud = max(0.08, min(1.0, na ** 0.58))
+            active.append(
+                {
+                    "t_start": t,
+                    "last_t": t,
+                    "last_m": pm,
+                    "peak_amp": na,
+                    "misses": 0,
+                    "pts": [[0.0, round(pm, 2), round(loud, 2)]],
+                }
+            )
+
+    for tr in active:
+        _flush(tr)
+    return finished
+
+
+def extract_all_ripx_partials(
+    g_piano: Dict[str, Any],
+    g_guitar: Dict[str, Any],
+    g_bass: Dict[str, Any],
+    g_vocals: Dict[str, Any],
+    g_other: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    all_p: List[Dict[str, Any]] = []
+    specs = (
+        (g_vocals, "vocals", 45.0, 92.0, 5),
+        (g_guitar, "guitar", 36.0, 90.0, 7),
+        (g_piano, "piano", 33.0, 98.0, 7),
+        (g_bass, "bass", 28.0, 62.0, 4),
+        (g_other, "other", 42.0, 98.0, 7),
+    )
+    for g, name, lo, hi, k in specs:
+        if not g["is_silent"] and g["gated_raw"].size >= 4096:
+            all_p.extend(extract_ripx_partials_for_stem(g["gated_raw"], name, lo, hi, k))
+    if len(all_p) > 2800:
+        all_p.sort(key=lambda p: -(p["v"] * math.sqrt(max(0.05, p["d"]))))
+        all_p = all_p[:2800]
+    all_p.sort(key=lambda p: p["t"])
+    return all_p
+
+
 # =============================================================================
 # 5. STAGE 2 SERIAL RELAY ORCHESTRATOR
 # =============================================================================
@@ -1054,7 +1226,7 @@ def run_stage2_transcription(
     stems: Dict[str, np.ndarray],
     work_dir: Path,
     on_progress: Callable[[float, str], None],
-) -> Tuple[Dict[str, Any], Dict[str, np.ndarray], List[str]]:
+) -> Tuple[Dict[str, Any], Dict[str, np.ndarray], List[str], Dict[str, Any]]:
     """
     Runs Stage 2 strictly serialized on GPU (clearing VRAM after every model):
       2A: Piano -> ByteDance piano_transcription_inference (CUDA FP16) -> release VRAM
@@ -1169,11 +1341,12 @@ def run_stage2_transcription(
         release_gpu_memory()
 
     # -------------------------------------------------------------------------
-    # Stage 2C: Dedicated Drums (Optional DrumSep -> SFM Multi-Band Adaptive)
+    # Stage 2C: Dedicated Drums (DrumSep -> SFM Multi-Band Adaptive)
     # -------------------------------------------------------------------------
     drums_raw: List[Dict[str, Any]] = []
+    drum_stereo_kit: Optional[Dict[str, np.ndarray]] = None
     if not g_drums["is_silent"]:
-        sub_stems = separate_drum_sub_stems(stems["drums"], work_dir, on_progress)
+        sub_stems, drum_stereo_kit = separate_drum_sub_stems(stems["drums"], work_dir, on_progress)
         if sub_stems is not None:
             used_tags.append("DrumSep")
             on_progress(0.80, "阶段 2C/4 · 鼓件子轨精准起音提取与动态力度映射...")
@@ -1190,6 +1363,10 @@ def run_stage2_transcription(
     attach_audio_envelope_curves(vocals_raw, g_vocals["audio"])
     attach_audio_envelope_curves(other_raw, g_other["audio"])
 
+    # Dense unquantized RipX harmonic partial layer (decoupled from clean MIDI export!)
+    on_progress(0.82, "阶段 2D/4 · 提取 RipX 高密度全谐波丝带层（亮度随真实响度渐变）...")
+    ripx_partials = extract_all_ripx_partials(g_piano, g_guitar, g_bass, g_vocals, g_other)
+
     raw_tracks = {
         "piano": piano_raw,
         "guitar": guitar_raw,
@@ -1203,4 +1380,8 @@ def run_stage2_transcription(
         "guitar": g_guitar["gated_raw"],
         "other": g_other["gated_raw"],
     }
-    return raw_tracks, gated_raw_monos, used_tags
+    extras = {
+        "ripx_partials": ripx_partials,
+        "drum_stereo_kit": drum_stereo_kit,
+    }
+    return raw_tracks, gated_raw_monos, used_tags, extras

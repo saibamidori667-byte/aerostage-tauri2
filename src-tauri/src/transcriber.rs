@@ -982,6 +982,238 @@ pub fn transcribe_clean_stem(
     notes
 }
 
+/// Extracts dense, unquantized RipX-style continuous harmonic partial ribbons directly from
+/// a physical stem's STFT magnitude spectrum (4096-pt Hann, ~46ms hop).
+/// Captures continuous glides, vibrato, inner chord voices, and dim harmonic/reverb shadows
+/// without altering the clean MIDI export layer. Fast enough for offline Android & Desktop!
+pub fn extract_ripx_partials_for_stem(
+    mono_44100: &[f32],
+    inst_name: &str,
+    min_midi: f32,
+    max_midi: f32,
+    max_partials_per_frame: usize,
+) -> Vec<crate::cache::RipxPartial> {
+    let sr = 44100.0f32;
+    let n_fft = 4096usize;
+    let hop = 2048usize; // ~46.4 ms
+    if mono_44100.len() < n_fft {
+        return Vec::new();
+    }
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft = planner.plan_fft_forward(n_fft);
+    let hann: Vec<f32> = (0..n_fft)
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / n_fft as f32).cos()))
+        .collect();
+
+    let half = n_fft / 2;
+    let bin_hz = sr / n_fft as f32;
+    let min_hz = 440.0 * 2.0f32.powf((min_midi - 69.5) / 12.0);
+    let max_hz = 440.0 * 2.0f32.powf((max_midi - 68.5) / 12.0);
+    let b_lo = ((min_hz / bin_hz).floor() as usize).max(2);
+    let b_hi = ((max_hz / bin_hz).ceil() as usize).min(half - 2);
+    if b_lo >= b_hi {
+        return Vec::new();
+    }
+
+    let mut buf = vec![Complex::new(0.0f32, 0.0f32); n_fft];
+    let mut mags = vec![0.0f32; half];
+
+    // First pass: extract top parabolic-interpolated peaks per frame & measure global stem spectral peak
+    let mut frame_peaks: Vec<(f32, Vec<(f32, f32)>)> = Vec::new();
+    let mut global_peak = 1e-4f32;
+
+    for (fi, offset) in (0..=(mono_44100.len() - n_fft)).step_by(hop).enumerate() {
+        let t = (fi * hop) as f32 / sr;
+        for i in 0..n_fft {
+            buf[i] = Complex::new(mono_44100[offset + i] * hann[i], 0.0);
+        }
+        fft.process(&mut buf);
+
+        let mut frame_max = 0.0f32;
+        for b in b_lo.saturating_sub(1)..=(b_hi + 1).min(half - 1) {
+            let m = buf[b].norm();
+            mags[b] = m;
+            if m > frame_max {
+                frame_max = m;
+            }
+        }
+        if frame_max > global_peak {
+            global_peak = frame_max;
+        }
+        if frame_max < 1e-4 {
+            frame_peaks.push((t, Vec::new()));
+            continue;
+        }
+
+        let local_floor = frame_max * 0.06;
+        let mut peaks: Vec<(f32, f32)> = Vec::new();
+        for b in b_lo..=b_hi {
+            let v = mags[b];
+            if v > local_floor && v >= mags[b - 1] && v >= mags[b + 1] {
+                let hz = peak_freq_interpolated(&mags, b, bin_hz);
+                if hz >= 30.0 && hz <= 4600.0 {
+                    let midi = 69.0 + 12.0 * (hz / 440.0).log2();
+                    if midi >= min_midi && midi <= max_midi {
+                        peaks.push((midi, v));
+                    }
+                }
+            }
+        }
+        peaks.sort_by(|a, b| b.1.total_cmp(&a.1));
+        peaks.truncate(max_partials_per_frame);
+        frame_peaks.push((t, peaks));
+    }
+
+    // Threshold: keep down to -34 dB below global spectral peak so soft RipX aura/harmonics shine dimly!
+    let abs_floor = global_peak * 0.022;
+    let inv_peak = 1.0 / global_peak.max(1e-4);
+
+    struct Track {
+        t_start: f32,
+        last_t: f32,
+        last_midi: f32,
+        peak_amp: f32,
+        misses: u8,
+        pts: Vec<[f32; 3]>, // [dt, midi, amp]
+    }
+
+    let mut active: Vec<Track> = Vec::new();
+    let mut finished: Vec<crate::cache::RipxPartial> = Vec::new();
+    let frame_sec = hop as f32 / sr;
+
+    let finalize_track = |tr: Track, out: &mut Vec<crate::cache::RipxPartial>| {
+        let dur = (tr.last_t - tr.t_start + frame_sec).min(12.0);
+        if tr.pts.len() >= 2 && dur >= 0.08 && tr.peak_amp >= 0.04 {
+            let mean_m = tr.pts.iter().map(|p| p[1]).sum::<f32>() / tr.pts.len() as f32;
+            // Compact curve to <= 44 pts
+            let step = ((tr.pts.len() as f32 / 42.0).ceil() as usize).max(1);
+            let mut c: Vec<[f32; 3]> = tr.pts.iter().step_by(step).copied().collect();
+            if let Some(&lp) = tr.pts.last() {
+                if c.last().map(|p| p[0] < lp[0] - 0.01).unwrap_or(true) {
+                    c.push(lp);
+                }
+            }
+            let routed_inst = if inst_name == "other" {
+                if dur >= 0.45 { "strings" } else { "synth" }
+            } else {
+                inst_name
+            };
+            out.push(crate::cache::RipxPartial {
+                inst: routed_inst.to_string(),
+                t: (tr.t_start * 1000.0).round() / 1000.0,
+                d: (dur * 1000.0).round() / 1000.0,
+                m: (mean_m * 100.0).round() / 100.0,
+                v: (tr.peak_amp.powf(0.58) * 100.0).round() / 100.0,
+                c,
+            });
+        }
+    };
+
+    for (t, peaks) in frame_peaks {
+        let mut used_peak = vec![false; peaks.len()];
+        for tr in active.iter_mut() {
+            let mut best_idx: Option<usize> = None;
+            let mut best_dist = 0.58f32; // allow smooth cross-semitone vibrato/glides!
+            for (pi, &(pm, pv)) in peaks.iter().enumerate() {
+                if used_peak[pi] || pv < abs_floor {
+                    continue;
+                }
+                let dist = (pm - tr.last_midi).abs();
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_idx = Some(pi);
+                }
+            }
+            if let Some(pi) = best_idx {
+                used_peak[pi] = true;
+                let (pm, pv) = peaks[pi];
+                let norm_a = (pv * inv_peak).clamp(0.0, 1.0);
+                let loud = norm_a.powf(0.58).clamp(0.08, 1.0);
+                let dt = ((t - tr.t_start) * 1000.0).round() / 1000.0;
+                tr.pts.push([
+                    dt,
+                    (pm * 100.0).round() / 100.0,
+                    (loud * 100.0).round() / 100.0,
+                ]);
+                tr.last_midi = pm;
+                tr.last_t = t;
+                tr.peak_amp = tr.peak_amp.max(norm_a);
+                tr.misses = 0;
+            } else {
+                tr.misses += 1;
+            }
+        }
+
+        // Flush ended tracks (max 1 missed frame tolerance)
+        let mut kept = Vec::with_capacity(active.len());
+        for tr in active.drain(..) {
+            if tr.misses > 1 || (tr.last_t - tr.t_start) > 10.0 {
+                finalize_track(tr, &mut finished);
+            } else {
+                kept.push(tr);
+            }
+        }
+        active = kept;
+
+        // Spawn new tracks for unmatched peaks
+        for (pi, &(pm, pv)) in peaks.iter().enumerate() {
+            if used_peak[pi] || pv < abs_floor {
+                continue;
+            }
+            let norm_a = (pv * inv_peak).clamp(0.0, 1.0);
+            let loud = norm_a.powf(0.58).clamp(0.08, 1.0);
+            active.push(Track {
+                t_start: t,
+                last_t: t,
+                last_midi: pm,
+                peak_amp: norm_a,
+                misses: 0,
+                pts: vec![[0.0, (pm * 100.0).round() / 100.0, (loud * 100.0).round() / 100.0]],
+            });
+        }
+    }
+
+    for tr in active {
+        finalize_track(tr, &mut finished);
+    }
+    finished
+}
+
+/// Builds a compact, mobile-safe full-song RipX harmonic partial layer across all active stems (<= 2600 ribbons).
+pub fn extract_all_ripx_partials(
+    g_piano: &GatedStem,
+    g_guitar: &GatedStem,
+    g_bass: &GatedStem,
+    g_vocals: &GatedStem,
+    g_other: &GatedStem,
+) -> Vec<crate::cache::RipxPartial> {
+    let mut all = Vec::new();
+    let specs: [(&GatedStem, &str, f32, f32, usize); 5] = [
+        (g_vocals, "vocals", 45.0, 92.0, 5),
+        (g_guitar, "guitar", 36.0, 90.0, 7),
+        (g_piano, "piano", 33.0, 98.0, 7),
+        (g_bass, "bass", 28.0, 62.0, 4),
+        (g_other, "other", 42.0, 98.0, 7),
+    ];
+    for (g, name, lo, hi, k) in specs {
+        if !g.is_silent && !g.audio.is_empty() {
+            all.extend(extract_ripx_partials_for_stem(&g.audio, name, lo, hi, k));
+        }
+    }
+    // Cap total ribbons to <= 2600 strongest (by loudness * sqrt(duration)) for fast Android JSON & 144 FPS draw
+    if all.len() > 2600 {
+        all.sort_by(|a, b| {
+            let sa = a.v * a.d.sqrt();
+            let sb = b.v * b.d.sqrt();
+            sb.total_cmp(&sa)
+        });
+        all.truncate(2600);
+    }
+    all.sort_by(|a, b| a.t.total_cmp(&b.t));
+    all
+}
+
 /// Computes Spectral Flatness Measure (geometric_mean / arithmetic_mean of power spectrum) in [b_lo..=b_hi]
 #[inline]
 fn spectral_flatness(mags: &[f32], b_lo: usize, b_hi: usize) -> f32 {
@@ -1591,6 +1823,32 @@ mod tests {
         assert_eq!(piano.len(), 1, "active piano stem must not be erased by residual other stem");
         assert!(synth.is_empty());
         assert!(strings.is_empty());
+    }
+
+    #[test]
+    fn ripx_partials_track_continuous_pitch_glide() {
+        // Generate a smooth 0.9s chirp gliding from A4 (MIDI 69, 440Hz) -> B4 (MIDI 71, 493.88Hz)
+        let sr = 44100.0f32;
+        let len = (sr * 0.9) as usize;
+        let mut phase = 0.0f64;
+        let mut wave = vec![0.0f32; len];
+        for i in 0..len {
+            let frac = i as f32 / len as f32;
+            let midi = 69.0 + 2.0 * frac;
+            let hz = 440.0 * 2.0f32.powf((midi - 69.0) / 12.0);
+            phase += 2.0 * std::f64::consts::PI * hz as f64 / sr as f64;
+            wave[i] = 0.65 * (phase.sin() as f32);
+        }
+        let partials = extract_ripx_partials_for_stem(&wave, "vocals", 45.0, 90.0, 5);
+        assert!(!partials.is_empty(), "expected at least 1 continuous partial ribbon");
+        let main = partials.iter().max_by(|a, b| a.d.total_cmp(&b.d)).unwrap();
+        assert!(main.d >= 0.60, "expected continuous glide ribbon >= 0.6s, got {}", main.d);
+        let first_m = main.c.first().unwrap()[1];
+        let last_m = main.c.last().unwrap()[1];
+        assert!(
+            (first_m - 69.0).abs() < 0.6 && (last_m - 71.0).abs() < 0.6,
+            "expected glide 69 -> 71, got {first_m} -> {last_m}"
+        );
     }
 
     #[test]

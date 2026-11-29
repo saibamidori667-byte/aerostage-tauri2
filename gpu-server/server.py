@@ -189,7 +189,7 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
     #          2A Piano (ByteDance) -> purge -> 2B Melodic (YourMT3+/BasicPitch) -> purge
     #          -> 2C Drums (DrumSep / SFM Adaptive) -> purge
     # -------------------------------------------------------------------------
-    raw_tracks, gated_raw_monos, tr_tags = run_stage2_transcription(
+    raw_tracks, gated_raw_monos, tr_tags, stage2_extras = run_stage2_transcription(
         mix_rms, stems, job.work_dir, set_progress
     )
     release_gpu_memory()
@@ -217,7 +217,7 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
     stems_dir.mkdir(parents=True, exist_ok=True)
     stem_urls: Dict[str, str] = {}
     for idx, s_name in enumerate(STEM_ORDER):
-        pct = 0.92 + 0.07 * ((idx + 1) / len(STEM_ORDER))
+        pct = 0.91 + 0.05 * ((idx + 1) / len(STEM_ORDER))
         set_progress(
             pct,
             f"阶段 4/4 · FFmpeg 压制第 {idx + 1}/6 条 192kbps {job.stem_format.upper()} 分轨 ({s_name})...",
@@ -226,6 +226,24 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
         encode_stem_compressed(stems[s_name], out_file, fmt=job.stem_format, sr=sr)
         job.stem_files[s_name] = out_file
         stem_urls[s_name] = f"/api/files/{job.job_id}/{s_name}"
+
+    # Export physical DrumSep sub-stems (kick / snare / hihat / drums_other @ 128kbps) for RipX Layers M/S!
+    drum_stem_urls: Optional[Dict[str, str]] = None
+    drum_stereo_kit = stage2_extras.get("drum_stereo_kit")
+    if isinstance(drum_stereo_kit, dict) and drum_stereo_kit:
+        drum_stem_urls = {}
+        kit_order = ("kick", "snare", "hihat", "drums_other")
+        for idx, k_name in enumerate(kit_order):
+            if k_name not in drum_stereo_kit:
+                continue
+            pct = 0.96 + 0.03 * ((idx + 1) / len(kit_order))
+            set_progress(pct, f"阶段 4/4 · 压制 DrumSep 鼓件子轨 ({k_name})...")
+            out_file = stems_dir / f"{k_name}.{job.stem_format}"
+            encode_stem_compressed(
+                drum_stereo_kit[k_name], out_file, fmt=job.stem_format, sr=sr, bitrate="128k"
+            )
+            job.stem_files[k_name] = out_file
+            drum_stem_urls[k_name] = f"/api/files/{job.job_id}/{k_name}"
 
     h = hashlib.sha256()
     with open(input_path, "rb") as f:
@@ -238,7 +256,7 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
     tr_label = " + ".join(tr_tags) if tr_tags else "High-Res FFT"
     accelerator_str = f"{sep_label} + {tr_label} ({gpu_tag})"
 
-    # Backward-compatible AnalysisResult JSON + `key` & `beat_tracker` fields
+    # Backward-compatible AnalysisResult JSON + `drum_stems`, `ripx_partials`, `key` & `beat_tracker`
     job.result = {
         "schema_version": 3,
         "song_hash": song_hash,
@@ -251,6 +269,8 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
         "mode": mode_name,
         "accelerator": accelerator_str,
         "stems": stem_urls,
+        "drum_stems": drum_stem_urls,
+        "ripx_partials": stage2_extras.get("ripx_partials") or [],
         "piano": music["piano"],
         "guitar": music["guitar"],
         "bass": music["bass"],
@@ -413,9 +433,12 @@ async def get_job_status(job_id: str) -> Dict[str, Any]:
     }
 
 
+VALID_DOWNLOAD_STEMS = set(STEM_ORDER) | {"kick", "snare", "hihat", "drums_other"}
+
+
 @app.get("/api/files/{job_id}/{stem_name}", dependencies=[Depends(verify_auth)])
 async def download_stem_file(job_id: str, stem_name: str) -> FileResponse:
-    if stem_name not in STEM_ORDER:
+    if stem_name not in VALID_DOWNLOAD_STEMS:
         raise HTTPException(status_code=400, detail=f"非法分轨名: {stem_name}")
     job = JOBS.get(job_id)
     if not job or job.status != "completed":
