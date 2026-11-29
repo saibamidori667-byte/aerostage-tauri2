@@ -1,8 +1,10 @@
 import { defineConfig } from 'vite';
+import tailwindcss from '@tailwindcss/vite';
 
 const host = process.env.TAURI_DEV_HOST;
 
 export default defineConfig({
+  plugins: [tailwindcss()],
   clearScreen: false,
   server: {
     port: 1420,
@@ -16,6 +18,13 @@ export default defineConfig({
   build: {
     target: ['es2021', 'chrome100', 'safari15'],
     minify: !process.env.TAURI_ENV_DEBUG ? 'esbuild' : false,
-    sourcemap: !!process.env.TAURI_ENV_DEBUG
+    sourcemap: !!process.env.TAURI_ENV_DEBUG,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          three: ['three']
+        }
+      }
+    }
   }
 });

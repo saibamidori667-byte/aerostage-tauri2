@@ -3,187 +3,206 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <title>AeroStage 3D — 本地多乐器可视化钢琴演奏台</title>
-  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-  <style>
-    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
-    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-    html, body {
-      margin: 0; padding: 0; width: 100%; height: 100%;
-      overflow: hidden; background: #070912; color: #e2e8f0;
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
-      user-select: none;
-    }
-    #stage-container {
-      position: fixed; inset: 0; width: 100%; height: 100%; z-index: 1;
-      touch-action: none;
-    }
-    #daw-2d-view {
-      position: fixed; inset: 0; width: 100%; height: 100%; z-index: 5;
-      background: #080c17;
-      padding-top: 68px;
-      padding-bottom: 118px;
-    }
-    .glass-panel {
-      background: rgba(11, 15, 28, 0.80);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
-      border: 1px solid rgba(148, 163, 184, 0.16);
-      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
-    }
-    .pill-btn { transition: all 0.18s ease; }
-    .pill-btn:active { transform: scale(0.96); }
-    input[type="range"] {
-      -webkit-appearance: none; appearance: none;
-      background: rgba(148, 163, 184, 0.22);
-      height: 5px; border-radius: 999px; outline: none;
-    }
-    input[type="range"]::-webkit-slider-thumb {
-      -webkit-appearance: none; appearance: none;
-      width: 14px; height: 14px; border-radius: 50%;
-      background: #38bdf8; cursor: pointer;
-      box-shadow: 0 0 10px rgba(56, 189, 248, 0.75);
-    }
-    .led-dot {
-      width: 7px; height: 7px; border-radius: 50%;
-      transition: transform 0.08s ease, box-shadow 0.08s ease;
-    }
-    .led-active { transform: scale(1.5); }
-    #toast-box { transition: opacity 0.25s ease, transform 0.25s ease; }
-    .no-scrollbar::-webkit-scrollbar { display: none; }
-    .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
-    .sr-file-input {
-      position: fixed; width: 1px; height: 1px; padding: 0; margin: -1px;
-      overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
-    }
-    @media (max-width: 768px) {
-  header.fixed {
-    top: max(calc(env(safe-area-inset-top) + 8px), 44px) !important;
-  }
-  footer.fixed {
-    bottom: max(calc(env(safe-area-inset-bottom) + 10px), 16px) !important;
-  }
-  #daw-2d-view {
-    padding-top: max(calc(env(safe-area-inset-top) + 106px), 146px) !important;
-  }
-  #toast-box {
-    top: max(calc(env(safe-area-inset-top) + 96px), 134px) !important;
-  }
-    }
-  </style>
+  <title>AeroStage 3D — 9乐器全离线可视化演奏台</title>
 </head>
 <body>
   <!-- 3D Stage Canvas -->
   <div id="stage-container"></div>
 
-  <!-- 2D Multi-Track DAW View (Special Mode) -->
+  <!-- Immersive Restore Button (shown only when HUD is hidden) -->
+  <button id="hud-restore-btn" type="button" class="hidden fixed top-3 right-3 z-30 glass-panel pill-btn rounded-full px-3 py-1.5 text-xs text-cyan-200 border-cyan-400/40 items-center gap-1.5 cursor-pointer" style="top: calc(var(--safe-top) + 10px); right: calc(var(--safe-right) + 10px);">
+    <span>显示控制栏</span>
+  </button>
+
+  <!-- 2D Multi-Track DAW View (9 Instruments) -->
   <div id="daw-2d-view" class="hidden flex-col">
-    <!-- 2D Mode Toolbar (Time Scale & Follow Controls) -->
-    <div class="px-3 sm:px-5 py-2 border-b border-slate-800/90 bg-slate-950/70 flex flex-wrap items-center justify-between gap-2 shrink-0">
+    <div id="daw-toolbar" class="px-3 sm:px-5 py-1.5 border-b border-slate-800/90 bg-slate-950/75 flex flex-wrap items-center justify-between gap-2 shrink-0">
       <div class="flex items-center gap-2 text-xs text-slate-300">
-        <span class="px-2 py-0.5 rounded-md bg-cyan-500/20 text-cyan-300 border border-cyan-400/30 font-medium">2D 多轨编曲模式</span>
-        <span class="text-slate-400 hidden sm:inline">点击或拖动顶部时间尺可精准跳转，竖线经过的音符会自动高亮</span>
+        <span class="px-2 py-0.5 rounded-md bg-cyan-500/20 text-cyan-300 border border-cyan-400/30 font-medium">2D 9轨编曲视图</span>
+        <span class="text-slate-400 hidden md:inline">顶部时间尺拖动跳转 · 双指捏合/Ctrl滚轮缩放 · 拖动轨道平移</span>
       </div>
-      <div class="flex items-center gap-2.5">
-        <div class="flex items-center gap-1.5">
-          <span class="text-[11px] text-slate-400">时间刻度</span>
-          <button id="zoom-out-btn" class="pill-btn w-6 h-6 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold flex items-center justify-center" title="缩小时间刻度">-</button>
-          <input id="daw-zoom-slider" type="range" min="45" max="260" step="5" value="115" class="w-20 sm:w-28 cursor-pointer" />
-          <button id="zoom-in-btn" class="pill-btn w-6 h-6 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold flex items-center justify-center" title="放大时间刻度">+</button>
+      <div class="flex items-center gap-2">
+        <div class="flex items-center gap-1">
+          <span class="text-[11px] text-slate-400 hidden sm:inline">刻度</span>
+          <button id="zoom-out-btn" type="button" class="pill-btn w-6 h-6 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold flex items-center justify-center cursor-pointer" title="缩小时间刻度">-</button>
+          <input id="daw-zoom-slider" type="range" min="45" max="280" step="5" value="115" class="w-16 sm:w-24 cursor-pointer" />
+          <button id="zoom-in-btn" type="button" class="pill-btn w-6 h-6 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold flex items-center justify-center cursor-pointer" title="放大时间刻度">+</button>
           <span id="zoom-label" class="text-[11px] font-mono text-cyan-300 w-12">115px/s</span>
         </div>
-        <button id="follow-toggle" class="pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-cyan-500/20 text-cyan-300 border border-cyan-400/40 whitespace-nowrap">
-          自动跟随: 开
+        <button id="follow-toggle" type="button" class="pill-btn text-[11px] px-2 py-1 rounded-lg bg-cyan-500/20 text-cyan-300 border border-cyan-400/40 whitespace-nowrap cursor-pointer">
+          跟随: 开
         </button>
       </div>
     </div>
 
-    <!-- Main 2D Canvas Area (Track Headers on Left + Interactive Timeline Canvas on Right) -->
     <div class="flex-1 flex min-h-0 overflow-hidden">
-      <!-- Left Track Headers -->
-      <div id="daw-track-headers" class="w-32 sm:w-44 shrink-0 border-r border-slate-800/90 bg-slate-950/80 flex flex-col">
-        <!-- Top corner aligned with time ruler -->
-        <div class="h-9 border-b border-slate-800/90 px-3 flex items-center justify-between text-[11px] text-slate-400 shrink-0">
-          <span>乐器轨道 (6)</span>
+      <div id="daw-track-headers" class="w-28 sm:w-40 shrink-0 border-r border-slate-800/90 bg-slate-950/85 flex flex-col">
+        <div class="h-[34px] border-b border-slate-800/90 px-2.5 flex items-center justify-between text-[11px] text-slate-400 shrink-0">
+          <span>乐器 (9)</span>
           <span class="font-mono text-[10px] text-slate-500">M / S</span>
         </div>
         <div id="daw-header-rows" class="flex-1 flex flex-col min-h-0"></div>
       </div>
 
-      <!-- Right 2D Multi-Row Canvas -->
-      <div id="daw-canvas-wrap" class="flex-1 relative min-w-0 bg-[#070b15] overflow-hidden cursor-pointer">
+      <div id="daw-canvas-wrap" class="flex-1 relative min-w-0 bg-[#070b15] overflow-hidden cursor-pointer touch-none">
         <canvas id="daw-canvas" class="w-full h-full block"></canvas>
       </div>
     </div>
   </div>
 
   <!-- Drag & Drop Overlay -->
-  <div id="drop-overlay" class="fixed inset-0 z-40 bg-slate-950/80 backdrop-blur-md hidden items-center justify-center p-6 pointer-events-none">
-    <div class="border-2 border-dashed border-cyan-400/80 rounded-3xl px-10 py-12 text-center bg-cyan-950/20 max-w-md">
+  <div id="drop-overlay" class="fixed inset-0 z-40 bg-slate-950/82 backdrop-blur-md hidden items-center justify-center p-6 pointer-events-none">
+    <div class="border-2 border-dashed border-cyan-400/80 rounded-3xl px-8 py-10 text-center bg-cyan-950/25 max-w-md">
       <div class="text-lg font-bold text-cyan-300 mb-2">松开鼠标即可本地导入</div>
-      <div class="text-xs text-slate-300">支持 MP3 / WAV / M4A / OGG / MP4 / WebM / MIDI（纯本地解析，不上传服务器）</div>
+      <div class="text-xs text-slate-300 leading-relaxed">
+        支持 MP3 / WAV / FLAC / OGG / OPUS / M4A / AAC / ALAC / AIFF / MP4 / MOV / MKV / WebM / AVI / WMV / FLV / MIDI（100% 本地解析，零上传）
+      </div>
     </div>
   </div>
 
-  <!-- Top Control Bar -->
-  <header class="fixed top-2.5 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
-    <div class="glass-panel rounded-2xl px-3 py-1.5 flex items-center gap-2 sm:gap-2.5 pointer-events-auto max-w-full">
-      <div class="flex items-center gap-2 shrink-0">
+  <!-- Top Control Bar (Safe-area & Portrait/Landscape Responsive) -->
+  <header id="app-header" class="fixed z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+    <!-- Left: Brand + Song + Import + Live Chord/BPM -->
+    <div class="header-panel glass-panel rounded-2xl px-2.5 py-1.5 flex items-center gap-1.5 sm:gap-2 pointer-events-auto max-w-full overflow-x-auto no-scrollbar">
+      <div class="flex items-center gap-1.5 shrink-0">
         <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-cyan-400 via-blue-500 to-fuchsia-500 flex items-center justify-center shadow-lg shadow-cyan-500/20">
           <svg class="w-4 h-4 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
             <path stroke-linecap="round" stroke-linejoin="round" d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm12-3c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2z" />
           </svg>
         </div>
-        <div class="leading-tight hidden md:block">
+        <div class="leading-tight hidden lg:block">
           <div class="text-xs font-bold tracking-wide text-white">AeroStage 3D</div>
-          <div class="text-[10px] text-slate-400">6乐器本地演奏台</div>
+          <div class="text-[10px] text-slate-400">9乐器离线演奏台</div>
         </div>
       </div>
 
-      <select id="song-select" class="bg-slate-900/90 text-slate-100 text-xs rounded-xl px-2.5 py-1.5 border border-slate-700/70 focus:outline-none focus:border-cyan-400 max-w-[145px] sm:max-w-[195px] truncate cursor-pointer">
-        <option value="cyber_rock">演示1：霓虹赛博摇滚 (6乐器)</option>
-        <option value="moonlight_fusion">演示2：月光交响电音 (6乐器)</option>
+      <select id="song-select" class="bg-slate-900/90 text-slate-100 text-xs rounded-xl px-2 py-1.5 border border-slate-700/70 focus:outline-none focus:border-cyan-400 max-w-[132px] sm:max-w-[185px] truncate cursor-pointer">
+        <option value="cyber_rock">演示1：霓虹赛博摇滚 (9乐器)</option>
+        <option value="moonlight_fusion">演示2：月光交响电音 (9乐器)</option>
+        <option value="brass_jazz_symphony">演示3：爵士铜管大乐队 (9乐器)</option>
       </select>
 
-      <button id="import-btn" type="button" class="pill-btn cursor-pointer inline-flex items-center gap-1.5 bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white text-xs font-medium px-2.5 sm:px-3 py-1.5 rounded-xl shadow-md shadow-cyan-500/20 shrink-0">
+      <button id="import-btn" type="button" class="pill-btn cursor-pointer inline-flex items-center gap-1 bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-white text-xs font-medium px-2.5 py-1.5 rounded-xl shadow-md shadow-cyan-500/20 shrink-0">
         <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
           <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v2a2 2 0 002 2h12a2 2 0 002-2v-2M7 10l5-5m0 0l5 5m-5-5v12" />
         </svg>
-        <span>导入音视频/MIDI</span>
+        <span>导入</span><span class="hidden sm:inline">音视频/MIDI</span>
       </button>
-      <input id="file-input" type="file" accept=".mp3,.wav,.ogg,.m4a,.flac,.aac,.mp4,.webm,.mov,.mid,.midi,audio/*,video/*" class="sr-file-input" />
+      <input id="file-input" type="file" accept=".mp3,.wav,.flac,.ogg,.oga,.opus,.m4a,.m4b,.aac,.alac,.aiff,.aif,.caf,.mp4,.m4v,.mov,.mkv,.mka,.webm,.3gp,.avi,.wmv,.flv,.ts,.wma,.amr,.ac3,.mid,.midi,.kar,audio/*,video/*" class="sr-file-input" />
+
+      <!-- Live Chord & BPM HUD -->
+      <div class="hidden sm:flex items-center gap-1 pl-1 border-l border-slate-700/70 shrink-0">
+        <span id="chord-badge" class="text-[11px] font-mono font-bold px-2 py-0.5 rounded-lg bg-violet-500/20 text-violet-200 border border-violet-400/30 min-w-[44px] text-center" title="实时和弦识别">--</span>
+        <span id="bpm-badge" class="text-[10px] font-mono px-1.5 py-0.5 rounded-lg bg-slate-800/90 text-slate-300 border border-slate-700/70" title="估算曲速">124 BPM</span>
+      </div>
     </div>
 
-    <!-- View Mode Switch + Camera Presets + Eco Mode -->
-    <div class="glass-panel rounded-2xl px-2 py-1.5 flex items-center gap-1.5 pointer-events-auto overflow-x-auto no-scrollbar max-w-full">
-      <!-- Special Mode Switch -->
+    <!-- Right: View Switch + Camera Presets + Settings + HUD Hide + Eco -->
+    <div class="header-panel glass-panel rounded-2xl px-2 py-1.5 flex items-center gap-1 sm:gap-1.5 pointer-events-auto overflow-x-auto no-scrollbar max-w-full">
       <div class="flex items-center bg-slate-900/90 rounded-xl p-0.5 border border-slate-700/70 shrink-0">
-        <button id="mode-3d-btn" class="pill-btn text-xs px-2.5 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold whitespace-nowrap">3D 舞台</button>
-        <button id="mode-2d-btn" class="pill-btn text-xs px-2.5 py-1 rounded-lg text-slate-300 hover:text-white whitespace-nowrap">2D 多轨</button>
+        <button id="mode-3d-btn" type="button" class="pill-btn text-xs px-2 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold whitespace-nowrap cursor-pointer">3D</button>
+        <button id="mode-2d-btn" type="button" class="pill-btn text-xs px-2 py-1 rounded-lg text-slate-300 hover:text-white whitespace-nowrap cursor-pointer">2D</button>
       </div>
 
-      <div id="cam-controls" class="flex items-center gap-1">
-        <button data-cam="stage" class="cam-btn pill-btn text-xs px-2 py-1 rounded-xl bg-cyan-500/25 text-cyan-300 border border-cyan-400/40 whitespace-nowrap">全景乐队</button>
-        <button data-cam="piano" class="cam-btn pill-btn text-xs px-2 py-1 rounded-xl text-slate-300 hover:bg-slate-800/80 border border-transparent whitespace-nowrap">钢琴特写</button>
-        <button data-cam="guitar" class="cam-btn pill-btn text-xs px-2 py-1 rounded-xl text-slate-300 hover:bg-slate-800/80 border border-transparent whitespace-nowrap">吉他/贝斯</button>
-        <button data-cam="strings" class="cam-btn pill-btn text-xs px-2 py-1 rounded-xl text-slate-300 hover:bg-slate-800/80 border border-transparent whitespace-nowrap">弦乐/鼓</button>
+      <div id="cam-controls" class="flex items-center gap-1 shrink-0">
+        <button data-cam="stage" type="button" class="cam-btn pill-btn text-xs px-2 py-1 rounded-xl bg-cyan-500/25 text-cyan-300 border border-cyan-400/40 whitespace-nowrap cursor-pointer">全景</button>
+        <button data-cam="piano" type="button" class="cam-btn pill-btn text-xs px-2 py-1 rounded-xl text-slate-300 hover:bg-slate-800/80 border border-transparent whitespace-nowrap cursor-pointer">钢琴</button>
+        <button data-cam="guitar" type="button" class="cam-btn pill-btn text-xs px-2 py-1 rounded-xl text-slate-300 hover:bg-slate-800/80 border border-transparent whitespace-nowrap cursor-pointer">吉他/铜管</button>
+        <button data-cam="strings" type="button" class="cam-btn pill-btn text-xs px-2 py-1 rounded-xl text-slate-300 hover:bg-slate-800/80 border border-transparent whitespace-nowrap cursor-pointer">弦乐/木管</button>
+        <button data-cam="vocals" type="button" class="cam-btn pill-btn text-xs px-2 py-1 rounded-xl text-slate-300 hover:bg-slate-800/80 border border-transparent whitespace-nowrap cursor-pointer">人声</button>
       </div>
 
       <div class="h-4 w-px bg-slate-700/70 shrink-0"></div>
-      <button id="eco-toggle" class="pill-btn text-xs px-2 py-1 rounded-xl text-emerald-300 bg-emerald-500/15 border border-emerald-400/30 whitespace-nowrap" title="限制帧率与像素比以降低手机发热">
+
+      <button id="eco-toggle" type="button" class="pill-btn text-xs px-2 py-1 rounded-xl text-emerald-300 bg-emerald-500/15 border border-emerald-400/30 whitespace-nowrap cursor-pointer" title="限制帧率与像素比以降低手机发热">
         省电: 关
       </button>
-      <span id="perf-badge" class="text-[11px] font-mono text-slate-400 px-1 hidden lg:inline">60 FPS</span>
+
+      <button id="settings-btn" type="button" class="pill-btn w-7 h-7 rounded-xl bg-slate-800/85 hover:bg-slate-700 text-slate-200 flex items-center justify-center shrink-0 cursor-pointer" title="引擎设置、音轨音量、SoundFont 与缓存管理">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
+          <path stroke-linecap="round" stroke-linejoin="round" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z" />
+        </svg>
+      </button>
+
+      <button id="hud-hide-btn" type="button" class="pill-btn w-7 h-7 rounded-xl bg-slate-800/85 hover:bg-slate-700 text-slate-300 flex items-center justify-center shrink-0 cursor-pointer" title="隐藏控制栏（沉浸全屏观演）">
+        <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4" />
+        </svg>
+      </button>
+
+      <span id="perf-badge" class="text-[11px] font-mono text-slate-400 px-1 hidden xl:inline">60 FPS</span>
     </div>
   </header>
 
+  <!-- Settings / Engine / Mixer / Cache Drawer Modal -->
+  <div id="settings-modal" class="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm hidden items-center justify-center p-3 sm:p-5">
+    <div class="glass-panel rounded-2xl w-full max-w-lg max-h-[88dvh] flex flex-col overflow-hidden border border-slate-700/60">
+      <div class="px-4 py-3 border-b border-slate-800 flex items-center justify-between shrink-0">
+        <div>
+          <h2 class="text-sm font-bold text-white">引擎设置 · 9轨混音 · 本地缓存</h2>
+          <p id="runtime-summary" class="text-[11px] text-slate-400 mt-0.5">正在检测本地加速与解码能力...</p>
+        </div>
+        <button id="settings-close-btn" type="button" class="pill-btn w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center cursor-pointer">✕</button>
+      </div>
+
+      <div class="p-4 overflow-y-auto space-y-4 text-xs">
+        <!-- Engine & Thermal Controls -->
+        <div class="space-y-2">
+          <div class="text-[11px] font-semibold text-cyan-300 uppercase tracking-wider">分轨解析引擎与温控</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <label class="flex flex-col gap-1">
+              <span class="text-slate-400">分离引擎</span>
+              <select id="engine-select" class="bg-slate-900 text-slate-100 rounded-xl px-2.5 py-1.5 border border-slate-700">
+                <option value="auto">自动（优先 AI，无模型切极速 DSP）</option>
+                <option value="ai">AI 6轨精分（htdemucs_6s.onnx）</option>
+                <option value="fast_dsp">极速本地 DSP（免模型 1-3 秒）</option>
+              </select>
+            </label>
+            <label class="flex flex-col gap-1">
+              <span class="text-slate-400">CPU 温控负载策略</span>
+              <select id="thermal-select" class="bg-slate-900 text-slate-100 rounded-xl px-2.5 py-1.5 border border-slate-700">
+                <option value="balanced">中负载平衡（推荐手机）</option>
+                <option value="eco">省电温控（低发热）</option>
+                <option value="performance">性能全开（桌面加速）</option>
+              </select>
+            </label>
+          </div>
+          <div class="flex flex-wrap gap-2 pt-1">
+            <button id="import-onnx-btn" type="button" class="pill-btn px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-200 border border-cyan-500/30 cursor-pointer">导入本地 .onnx 模型</button>
+            <button id="import-sf2-btn" type="button" class="pill-btn px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-200 border border-amber-500/30 cursor-pointer">加载 .sf2 音色库渲染当前曲目</button>
+          </div>
+        </div>
+
+        <!-- 9-Instrument Fine Volume Sliders -->
+        <div class="space-y-2 pt-2 border-t border-slate-800/80">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-semibold text-cyan-300 uppercase tracking-wider">9 乐器独立音量推子</span>
+            <button id="reset-mix-btn" type="button" class="text-[11px] text-slate-400 hover:text-cyan-300 cursor-pointer">重置混音</button>
+          </div>
+          <div id="volume-sliders-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2"></div>
+        </div>
+
+        <!-- Local Cached Songs -->
+        <div class="space-y-2 pt-2 border-t border-slate-800/80">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-semibold text-cyan-300 uppercase tracking-wider">本地缓存曲库（0秒秒播）</span>
+            <button id="clear-cache-btn" type="button" class="text-[11px] text-rose-300 hover:text-rose-200 cursor-pointer">清空缓存</button>
+          </div>
+          <div id="cached-songs-list" class="space-y-1.5 max-h-40 overflow-y-auto">
+            <div class="text-slate-500 text-[11px]">暂无本地缓存记录</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Analyzing Overlay -->
-  <div id="analyze-overlay" class="fixed inset-0 z-30 bg-slate-950/75 backdrop-blur-md hidden items-center justify-center p-4">
+  <div id="analyze-overlay" class="fixed inset-0 z-30 bg-slate-950/78 backdrop-blur-md hidden items-center justify-center p-4">
     <div class="glass-panel rounded-2xl p-6 max-w-sm w-full text-center space-y-3">
       <div class="w-10 h-10 mx-auto rounded-full border-2 border-cyan-400 border-t-transparent animate-spin"></div>
-      <div id="analyze-title" class="text-sm font-semibold text-white">正在本地提取音轨与 6 乐器音符...</div>
-      <div id="analyze-desc" class="text-xs text-slate-400">纯端侧频谱分离（去鼓点 + 6 乐器频段归类 + 失真泛音去重）</div>
+      <div id="analyze-title" class="text-sm font-semibold text-white">正在本地提取音轨与 9 乐器音符...</div>
+      <div id="analyze-desc" class="text-xs text-slate-400">端侧高精度频谱分轨与 9 乐器音色归类</div>
       <div class="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
         <div id="analyze-bar" class="h-full bg-gradient-to-r from-cyan-400 to-fuchsia-500 transition-all duration-150" style="width: 10%"></div>
       </div>
@@ -191,2222 +210,66 @@
   </div>
 
   <!-- Toast Notification -->
-  <div id="toast-box" class="fixed top-16 left-1/2 -translate-x-1/2 z-40 glass-panel rounded-full px-4 py-2 text-xs text-cyan-200 border-cyan-400/30 opacity-0 pointer-events-none -translate-y-2 whitespace-nowrap max-w-[92vw] truncate">
+  <div id="toast-box" class="fixed left-1/2 -translate-x-1/2 z-40 glass-panel rounded-full px-4 py-2 text-xs text-cyan-200 border-cyan-400/30 opacity-0 pointer-events-none -translate-y-2 whitespace-nowrap max-w-[92vw] truncate">
     提示信息
   </div>
 
-  <!-- Interactive Hint Chip (3D Mode Only) -->
-  <div id="hint-chip" class="fixed bottom-[122px] left-1/2 -translate-x-1/2 z-10 text-[11px] text-slate-400/90 bg-slate-950/65 px-3 py-1 rounded-full border border-slate-800/80 pointer-events-none whitespace-nowrap hidden sm:block">
-    拖拽旋转视角 · 滚轮缩放 · 支持直接拖入 MP3/WAV/MP4/MIDI · 点击3D琴键或按 A–K 弹奏
+  <!-- Interactive Hint Chip (Desktop 3D Mode Only) -->
+  <div id="hint-chip" class="fixed left-1/2 -translate-x-1/2 z-10 text-[11px] text-slate-400/90 bg-slate-950/65 px-3 py-1 rounded-full border border-slate-800/80 pointer-events-none whitespace-nowrap hidden md:block">
+    拖拽旋转 · 滚轮/双指缩放 · 拖入音视频/MIDI · 点击3D琴键或按 A–K 弹奏 · Shift+点击乐器独奏
   </div>
 
-  <!-- Bottom Transport & 6-Instrument Mixer -->
-  <footer class="fixed bottom-2.5 left-3 right-3 z-20 flex justify-center pointer-events-none">
-    <div class="glass-panel rounded-2xl px-3.5 py-2.5 w-full max-w-5xl pointer-events-auto flex flex-col gap-2">
-      <!-- Progress Row -->
-      <div class="flex items-center gap-2.5">
-        <button id="play-btn" class="pill-btn w-9 h-9 rounded-xl bg-gradient-to-br from-cyan-400 to-blue-600 hover:from-cyan-300 hover:to-blue-500 text-white flex items-center justify-center shrink-0 shadow-lg shadow-cyan-500/25" aria-label="播放或暂停">
+  <!-- Bottom Transport & 9-Instrument Mixer -->
+  <footer id="app-footer" class="fixed z-20 flex justify-center pointer-events-none">
+    <div class="footer-panel glass-panel rounded-2xl px-3 py-2 w-full max-w-6xl pointer-events-auto flex flex-col gap-1.5">
+      <!-- Progress & Practice Row -->
+      <div class="flex items-center gap-1.5 sm:gap-2.5">
+        <button id="play-btn" type="button" class="pill-btn w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-gradient-to-br from-cyan-400 to-blue-600 hover:from-cyan-300 hover:to-blue-500 text-white flex items-center justify-center shrink-0 shadow-lg shadow-cyan-500/25 cursor-pointer" aria-label="播放或暂停">
           <svg id="icon-play" class="w-4 h-4 translate-x-0.5" fill="currentColor" viewBox="0 0 24 24"><path d="M8 5v14l11-7z"/></svg>
           <svg id="icon-pause" class="w-4 h-4 hidden" fill="currentColor" viewBox="0 0 24 24"><path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/></svg>
         </button>
 
-        <button id="restart-btn" class="pill-btn w-8 h-8 rounded-xl bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 flex items-center justify-center shrink-0" title="重头播放">
-          <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+        <button id="restart-btn" type="button" class="pill-btn w-7 h-7 sm:w-8 sm:h-8 rounded-xl bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 flex items-center justify-center shrink-0 cursor-pointer" title="重头播放">
+          <svg class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
             <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
           </svg>
         </button>
 
-        <span id="time-current" class="text-[11px] font-mono text-slate-300 w-9 text-right shrink-0">0:00</span>
-        <input id="seek-slider" type="range" min="0" max="100" step="0.05" value="0" class="flex-1 cursor-pointer" />
-        <span id="time-total" class="text-[11px] font-mono text-slate-400 w-9 shrink-0">0:00</span>
+        <span id="time-current" class="text-[11px] font-mono text-slate-300 w-8 sm:w-9 text-right shrink-0">0:00</span>
+        <input id="seek-slider" type="range" min="0" max="100" step="0.05" value="0" class="flex-1 min-w-[60px] cursor-pointer" />
+        <span id="time-total" class="text-[11px] font-mono text-slate-400 w-8 sm:w-9 shrink-0">0:00</span>
+
+        <button id="rate-btn" type="button" class="pill-btn text-[11px] font-mono px-2 py-1 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-cyan-200 border border-slate-700 shrink-0 cursor-pointer" title="播放倍速（0.5x – 1.5x）">1.0x</button>
+        <button id="ab-btn" type="button" class="pill-btn text-[11px] font-mono px-2 py-1 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700 shrink-0 cursor-pointer" title="设置 A-B 区间循环练习">A-B</button>
+        <button id="mixer-collapse-btn" type="button" class="pill-btn text-[11px] px-2 py-1 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700 shrink-0 sm:hidden cursor-pointer" title="展开/收起乐器混音栏">乐器</button>
       </div>
 
-      <!-- 6-Instrument Mixers & Speed -->
-      <div class="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-800/70">
-        <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar max-w-full">
-          <button data-inst="piano" class="inst-toggle pill-btn flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 whitespace-nowrap">
-            <span id="led-piano" class="led-dot bg-cyan-400 shadow-[0_0_8px_#22d3ee]"></span><span>钢琴</span>
-          </button>
-          <button data-inst="guitar" class="inst-toggle pill-btn flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs bg-fuchsia-500/20 text-fuchsia-200 border border-fuchsia-400/40 whitespace-nowrap">
-            <span id="led-guitar" class="led-dot bg-fuchsia-400 shadow-[0_0_8px_#e879f9]"></span><span>电吉他</span>
-          </button>
-          <button data-inst="bass" class="inst-toggle pill-btn flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs bg-amber-500/20 text-amber-200 border border-amber-400/40 whitespace-nowrap">
-            <span id="led-bass" class="led-dot bg-amber-400 shadow-[0_0_8px_#fbbf24]"></span><span>贝斯</span>
-          </button>
-          <button data-inst="strings" class="inst-toggle pill-btn flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 whitespace-nowrap">
-            <span id="led-strings" class="led-dot bg-emerald-400 shadow-[0_0_8px_#34d399]"></span><span>弦乐</span>
-          </button>
-          <button data-inst="synth" class="inst-toggle pill-btn flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs bg-rose-500/20 text-rose-200 border border-rose-400/40 whitespace-nowrap">
-            <span id="led-synth" class="led-dot bg-rose-400 shadow-[0_0_8px_#fb7185]"></span><span>合成器</span>
-          </button>
-          <button data-inst="drums" class="inst-toggle pill-btn flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs bg-orange-500/20 text-orange-200 border border-orange-400/40 whitespace-nowrap">
-            <span id="led-drums" class="led-dot bg-orange-400 shadow-[0_0_8px_#fb923c]"></span><span>架子鼓</span>
-          </button>
-        </div>
+      <!-- 9-Instrument Mixer Pills & Tools Row -->
+      <div id="mixer-row" class="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-slate-800/70">
+        <div id="inst-pills-wrap" class="flex items-center gap-1 overflow-x-auto no-scrollbar max-w-full"></div>
 
-        <div class="flex items-center gap-2.5 shrink-0">
-          <div id="speed-wrap" class="flex items-center gap-1.5">
-            <span class="text-[11px] text-slate-400 whitespace-nowrap">下落速度</span>
-            <input id="speed-slider" type="range" min="3" max="12" step="0.5" value="6.5" class="w-16 sm:w-20 cursor-pointer" />
+        <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
+          <button id="mix-mode-btn" type="button" class="hidden pill-btn text-[11px] px-2 py-0.5 rounded-lg bg-indigo-500/20 text-indigo-200 border border-indigo-400/35 whitespace-nowrap cursor-pointer" title="切换 AI 原声分轨 / 9乐器合成 / 混合模式">
+            AI原声
+          </button>
+          <button id="export-midi-btn" type="button" class="pill-btn text-[11px] px-2 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700 whitespace-nowrap cursor-pointer" title="导出 9 轨标准 MIDI 文件 (.mid)">
+            导出MIDI
+          </button>
+          <div id="speed-wrap" class="hidden md:flex items-center gap-1">
+            <span class="text-[11px] text-slate-400 whitespace-nowrap">下落</span>
+            <input id="speed-slider" type="range" min="3" max="12" step="0.5" value="6.5" class="w-16 cursor-pointer" />
           </div>
           <div id="mode-badge" class="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 whitespace-nowrap">
-            内置 6 轨合成
+            内置 9 轨合成
           </div>
         </div>
       </div>
     </div>
   </footer>
 
-  <!-- Hidden video element for video fallback playback -->
+  <!-- Hidden video element for browser video fallback playback -->
   <video id="hidden-video" playsinline class="hidden"></video>
 
-  <script>
-  (function() {
-    'use strict';
-
-    // =========================================================================
-    // 1. INSTRUMENT METADATA & SHARED STATE
-    // =========================================================================
-    const MIDI_MIN = 36; // C2
-    const MIDI_MAX = 96; // C7 (61 keys)
-    const BLACK_NOTE_SET = new Set([1, 3, 6, 8, 10]);
-    const GUITAR_OPEN_STRINGS = [40, 45, 50, 55, 59, 64]; // E2 A2 D3 G3 B3 E4
-    const BASS_OPEN_STRINGS = [28, 33, 38, 43];           // E1 A1 D2 G2
-
-    const INSTRUMENTS = [
-      { id: 'piano',   name: '钢琴',   color: '#38bdf8', glow: '#7dd3fc', hex: 0x38bdf8, minMidi: 36, maxMidi: 90 },
-      { id: 'guitar',  name: '电吉他', color: '#e879f9', glow: '#f5d0fe', hex: 0xe879f9, minMidi: 40, maxMidi: 82 },
-      { id: 'bass',    name: '贝斯',   color: '#fbbf24', glow: '#fde68a', hex: 0xfbbf24, minMidi: 28, maxMidi: 58 },
-      { id: 'strings', name: '弦乐',   color: '#34d399', glow: '#a7f3d0', hex: 0x34d399, minMidi: 48, maxMidi: 92 },
-      { id: 'synth',   name: '合成器', color: '#fb7185', glow: '#fecdd3', hex: 0xfb7185, minMidi: 52, maxMidi: 96 },
-      { id: 'drums',   name: '架子鼓', color: '#fb923c', glow: '#fed7aa', hex: 0xfb923c, minMidi: 35, maxMidi: 55 }
-    ];
-
-    const NOTE_NAMES = ['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
-    function midiToName(m) {
-      const n = NOTE_NAMES[((m % 12) + 12) % 12];
-      const oct = Math.floor(m / 12) - 1;
-      return `${n}${oct}`;
-    }
-
-    const state = {
-      viewMode: '3d', // '3d' | '2d'
-      playing: false,
-      currentTime: 0,
-      duration: 28,
-      fallSpeed: 6.5,
-      ecoMode: false,
-      sourceMode: 'synth', // 'synth' | 'audioBuffer' | 'videoStream'
-      mute: { piano: false, guitar: false, bass: false, strings: false, synth: false, drums: false },
-      solo: null, // instrument id or null
-      activeCam: 'stage',
-      daw: {
-        pxPerSec: 115,
-        scrollX: 0,
-        followPlayhead: true,
-        scrubbing: false
-      },
-      notes: {
-        piano: [],
-        guitar: [],
-        bass: [],
-        strings: [],
-        synth: [],
-        drums: []
-      },
-      audioBuffer: null,
-      audioSource: null,
-      audioStartOffset: 0,
-      audioStartCtxTime: 0,
-      fpsAccumulator: 0,
-      fpsFrames: 0
-    };
-
-    function isTrackAudible(id) {
-      if (state.solo) return state.solo === id;
-      return !state.mute[id];
-    }
-
-    // DOM refs
-    const container = document.getElementById('stage-container');
-    const daw2dView = document.getElementById('daw-2d-view');
-    const dawCanvas = document.getElementById('daw-canvas');
-    const dawCanvasWrap = document.getElementById('daw-canvas-wrap');
-    const dawHeaderRows = document.getElementById('daw-header-rows');
-    const dawZoomSlider = document.getElementById('daw-zoom-slider');
-    const zoomLabel = document.getElementById('zoom-label');
-    const zoomInBtn = document.getElementById('zoom-in-btn');
-    const zoomOutBtn = document.getElementById('zoom-out-btn');
-    const followToggle = document.getElementById('follow-toggle');
-
-    const mode3dBtn = document.getElementById('mode-3d-btn');
-    const mode2dBtn = document.getElementById('mode-2d-btn');
-    const camControls = document.getElementById('cam-controls');
-    const hintChip = document.getElementById('hint-chip');
-    const speedWrap = document.getElementById('speed-wrap');
-
-    const playBtn = document.getElementById('play-btn');
-    const iconPlay = document.getElementById('icon-play');
-    const iconPause = document.getElementById('icon-pause');
-    const restartBtn = document.getElementById('restart-btn');
-    const seekSlider = document.getElementById('seek-slider');
-    const speedSlider = document.getElementById('speed-slider');
-    const timeCurrentEl = document.getElementById('time-current');
-    const timeTotalEl = document.getElementById('time-total');
-    const songSelect = document.getElementById('song-select');
-    const importBtn = document.getElementById('import-btn');
-    const fileInput = document.getElementById('file-input');
-    const dropOverlay = document.getElementById('drop-overlay');
-    const ecoToggle = document.getElementById('eco-toggle');
-    const perfBadge = document.getElementById('perf-badge');
-    const modeBadge = document.getElementById('mode-badge');
-    const analyzeOverlay = document.getElementById('analyze-overlay');
-    const analyzeTitle = document.getElementById('analyze-title');
-    const analyzeDesc = document.getElementById('analyze-desc');
-    const analyzeBar = document.getElementById('analyze-bar');
-    const toastBox = document.getElementById('toast-box');
-    const hiddenVideo = document.getElementById('hidden-video');
-
-    let toastTimer = null;
-    function showToast(msg) {
-      toastBox.textContent = msg;
-      toastBox.style.opacity = '1';
-      toastBox.style.transform = 'translate(-50%, 0)';
-      clearTimeout(toastTimer);
-      toastTimer = setTimeout(() => {
-        toastBox.style.opacity = '0';
-        toastBox.style.transform = 'translate(-50%, -8px)';
-      }, 3000);
-    }
-
-    function formatTime(sec) {
-      const s = Math.max(0, Math.floor(sec));
-      const m = Math.floor(s / 60);
-      const r = s % 60;
-      return `${m}:${r < 10 ? '0' : ''}${r}`;
-    }
-
-    // =========================================================================
-    // 2. WEB AUDIO 6-INSTRUMENT SYNTHESIZER (ZERO EXTERNAL SAMPLES)
-    // =========================================================================
-    let audioCtx = null;
-    let masterGain = null;
-    let streamAnalyser = null;
-    let videoSourceNode = null;
-    let noiseBuffer = null;
-
-    function ensureAudioCtx() {
-      if (!audioCtx) {
-        const AC = window.AudioContext || window.webkitAudioContext;
-        audioCtx = new AC();
-        masterGain = audioCtx.createGain();
-        masterGain.gain.value = 0.72;
-        masterGain.connect(audioCtx.destination);
-        const len = audioCtx.sampleRate * 1.0;
-        noiseBuffer = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
-        const data = noiseBuffer.getChannelData(0);
-        for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
-      }
-      if (audioCtx.state === 'suspended') audioCtx.resume();
-      return audioCtx;
-    }
-
-    function midiToFreq(midi) { return 440 * Math.pow(2, (midi - 69) / 12); }
-
-    function makeDistortionCurve(amount) {
-      const n = 256, curve = new Float32Array(n);
-      for (let i = 0; i < n; i++) {
-        const x = (i * 2) / n - 1;
-        curve[i] = ((3 + amount) * x * 20 * (Math.PI / 180)) / (Math.PI + amount * Math.abs(x));
-      }
-      return curve;
-    }
-    const guitarCurve = makeDistortionCurve(26);
-
-    function playPianoSound(midi, duration = 0.5, velocity = 0.7) {
-      if (!isTrackAudible('piano')) return;
-      const ctx = ensureAudioCtx();
-      const now = ctx.currentTime;
-      const freq = midiToFreq(midi);
-      const dur = Math.min(Math.max(duration, 0.12), 2.4);
-      const osc1 = ctx.createOscillator(), osc2 = ctx.createOscillator();
-      osc1.type = 'triangle'; osc2.type = 'sine';
-      osc1.frequency.setValueAtTime(freq, now);
-      osc2.frequency.setValueAtTime(freq * 2, now);
-      const filter = ctx.createBiquadFilter();
-      filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(Math.min(freq * 6, 8000), now);
-      filter.frequency.exponentialRampToValueAtTime(Math.max(freq * 1.4, 300), now + dur);
-      const gain = ctx.createGain();
-      const peak = 0.22 * velocity;
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(peak, now + 0.012);
-      gain.gain.exponentialRampToValueAtTime(peak * 0.35, now + dur * 0.55);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.16);
-      const g2 = ctx.createGain(); g2.gain.value = 0.2;
-      osc1.connect(filter); osc2.connect(g2); g2.connect(filter);
-      filter.connect(gain); gain.connect(masterGain);
-      osc1.start(now); osc2.start(now);
-      osc1.stop(now + dur + 0.2); osc2.stop(now + dur + 0.2);
-    }
-
-    function playGuitarSound(midi, duration = 0.4, velocity = 0.65) {
-      if (!isTrackAudible('guitar')) return;
-      const ctx = ensureAudioCtx();
-      const now = ctx.currentTime;
-      const freq = midiToFreq(midi);
-      const dur = Math.min(Math.max(duration, 0.14), 1.8);
-      const osc = ctx.createOscillator();
-      osc.type = 'sawtooth'; osc.frequency.setValueAtTime(freq, now);
-      const shaper = ctx.createWaveShaper(); shaper.curve = guitarCurve;
-      const filter = ctx.createBiquadFilter();
-      filter.type = 'bandpass'; filter.frequency.setValueAtTime(Math.min(freq * 3.5, 3200), now); filter.Q.value = 1.6;
-      const gain = ctx.createGain();
-      const peak = 0.14 * velocity;
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(peak, now + 0.008);
-      gain.gain.exponentialRampToValueAtTime(peak * 0.42, now + dur * 0.6);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.1);
-      osc.connect(shaper); shaper.connect(filter); filter.connect(gain); gain.connect(masterGain);
-      osc.start(now); osc.stop(now + dur + 0.14);
-    }
-
-    function playBassSound(midi, duration = 0.45, velocity = 0.8) {
-      if (!isTrackAudible('bass')) return;
-      const ctx = ensureAudioCtx();
-      const now = ctx.currentTime;
-      const freq = midiToFreq(midi);
-      const dur = Math.min(Math.max(duration, 0.15), 2.0);
-      const osc = ctx.createOscillator();
-      osc.type = 'sawtooth'; osc.frequency.setValueAtTime(freq, now);
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass';
-      lp.frequency.setValueAtTime(Math.min(freq * 4.5, 900), now);
-      lp.frequency.exponentialRampToValueAtTime(Math.max(freq * 1.5, 140), now + dur);
-      const gain = ctx.createGain();
-      const peak = 0.28 * velocity;
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(peak, now + 0.015);
-      gain.gain.exponentialRampToValueAtTime(peak * 0.55, now + dur * 0.7);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.1);
-      osc.connect(lp); lp.connect(gain); gain.connect(masterGain);
-      osc.start(now); osc.stop(now + dur + 0.14);
-    }
-
-    function playStringsSound(midi, duration = 0.8, velocity = 0.55) {
-      if (!isTrackAudible('strings')) return;
-      const ctx = ensureAudioCtx();
-      const now = ctx.currentTime;
-      const freq = midiToFreq(midi);
-      const dur = Math.min(Math.max(duration, 0.25), 3.0);
-      const o1 = ctx.createOscillator(), o2 = ctx.createOscillator();
-      o1.type = 'sawtooth'; o2.type = 'sawtooth';
-      o1.frequency.setValueAtTime(freq, now);
-      o2.frequency.setValueAtTime(freq * 1.004, now); // lush string detune
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass'; lp.frequency.setValueAtTime(2200, now);
-      const gain = ctx.createGain();
-      const peak = 0.11 * velocity;
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(peak, now + Math.min(0.14, dur * 0.35));
-      gain.gain.setValueAtTime(peak * 0.85, now + dur * 0.75);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.25);
-      o1.connect(lp); o2.connect(lp); lp.connect(gain); gain.connect(masterGain);
-      o1.start(now); o2.start(now);
-      o1.stop(now + dur + 0.28); o2.stop(now + dur + 0.28);
-    }
-
-    function playSynthSound(midi, duration = 0.4, velocity = 0.6) {
-      if (!isTrackAudible('synth')) return;
-      const ctx = ensureAudioCtx();
-      const now = ctx.currentTime;
-      const freq = midiToFreq(midi);
-      const dur = Math.min(Math.max(duration, 0.12), 2.0);
-      const osc = ctx.createOscillator();
-      osc.type = 'square'; osc.frequency.setValueAtTime(freq, now);
-      const lp = ctx.createBiquadFilter();
-      lp.type = 'lowpass'; lp.Q.value = 3.2;
-      lp.frequency.setValueAtTime(Math.min(freq * 5, 5200), now);
-      lp.frequency.exponentialRampToValueAtTime(Math.max(freq * 1.5, 400), now + dur);
-      const gain = ctx.createGain();
-      const peak = 0.10 * velocity;
-      gain.gain.setValueAtTime(0.0001, now);
-      gain.gain.linearRampToValueAtTime(peak, now + 0.015);
-      gain.gain.exponentialRampToValueAtTime(0.0001, now + dur + 0.12);
-      osc.connect(lp); lp.connect(gain); gain.connect(masterGain);
-      osc.start(now); osc.stop(now + dur + 0.15);
-    }
-
-    function playDrumSound(type, velocity = 0.8) {
-      if (!isTrackAudible('drums')) return;
-      const ctx = ensureAudioCtx();
-      const now = ctx.currentTime;
-      if (type === 'kick') {
-        const osc = ctx.createOscillator(), gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(145, now);
-        osc.frequency.exponentialRampToValueAtTime(42, now + 0.12);
-        gain.gain.setValueAtTime(0.52 * velocity, now);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.26);
-        osc.connect(gain); gain.connect(masterGain);
-        osc.start(now); osc.stop(now + 0.28);
-      } else if (type === 'snare') {
-        const noise = ctx.createBufferSource(); noise.buffer = noiseBuffer;
-        const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 1100;
-        const ng = ctx.createGain();
-        ng.gain.setValueAtTime(0.26 * velocity, now);
-        ng.gain.exponentialRampToValueAtTime(0.0001, now + 0.15);
-        noise.connect(hp); hp.connect(ng); ng.connect(masterGain);
-        noise.start(now); noise.stop(now + 0.17);
-        const osc = ctx.createOscillator(), og = ctx.createGain();
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(210, now);
-        osc.frequency.exponentialRampToValueAtTime(115, now + 0.08);
-        og.gain.setValueAtTime(0.2 * velocity, now);
-        og.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
-        osc.connect(og); og.connect(masterGain);
-        osc.start(now); osc.stop(now + 0.14);
-      } else {
-        const noise = ctx.createBufferSource(); noise.buffer = noiseBuffer;
-        const hp = ctx.createBiquadFilter(); hp.type = 'highpass';
-        hp.frequency.value = type === 'crash' ? 4200 : 7500;
-        const dur = type === 'crash' ? 0.5 : 0.065;
-        const ng = ctx.createGain();
-        ng.gain.setValueAtTime((type === 'crash' ? 0.22 : 0.12) * velocity, now);
-        ng.gain.exponentialRampToValueAtTime(0.0001, now + dur);
-        noise.connect(hp); hp.connect(ng); ng.connect(masterGain);
-        noise.start(now); noise.stop(now + dur + 0.02);
-      }
-    }
-
-    // =========================================================================
-    // 3. FRET MAPPING & 6-INSTRUMENT BUILT-IN DEMO SONGS
-    // =========================================================================
-    function assignFret(midi, openStrings) {
-      let bestString = 0, bestFret = 0, bestScore = 999;
-      for (let s = 0; s < openStrings.length; s++) {
-        const fret = midi - openStrings[s];
-        if (fret >= 0 && fret <= 18) {
-          const score = Math.abs(fret - 5) + s * 0.2;
-          if (score < bestScore) { bestScore = score; bestString = s; bestFret = fret; }
-        }
-      }
-      return { string: bestString, fret: Math.max(0, Math.min(18, bestFret)) };
-    }
-
-    function drumTypeToMidi(type) {
-      if (type === 'kick') return 36;
-      if (type === 'snare') return 42;
-      if (type === 'hihat') return 48;
-      return 53; // crash
-    }
-
-    function buildDemoSong(id) {
-      const piano = [], guitar = [], bass = [], strings = [], synth = [], drums = [];
-
-      if (id === 'cyber_rock') {
-        const bpm = 124, beat = 60 / bpm, step = beat / 2;
-        const chords = [
-          { root: 45, bassRoot: 33, notes: [57, 60, 64, 69], strNotes: [69, 72], synthLead: [81, 79, 76, 79] },
-          { root: 41, bassRoot: 29, notes: [53, 57, 60, 65], strNotes: [65, 69], synthLead: [77, 76, 72, 76] },
-          { root: 48, bassRoot: 36, notes: [60, 64, 67, 72], strNotes: [67, 72], synthLead: [79, 84, 83, 79] },
-          { root: 43, bassRoot: 31, notes: [55, 59, 62, 67], strNotes: [67, 71], synthLead: [79, 74, 76, 74] }
-        ];
-        const totalBars = 12;
-        for (let bar = 0; bar < totalBars; bar++) {
-          const c = chords[bar % 4];
-          const barTime = 0.25 + bar * 4 * beat;
-
-          // 1. Piano arpeggios
-          for (let i = 0; i < 8; i++) {
-            const t = barTime + i * step;
-            piano.push({ midi: c.notes[i % 4], time: t, duration: step * 0.9, velocity: 0.68, played: false });
-          }
-
-          // 2. Electric Guitar power chords
-          [0, 1.5, 3, 4, 5.5, 6.5].forEach(rs => {
-            const t = barTime + rs * step;
-            const gRoot = c.root + 12;
-            [gRoot, gRoot + 7].forEach(m => {
-              const pos = assignFret(m, GUITAR_OPEN_STRINGS);
-              guitar.push({ midi: m, string: pos.string, fret: pos.fret, time: t, duration: step * 0.85, velocity: 0.72, played: false });
-            });
-          });
-
-          // 3. Bass driving 8th groove
-          for (let i = 0; i < 4; i++) {
-            const t = barTime + i * beat;
-            const bm = i === 3 ? c.bassRoot + 7 : c.bassRoot;
-            const bpos = assignFret(bm, BASS_OPEN_STRINGS);
-            bass.push({ midi: bm, string: bpos.string, fret: bpos.fret, time: t, duration: beat * 0.85, velocity: 0.85, played: false });
-          }
-
-          // 4. Strings sustained harmony pads
-          if (bar >= 1) {
-            c.strNotes.forEach(sm => {
-              strings.push({ midi: sm, time: barTime, duration: beat * 3.8, velocity: 0.6, played: false });
-            });
-          }
-
-          // 5. Synth Lead melodic hook
-          if (bar >= 2) {
-            c.synthLead.forEach((lm, idx) => {
-              synth.push({ midi: lm, time: barTime + idx * beat, duration: beat * 0.75, velocity: 0.78, played: false });
-            });
-          }
-
-          // 6. Drums rock beat
-          for (let i = 0; i < 8; i++) {
-            const t = barTime + i * step;
-            if (i === 0 && bar % 4 === 0) drums.push({ type: 'crash', midi: drumTypeToMidi('crash'), time: t, duration: 0.35, velocity: 0.9, played: false });
-            drums.push({ type: 'hihat', midi: drumTypeToMidi('hihat'), time: t, duration: 0.1, velocity: i % 2 === 0 ? 0.75 : 0.45, played: false });
-            if (i === 0 || i === 4 || (bar % 2 === 1 && i === 5)) {
-              drums.push({ type: 'kick', midi: drumTypeToMidi('kick'), time: t, duration: 0.2, velocity: 0.95, played: false });
-            }
-            if (i === 2 || i === 6) {
-              drums.push({ type: 'snare', midi: drumTypeToMidi('snare'), time: t, duration: 0.18, velocity: 0.88, played: false });
-            }
-          }
-        }
-        return { piano, guitar, bass, strings, synth, drums, duration: 0.25 + totalBars * 4 * beat + 1.5 };
-      } else {
-        const bpm = 104, beat = 60 / bpm, step = beat / 3;
-        const chords = [
-          { bass: 40, tri: [56, 61, 64], str: [68, 73], lead: [76, 75, 76, 80] },
-          { bass: 39, tri: [56, 61, 64], str: [68, 71], lead: [75, 73, 75, 78] },
-          { bass: 37, tri: [57, 61, 64], str: [69, 73], lead: [73, 76, 73, 71] },
-          { bass: 42, tri: [57, 62, 66], str: [69, 74], lead: [74, 73, 71, 69] }
-        ];
-        const totalBars = 10;
-        for (let bar = 0; bar < totalBars; bar++) {
-          const c = chords[bar % 4];
-          const barTime = 0.25 + bar * 4 * beat;
-          for (let i = 0; i < 12; i++) {
-            piano.push({ midi: c.tri[i % 3], time: barTime + i * step, duration: step * 1.4, velocity: 0.58, played: false });
-          }
-          [c.tri[0] - 12, c.tri[2] - 12, c.tri[1], c.tri[2]].forEach((m, idx) => {
-            const pos = assignFret(m, GUITAR_OPEN_STRINGS);
-            guitar.push({ midi: m, string: pos.string, fret: pos.fret, time: barTime + idx * beat, duration: beat * 0.85, velocity: 0.62, played: false });
-          });
-          const bpos = assignFret(c.bass - 12, BASS_OPEN_STRINGS);
-          bass.push({ midi: c.bass - 12, string: bpos.string, fret: bpos.fret, time: barTime, duration: beat * 3.7, velocity: 0.8, played: false });
-          c.str.forEach(sm => strings.push({ midi: sm, time: barTime, duration: beat * 3.8, velocity: 0.62, played: false }));
-          if (bar >= 1) {
-            c.lead.forEach((lm, idx) => synth.push({ midi: lm, time: barTime + idx * beat, duration: beat * 0.8, velocity: 0.72, played: false }));
-          }
-          drums.push({ type: 'kick', midi: drumTypeToMidi('kick'), time: barTime, duration: 0.2, velocity: 0.85, played: false });
-          drums.push({ type: 'snare', midi: drumTypeToMidi('snare'), time: barTime + beat * 2, duration: 0.18, velocity: 0.72, played: false });
-          for (let b = 0; b < 4; b++) {
-            drums.push({ type: 'hihat', midi: drumTypeToMidi('hihat'), time: barTime + b * beat, duration: 0.1, velocity: 0.5, played: false });
-          }
-        }
-        return { piano, guitar, bass, strings, synth, drums, duration: 0.25 + totalBars * 4 * beat + 1.5 };
-      }
-    }
-
-    // =========================================================================
-    // 4. STANDARD MIDI FILE (.mid) PARSER (6-INSTRUMENT GM PROGRAM ROUTING)
-    // =========================================================================
-    function parseMidiFile(arrayBuffer) {
-      const view = new DataView(arrayBuffer);
-      let pos = 0;
-      const readStr = (n) => { let s = ''; for (let i = 0; i < n; i++) s += String.fromCharCode(view.getUint8(pos++)); return s; };
-      const readU32 = () => { const v = view.getUint32(pos); pos += 4; return v; };
-      const readU16 = () => { const v = view.getUint16(pos); pos += 2; return v; };
-      const readVLQ = () => {
-        let val = 0;
-        while (pos < view.byteLength) {
-          const b = view.getUint8(pos++);
-          val = (val << 7) | (b & 0x7f);
-          if (!(b & 0x80)) break;
-        }
-        return val;
-      };
-
-      if (readStr(4) !== 'MThd') throw new Error('不是有效的 MIDI 文件');
-      const headerLen = readU32();
-      readU16(); // format
-      const numTracks = readU16();
-      const division = readU16();
-      pos = 8 + headerLen;
-
-      const tempoEvents = [{ tick: 0, usPerBeat: 500000 }];
-      const rawEvents = [];
-
-      for (let t = 0; t < numTracks && pos < view.byteLength; t++) {
-        const chunkType = readStr(4);
-        const chunkLen = readU32();
-        const trackEnd = pos + chunkLen;
-        if (chunkType !== 'MTrk') { pos = trackEnd; continue; }
-        let tick = 0, runningStatus = 0;
-        const trackPrograms = {};
-        while (pos < trackEnd) {
-          tick += readVLQ();
-          let status = view.getUint8(pos);
-          if (status < 0x80) status = runningStatus;
-          else { pos++; if (status < 0xf0) runningStatus = status; }
-          if (status === 0xff) {
-            const metaType = view.getUint8(pos++);
-            const len = readVLQ();
-            if (metaType === 0x51 && len === 3) {
-              const us = (view.getUint8(pos) << 16) | (view.getUint8(pos + 1) << 8) | view.getUint8(pos + 2);
-              tempoEvents.push({ tick, usPerBeat: us });
-            }
-            pos += len;
-          } else if (status === 0xf0 || status === 0xf7) {
-            pos += readVLQ();
-          } else {
-            const type = status & 0xf0, ch = status & 0x0f;
-            if (type === 0xc0 || type === 0xd0) {
-              const d1 = view.getUint8(pos++);
-              if (type === 0xc0) trackPrograms[ch] = d1;
-            } else {
-              const d1 = view.getUint8(pos++), d2 = view.getUint8(pos++);
-              if (type === 0x90 && d2 > 0) rawEvents.push({ tick, on: true, ch, prog: trackPrograms[ch] || 0, midi: d1, vel: d2 / 127 });
-              else if (type === 0x80 || (type === 0x90 && d2 === 0)) rawEvents.push({ tick, on: false, ch, prog: trackPrograms[ch] || 0, midi: d1, vel: 0 });
-            }
-          }
-        }
-        pos = trackEnd;
-      }
-
-      tempoEvents.sort((a, b) => a.tick - b.tick);
-      function tickToSec(targetTick) {
-        let sec = 0, lastTick = 0, usPerBeat = 500000;
-        for (const te of tempoEvents) {
-          if (te.tick >= targetTick) break;
-          sec += ((te.tick - lastTick) / division) * (usPerBeat / 1e6);
-          lastTick = te.tick; usPerBeat = te.usPerBeat;
-        }
-        return sec + ((targetTick - lastTick) / division) * (usPerBeat / 1e6);
-      }
-
-      rawEvents.sort((a, b) => a.tick - b.tick);
-      const activeMap = new Map();
-      const piano = [], guitar = [], bass = [], strings = [], synth = [], drums = [];
-      let maxTime = 5;
-
-      for (const ev of rawEvents) {
-        const sec = 0.5 + tickToSec(ev.tick);
-        if (ev.ch === 9) {
-          if (ev.on) {
-            let dtype = 'hihat';
-            if (ev.midi === 35 || ev.midi === 36) dtype = 'kick';
-            else if (ev.midi === 38 || ev.midi === 40) dtype = 'snare';
-            else if (ev.midi === 49 || ev.midi === 57 || ev.midi === 51) dtype = 'crash';
-            drums.push({ type: dtype, midi: drumTypeToMidi(dtype), time: sec, duration: 0.16, velocity: ev.vel, played: false });
-            if (sec > maxTime) maxTime = sec;
-          }
-          continue;
-        }
-        const key = `${ev.ch}_${ev.midi}`;
-        if (ev.on) {
-          activeMap.set(key, { time: sec, vel: ev.vel, prog: ev.prog, midi: ev.midi });
-        } else if (activeMap.has(key)) {
-          const st = activeMap.get(key);
-          activeMap.delete(key);
-          const dur = Math.max(0.08, sec - st.time);
-          const m = Math.max(28, Math.min(96, st.midi));
-          const p = st.prog;
-          if (p >= 32 && p <= 39) {
-            const bp = assignFret(m, BASS_OPEN_STRINGS);
-            bass.push({ midi: m, string: bp.string, fret: bp.fret, time: st.time, duration: dur, velocity: st.vel, played: false });
-          } else if (p >= 24 && p <= 31) {
-            const gp = assignFret(m, GUITAR_OPEN_STRINGS);
-            guitar.push({ midi: m, string: gp.string, fret: gp.fret, time: st.time, duration: dur, velocity: st.vel, played: false });
-          } else if (p >= 40 && p <= 55) {
-            strings.push({ midi: m, time: st.time, duration: dur, velocity: st.vel, played: false });
-          } else if (p >= 80 && p <= 103) {
-            synth.push({ midi: m, time: st.time, duration: dur, velocity: st.vel, played: false });
-          } else {
-            piano.push({ midi: Math.max(MIDI_MIN, Math.min(MIDI_MAX, m)), time: st.time, duration: dur, velocity: st.vel, played: false });
-          }
-          if (st.time + dur > maxTime) maxTime = st.time + dur;
-        }
-      }
-      return { piano, guitar, bass, strings, synth, drums, duration: maxTime + 1.5 };
-    }
-
-    // =========================================================================
-    // 5. ON-DEVICE AUDIO ANALYZER (6-INSTRUMENT BAND + PERCUSSIVE SEPARATION)
-    // =========================================================================
-    function fftRadix2(re, im) {
-      const n = re.length;
-      for (let i = 1, j = 0; i < n; i++) {
-        let bit = n >> 1;
-        for (; j & bit; bit >>= 1) j ^= bit;
-        j ^= bit;
-        if (i < j) {
-          let t = re[i]; re[i] = re[j]; re[j] = t;
-          t = im[i]; im[i] = im[j]; im[j] = t;
-        }
-      }
-      for (let len = 2; len <= n; len <<= 1) {
-        const ang = -2 * Math.PI / len;
-        const wRe = Math.cos(ang), wIm = Math.sin(ang);
-        for (let i = 0; i < n; i += len) {
-          let curRe = 1, curIm = 0, half = len >> 1;
-          for (let j = 0; j < half; j++) {
-            const uRe = re[i + j], uIm = im[i + j];
-            const vRe = re[i + j + half] * curRe - im[i + j + half] * curIm;
-            const vIm = re[i + j + half] * curIm + im[i + j + half] * curRe;
-            re[i + j] = uRe + vRe; im[i + j] = uIm + vIm;
-            re[i + j + half] = uRe - vRe; im[i + j + half] = uIm - vIm;
-            const nextRe = curRe * wRe - curIm * wIm;
-            curIm = curRe * wIm + curIm * wRe; curRe = nextRe;
-          }
-        }
-      }
-    }
-
-    async function analyzeAudioBufferLocal(audioBuffer) {
-      const sr = audioBuffer.sampleRate;
-      const ch0 = audioBuffer.getChannelData(0);
-      const ch1 = audioBuffer.numberOfChannels > 1 ? audioBuffer.getChannelData(1) : null;
-      const fftSize = 2048, hopSize = 2048;
-      const totalFrames = Math.floor((ch0.length - fftSize) / hopSize);
-      const hann = new Float32Array(fftSize);
-      for (let i = 0; i < fftSize; i++) hann[i] = 0.5 * (1 - Math.cos(2 * Math.PI * i / (fftSize - 1)));
-
-      const re = new Float32Array(fftSize), im = new Float32Array(fftSize);
-      const halfBins = fftSize >> 1;
-      const binHz = sr / fftSize;
-
-      const piano = [], guitar = [], bass = [], strings = [], synth = [], drums = [];
-      const active = { piano: new Map(), guitar: new Map(), bass: new Map(), strings: new Map(), synth: new Map() };
-
-      let prevKickE = 0, prevSnareE = 0, prevHatE = 0;
-      let lastKickT = -1, lastSnareT = -1, lastHatT = -1;
-      const kickMaxBin = Math.floor(145 / binHz);
-      const snareMinBin = Math.floor(180 / binHz), snareMaxBin = Math.floor(650 / binHz);
-      const hatMinBin = Math.floor(5500 / binHz);
-
-      const chunkFrames = 140;
-      for (let fStart = 0; fStart < totalFrames; fStart += chunkFrames) {
-        const fEnd = Math.min(totalFrames, fStart + chunkFrames);
-        for (let f = fStart; f < fEnd; f++) {
-          const offset = f * hopSize, t = offset / sr;
-          for (let i = 0; i < fftSize; i++) {
-            const s = ch1 ? (ch0[offset + i] + ch1[offset + i]) * 0.5 : ch0[offset + i];
-            re[i] = s * hann[i]; im[i] = 0;
-          }
-          fftRadix2(re, im);
-
-          const mags = new Float32Array(halfBins);
-          let kickE = 0, snareE = 0, hatE = 0, totalE = 0;
-          for (let b = 1; b < halfBins; b++) {
-            const m = Math.sqrt(re[b] * re[b] + im[b] * im[b]);
-            mags[b] = m; totalE += m;
-            if (b <= kickMaxBin) kickE += m;
-            else if (b >= snareMinBin && b <= snareMaxBin) snareE += m;
-            else if (b >= hatMinBin) hatE += m;
-          }
-
-          const kickFlux = kickE - prevKickE, snareFlux = snareE - prevSnareE, hatFlux = hatE - prevHatE;
-          prevKickE = prevKickE * 0.65 + kickE * 0.35;
-          prevSnareE = prevSnareE * 0.65 + snareE * 0.35;
-          prevHatE = prevHatE * 0.65 + hatE * 0.35;
-
-          if (kickFlux > 18 && kickE > 28 && t - lastKickT > 0.16) {
-            drums.push({ type: 'kick', midi: drumTypeToMidi('kick'), time: t, duration: 0.18, velocity: Math.min(1, kickFlux / 65), played: false });
-            lastKickT = t;
-          }
-          if (snareFlux > 14 && snareE > 22 && t - lastSnareT > 0.16) {
-            drums.push({ type: 'snare', midi: drumTypeToMidi('snare'), time: t, duration: 0.16, velocity: Math.min(1, snareFlux / 55), played: false });
-            lastSnareT = t;
-          }
-          if (hatFlux > 10 && hatE > 15 && t - lastHatT > 0.11) {
-            const dt = hatFlux > 26 ? 'crash' : 'hihat';
-            drums.push({ type: dt, midi: drumTypeToMidi(dt), time: t, duration: dt === 'crash' ? 0.32 : 0.1, velocity: Math.min(1, hatFlux / 40), played: false });
-            lastHatT = t;
-          }
-
-          const avgMag = totalE / halfBins;
-          const thresh = Math.max(avgMag * 4.0, 6.2);
-          const candidates = [];
-          for (let b = 2; b < halfBins - 2; b++) {
-            const m = mags[b];
-            if (m > thresh && m > mags[b - 1] && m > mags[b + 1]) {
-              const freq = b * binHz;
-              if (freq < 45 || freq > 2400) continue;
-              const midi = Math.round(69 + 12 * Math.log2(freq / 440));
-              if (midi >= 28 && midi <= 96) candidates.push({ midi, mag: m });
-            }
-          }
-
-          candidates.sort((a, b) => b.mag - a.mag);
-          const kept = [], usedMidi = new Set();
-          for (const c of candidates) {
-            if (usedMidi.has(c.midi)) continue;
-            const ghost = kept.some(k => (c.midi === k.midi + 12 || c.midi === k.midi + 19) && c.mag < k.mag * 0.72);
-            if (ghost) continue;
-            kept.push(c); usedMidi.add(c.midi);
-            if (kept.length >= 6) break;
-          }
-
-          const frameSets = { piano: new Set(), guitar: new Set(), bass: new Set(), strings: new Set(), synth: new Set() };
-          for (let idx = 0; idx < kept.length; idx++) {
-            const k = kept[idx];
-            const vel = Math.min(1, k.mag / (thresh * 3.0));
-            let bucket = 'piano';
-            if (k.midi <= 44) bucket = 'bass';
-            else if (k.midi <= 60 && idx % 2 === 1) bucket = 'guitar';
-            else if (k.midi >= 76 && idx === 0) bucket = 'synth';
-            else if (k.midi >= 64 && idx >= 2) bucket = 'strings';
-            frameSets[bucket].add(k.midi);
-            if (!active[bucket].has(k.midi)) active[bucket].set(k.midi, { start: t, vel });
-          }
-
-          for (const bucket of ['piano', 'guitar', 'bass', 'strings', 'synth']) {
-            for (const [m, info] of active[bucket].entries()) {
-              if (!frameSets[bucket].has(m)) {
-                const dur = t - info.start;
-                if (dur >= 0.07) {
-                  const clamped = Math.min(dur, 2.6);
-                  if (bucket === 'piano') piano.push({ midi: Math.max(MIDI_MIN, Math.min(MIDI_MAX, m)), time: info.start, duration: clamped, velocity: info.vel, played: false });
-                  else if (bucket === 'guitar') {
-                    const gp = assignFret(m, GUITAR_OPEN_STRINGS);
-                    guitar.push({ midi: m, string: gp.string, fret: gp.fret, time: info.start, duration: clamped, velocity: info.vel, played: false });
-                  } else if (bucket === 'bass') {
-                    const bp = assignFret(m, BASS_OPEN_STRINGS);
-                    bass.push({ midi: m, string: bp.string, fret: bp.fret, time: info.start, duration: clamped, velocity: info.vel, played: false });
-                  } else if (bucket === 'strings') strings.push({ midi: m, time: info.start, duration: clamped, velocity: info.vel, played: false });
-                  else synth.push({ midi: m, time: info.start, duration: clamped, velocity: info.vel, played: false });
-                }
-                active[bucket].delete(m);
-              }
-            }
-          }
-        }
-        analyzeBar.style.width = `${Math.min(99, Math.round((fEnd / Math.max(1, totalFrames)) * 100))}%`;
-        await new Promise(r => setTimeout(r, 0));
-      }
-      return { piano, guitar, bass, strings, synth, drums, duration: audioBuffer.duration };
-    }
-
-    // =========================================================================
-    // 6. THREE.JS 3D 6-INSTRUMENT STAGE (NO CLIPPING, THERMAL-OPTIMIZED)
-    // =========================================================================
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x070912);
-    scene.fog = new THREE.FogExp2(0x070912, 0.018);
-
-    const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 160);
-    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    renderer.setSize(window.innerWidth, window.innerHeight);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.15;
-    container.appendChild(renderer.domElement);
-
-    // Stage Lights
-    scene.add(new THREE.AmbientLight(0x64748b, 0.9));
-    const keyLight = new THREE.DirectionalLight(0xe0f2fe, 1.15);
-    keyLight.position.set(6, 18, 12);
-    scene.add(keyLight);
-
-    const rimCyan = new THREE.PointLight(0x22d3ee, 2.2, 30);
-    rimCyan.position.set(0, 6, -4); scene.add(rimCyan);
-    const rimMagenta = new THREE.PointLight(0xe879f9, 1.8, 24);
-    rimMagenta.position.set(-9, 5, 1); scene.add(rimMagenta);
-    const rimAmber = new THREE.PointLight(0xf59e0b, 1.6, 24);
-    rimAmber.position.set(7, 5, -6); scene.add(rimAmber);
-    const rimEmerald = new THREE.PointLight(0x34d399, 1.5, 22);
-    rimEmerald.position.set(9.5, 4, 0); scene.add(rimEmerald);
-
-    const gridHelper = new THREE.GridHelper(54, 40, 0x1e293b, 0x0f172a);
-    gridHelper.position.y = -0.55; scene.add(gridHelper);
-    const floorMesh = new THREE.Mesh(
-      new THREE.PlaneGeometry(70, 70),
-      new THREE.MeshStandardMaterial({ color: 0x090d1a, roughness: 0.55, metalness: 0.35 })
-    );
-    floorMesh.rotation.x = -Math.PI / 2; floorMesh.position.y = -0.57; scene.add(floorMesh);
-
-    const dummyObj = new THREE.Object3D();
-    const initColor = new THREE.Color(0x38bdf8);
-    const tempColor = new THREE.Color();
-
-    // Procedural radial glow texture
-    const glowCanvas = document.createElement('canvas');
-    glowCanvas.width = 64; glowCanvas.height = 64;
-    const gctx = glowCanvas.getContext('2d');
-    const rad = gctx.createRadialGradient(32, 32, 2, 32, 32, 30);
-    rad.addColorStop(0, 'rgba(255,255,255,1)');
-    rad.addColorStop(0.35, 'rgba(56,189,248,0.85)');
-    rad.addColorStop(1, 'rgba(56,189,248,0)');
-    gctx.fillStyle = rad; gctx.fillRect(0, 0, 64, 64);
-    const glowTex = new THREE.CanvasTexture(glowCanvas);
-
-    // --- 6A. CENTER 3D 61-KEY PIANO ---
-    const pianoGroup = new THREE.Group();
-    scene.add(pianoGroup);
-    const keyMap = new Map();
-    const whiteKeyMeshes = [], blackKeyMeshes = [];
-    const whiteKeyW = 0.34, whiteKeyGap = 0.028, whiteKeyStep = whiteKeyW + whiteKeyGap;
-    const whiteKeyLen = 1.95, whiteKeyH = 0.23, blackKeyW = 0.20, blackKeyLen = 1.22, blackKeyH = 0.21;
-
-    let whiteCount = 0;
-    for (let m = MIDI_MIN; m <= MIDI_MAX; m++) if (!BLACK_NOTE_SET.has(m % 12)) whiteCount++;
-    const pianoTotalWidth = whiteCount * whiteKeyStep;
-    const pianoStartX = -pianoTotalWidth / 2 + whiteKeyStep / 2;
-
-    const chassisMat = new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.35, metalness: 0.6 });
-    const chassisBack = new THREE.Mesh(new THREE.BoxGeometry(pianoTotalWidth + 0.7, 0.7, 0.72), chassisMat);
-    chassisBack.position.set(0, 0.08, -1.38); pianoGroup.add(chassisBack);
-    const chassisBase = new THREE.Mesh(new THREE.BoxGeometry(pianoTotalWidth + 0.7, 0.28, 2.45), chassisMat);
-    chassisBase.position.set(0, -0.28, -0.1); pianoGroup.add(chassisBase);
-    const accentStrip = new THREE.Mesh(new THREE.BoxGeometry(pianoTotalWidth + 0.3, 0.035, 0.04), new THREE.MeshBasicMaterial({ color: 0x38bdf8 }));
-    accentStrip.position.set(0, 0.22, -1.01); pianoGroup.add(accentStrip);
-
-    const whiteGeo = new THREE.BoxGeometry(whiteKeyW, whiteKeyH, whiteKeyLen);
-    whiteGeo.translate(0, -whiteKeyH / 2, whiteKeyLen / 2);
-    const blackGeo = new THREE.BoxGeometry(blackKeyW, blackKeyH, blackKeyLen);
-    blackGeo.translate(0, -blackKeyH / 2, blackKeyLen / 2);
-    const glowRingGeo = new THREE.PlaneGeometry(0.4, 0.4);
-
-    let wIdx = 0;
-    for (let m = MIDI_MIN; m <= MIDI_MAX; m++) {
-      const isBlack = BLACK_NOTE_SET.has(m % 12);
-      const pivot = new THREE.Group();
-      let x = 0;
-      if (!isBlack) {
-        x = pianoStartX + wIdx * whiteKeyStep;
-        pivot.position.set(x, 0.06, -1.0);
-        const mesh = new THREE.Mesh(whiteGeo, new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.25, metalness: 0.08, emissive: 0x000000, emissiveIntensity: 0 }));
-        mesh.userData = { midi: m }; pivot.add(mesh); whiteKeyMeshes.push(mesh);
-        const gMesh = new THREE.Mesh(glowRingGeo, new THREE.MeshBasicMaterial({ map: glowTex, color: 0x38bdf8, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false }));
-        gMesh.rotation.x = -Math.PI / 2; gMesh.position.set(x, 0.09, -0.8); pianoGroup.add(gMesh);
-        keyMap.set(m, { pivot, mesh, isBlack: false, x, pressAmt: 0, targetPress: 0, glowMesh: gMesh });
-        wIdx++;
-      } else {
-        x = pianoStartX + (wIdx - 0.5) * whiteKeyStep;
-        pivot.position.set(x, 0.19, -1.0);
-        const mesh = new THREE.Mesh(blackGeo, new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.25, emissive: 0x000000, emissiveIntensity: 0 }));
-        mesh.userData = { midi: m }; pivot.add(mesh); blackKeyMeshes.push(mesh);
-        const gMesh = new THREE.Mesh(glowRingGeo, new THREE.MeshBasicMaterial({ map: glowTex, color: 0xe879f9, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false }));
-        gMesh.rotation.x = -Math.PI / 2; gMesh.position.set(x, 0.22, -0.8); pianoGroup.add(gMesh);
-        keyMap.set(m, { pivot, mesh, isBlack: true, x, pressAmt: 0, targetPress: 0, glowMesh: gMesh });
-      }
-      pianoGroup.add(pivot);
-    }
-
-    // --- 6B. FALLING GRADIENT BARS (INSTANCEDMESH + CUSTOM GRADIENT SHADER) ---
-    const MAX_PIANO_BARS = 260;
-    const barShaderMat = new THREE.ShaderMaterial({
-      vertexShader: `
-        varying vec2 vUv; varying vec3 vColor;
-        void main() {
-          vUv = uv;
-          #ifdef USE_INSTANCING_COLOR
-            vColor = instanceColor;
-          #else
-            vColor = vec3(0.22, 0.74, 0.97);
-          #endif
-          gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0);
-        }
-      `,
-      fragmentShader: `
-        varying vec2 vUv; varying vec3 vColor;
-        void main() {
-          vec3 topCol = vColor * 0.42 + vec3(0.08, 0.04, 0.22);
-          vec3 botCol = mix(vColor, vec3(1.0), 0.45);
-          vec3 col = mix(botCol, topCol, smoothstep(0.0, 1.0, vUv.y));
-          float edge = smoothstep(0.0, 0.12, vUv.x) * smoothstep(1.0, 0.88, vUv.x);
-          col += vColor * (1.0 - edge) * 0.35;
-          float tip = 1.0 - smoothstep(0.0, 0.14, vUv.y);
-          col += vec3(0.65, 0.92, 1.0) * tip * 0.55;
-          gl_FragColor = vec4(col, 0.92);
-        }
-      `,
-      transparent: true, depthWrite: false
-    });
-    const pianoBarsInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 0.16), barShaderMat, MAX_PIANO_BARS);
-    pianoBarsInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    pianoBarsInst.frustumCulled = false;
-    dummyObj.scale.set(0, 0, 0); dummyObj.updateMatrix();
-    for (let i = 0; i < MAX_PIANO_BARS; i++) { pianoBarsInst.setMatrixAt(i, dummyObj.matrix); pianoBarsInst.setColorAt(i, initColor); }
-    scene.add(pianoBarsInst);
-
-    // --- 6C. LEFT FRONT: 6-STRING ELECTRIC GUITAR FRETBOARD (TIGHTER SO NEVER CLIPPED) ---
-    function buildFretboard(numStrings, neckW, neckLen, woodColor, stringColors, pos, rot) {
-      const group = new THREE.Group();
-      group.position.set(pos[0], pos[1], pos[2]);
-      group.rotation.set(rot[0], rot[1], rot[2]);
-      scene.add(group);
-
-      const neck = new THREE.Mesh(
-        new THREE.BoxGeometry(neckW, 0.15, neckLen),
-        new THREE.MeshStandardMaterial({ color: woodColor, roughness: 0.48, metalness: 0.22 })
-      );
-      neck.position.set(0, -0.075, -neckLen / 2 + 1.0);
-      group.add(neck);
-
-      const fretMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, metalness: 0.85, roughness: 0.2 });
-      for (let f = 0; f <= 12; f++) {
-        const z = 0.85 - f * (neckLen / 13);
-        const fb = new THREE.Mesh(new THREE.BoxGeometry(neckW - 0.08, 0.028, 0.03), fretMat);
-        fb.position.set(0, 0.014, z); group.add(fb);
-      }
-
-      const strings = [];
-      for (let s = 0; s < numStrings; s++) {
-        const sx = -neckW / 2 + 0.2 + s * ((neckW - 0.4) / Math.max(1, numStrings - 1));
-        const r = (numStrings === 4 ? 0.034 : 0.022) - s * 0.0022;
-        const sGeo = new THREE.CylinderGeometry(r, r, neckLen, 8);
-        sGeo.rotateX(Math.PI / 2);
-        const sMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, metalness: 0.9, roughness: 0.15, emissive: stringColors[s], emissiveIntensity: 0.12 });
-        const sMesh = new THREE.Mesh(sGeo, sMat);
-        sMesh.position.set(sx, 0.055, -neckLen / 2 + 1.0); group.add(sMesh);
-        const hitMarker = new THREE.Mesh(
-          new THREE.SphereGeometry(0.13, 10, 10),
-          new THREE.MeshBasicMaterial({ color: stringColors[s], transparent: true, opacity: 0, blending: THREE.AdditiveBlending })
-        );
-        hitMarker.position.set(sx, 0.09, 0.85); group.add(hitMarker);
-        strings.push({ mesh: sMesh, mat: sMat, baseX: sx, vib: 0, hitMarker, color: stringColors[s] });
-      }
-
-      const maxBars = 70;
-      const barsInst = new THREE.InstancedMesh(
-        new THREE.BoxGeometry(0.17, 0.09, 1),
-        new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9 }),
-        maxBars
-      );
-      barsInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-      barsInst.frustumCulled = false;
-      for (let i = 0; i < maxBars; i++) { barsInst.setMatrixAt(i, dummyObj.matrix); barsInst.setColorAt(i, new THREE.Color(stringColors[0])); }
-      group.add(barsInst);
-      return { group, strings, barsInst, maxBars, neckLen };
-    }
-
-    const guitarRig = buildFretboard(
-      6, 1.65, 7.6, 0x1e1326,
-      [0xf43f5e, 0xe879f9, 0xc084fc, 0x818cf8, 0x38bdf8, 0x2dd4bf],
-      [-8.3, 0.35, -1.5], [0.24, 0.42, 0]
-    );
-    const bassRig = buildFretboard(
-      4, 1.35, 7.4, 0x211912,
-      [0xf59e0b, 0xfbbf24, 0xfcd34d, 0xfde68a],
-      [-6.2, 0.45, -5.6], [0.22, 0.28, 0]
-    );
-
-    // --- 6D. RIGHT FRONT: 3D STRINGS / VIOLIN HARP WAVE BRIDGE ---
-    const stringsGroup = new THREE.Group();
-    stringsGroup.position.set(8.2, 0.45, -1.5);
-    stringsGroup.rotation.y = -0.44;
-    scene.add(stringsGroup);
-
-    const strFrameMat = new THREE.MeshStandardMaterial({ color: 0x0f2922, roughness: 0.35, metalness: 0.65 });
-    const strBase = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.18, 0.65), strFrameMat);
-    strBase.position.set(0, -0.4, 0); stringsGroup.add(strBase);
-    const strTop = new THREE.Mesh(new THREE.BoxGeometry(2.6, 0.14, 0.4), strFrameMat);
-    strTop.position.set(0, 2.9, 0); stringsGroup.add(strTop);
-    const strPillars = [-1.2, 1.2].map(px => {
-      const p = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.08, 3.3, 10), strFrameMat);
-      p.position.set(px, 1.25, 0); stringsGroup.add(p); return p;
-    });
-    const violinStrings = [];
-    for (let i = 0; i < 8; i++) {
-      const x = -0.95 + i * (1.9 / 7);
-      const sm = new THREE.MeshStandardMaterial({ color: 0xa7f3d0, emissive: 0x34d399, emissiveIntensity: 0.18, metalness: 0.8, roughness: 0.2 });
-      const mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 3.25, 8), sm);
-      mesh.position.set(x, 1.25, 0); stringsGroup.add(mesh);
-      violinStrings.push({ mesh, mat: sm, baseX: x, energy: 0 });
-    }
-    // Animated glowing bow sliding across strings
-    const violinBow = new THREE.Mesh(
-      new THREE.BoxGeometry(2.7, 0.06, 0.08),
-      new THREE.MeshBasicMaterial({ color: 0x6ee7b7, transparent: true, opacity: 0.75 })
-    );
-    violinBow.position.set(0, 1.2, 0.18); stringsGroup.add(violinBow);
-
-    // --- 6E. TOP ARCH: 3D SYNTH LEAD NEON CRYSTAL PILLARS ---
-    const synthGroup = new THREE.Group();
-    synthGroup.position.set(0, 4.6, -5.8);
-    scene.add(synthGroup);
-    const synthBars = [];
-    for (let i = 0; i < 16; i++) {
-      const x = -6.0 + i * (12.0 / 15);
-      const yCurve = Math.sin((i / 15) * Math.PI) * 1.1;
-      const mat = new THREE.MeshStandardMaterial({ color: 0xfb7185, emissive: 0xf43f5e, emissiveIntensity: 0.15, roughness: 0.25, metalness: 0.5 });
-      const mesh = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.6, 0.28), mat);
-      mesh.position.set(x, yCurve, 0);
-      synthGroup.add(mesh);
-      synthBars.push({ mesh, mat, baseY: yCurve, energy: 0 });
-    }
-
-    // --- 6F. BACK RIGHT: 3D DRUM KIT WITH GROUNDED METALLIC STANDS ---
-    const drumGroup = new THREE.Group();
-    drumGroup.position.set(4.8, 0.0, -5.6);
-    scene.add(drumGroup);
-    const drumParts = {};
-    function createDrumPiece(name, geo, mat, pos, rot) {
-      const m = new THREE.Mesh(geo, mat);
-      m.position.set(pos[0], pos[1], pos[2]);
-      if (rot) m.rotation.set(rot[0], rot[1], rot[2]);
-      drumGroup.add(m);
-      const ringMat = new THREE.MeshBasicMaterial({ color: mat.emissive ? mat.emissive.getHex() : 0xf59e0b, side: THREE.DoubleSide, transparent: true, opacity: 0, blending: THREE.AdditiveBlending });
-      const ring = new THREE.Mesh(new THREE.RingGeometry(0.55, 0.72, 24), ringMat);
-      ring.rotation.x = -Math.PI / 2; ring.position.set(pos[0], 0.05, pos[2]); drumGroup.add(ring);
-      drumParts[name] = { mesh: m, hitAmt: 0, ring, ringMat };
-    }
-    createDrumPiece('kick', new THREE.CylinderGeometry(1.1, 1.1, 0.85, 24), new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.3, metalness: 0.6, emissive: 0xf97316, emissiveIntensity: 0.16 }), [0, 0.6, 0], [Math.PI / 2, 0, 0]);
-    createDrumPiece('snare', new THREE.CylinderGeometry(0.64, 0.64, 0.34, 20), new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.35, metalness: 0.4, emissive: 0x38bdf8, emissiveIntensity: 0.14 }), [-1.65, 0.85, 0.55], [0.15, 0, 0]);
-    createDrumPiece('hihat', new THREE.CylinderGeometry(0.58, 0.62, 0.04, 20), new THREE.MeshStandardMaterial({ color: 0xfacc15, roughness: 0.22, metalness: 0.85, emissive: 0xfde047, emissiveIntensity: 0.14 }), [-2.35, 1.8, 0.1], [0.08, 0, -0.1]);
-    createDrumPiece('crash', new THREE.CylinderGeometry(0.84, 0.88, 0.04, 24), new THREE.MeshStandardMaterial({ color: 0xfbbf24, roughness: 0.2, metalness: 0.9, emissive: 0xf43f5e, emissiveIntensity: 0.16 }), [1.85, 2.2, -0.2], [0.22, 0, 0.25]);
-    const standMat = new THREE.MeshStandardMaterial({ color: 0x64748b, metalness: 0.85, roughness: 0.25 });
-    [[-1.65, 0.85, 0.55], [-2.35, 1.8, 0.1], [1.85, 2.2, -0.2]].forEach(([sx, sy, sz]) => {
-      const h = sy + 0.55;
-      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.038, h, 8), standMat);
-      pole.position.set(sx, h / 2 - 0.55, sz); drumGroup.add(pole);
-      const base = new THREE.Mesh(new THREE.CylinderGeometry(0.26, 0.32, 0.05, 12), standMat);
-      base.position.set(sx, -0.52, sz); drumGroup.add(base);
-    });
-
-    // --- 6G. HIT PARTICLES ---
-    const MAX_PARTICLES = 120;
-    const particlesInst = new THREE.InstancedMesh(
-      new THREE.PlaneGeometry(0.18, 0.18),
-      new THREE.MeshBasicMaterial({ map: glowTex, color: 0xffffff, transparent: true, opacity: 0.9, blending: THREE.AdditiveBlending, depthWrite: false }),
-      MAX_PARTICLES
-    );
-    particlesInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
-    particlesInst.frustumCulled = false; scene.add(particlesInst);
-    const particles = [];
-    for (let i = 0; i < MAX_PARTICLES; i++) {
-      particles.push({ active: false, x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, life: 0, maxLife: 0.6, color: new THREE.Color(0x38bdf8) });
-      particlesInst.setMatrixAt(i, dummyObj.matrix); particlesInst.setColorAt(i, initColor);
-    }
-    let partCursor = 0;
-    function spawnParticles(x, y, z, hexColor, count = 4) {
-      const n = state.ecoMode ? Math.max(1, Math.floor(count / 2)) : count;
-      for (let i = 0; i < n; i++) {
-        const p = particles[partCursor]; partCursor = (partCursor + 1) % MAX_PARTICLES;
-        p.active = true; p.x = x + (Math.random() - 0.5) * 0.25; p.y = y + 0.08; p.z = z + (Math.random() - 0.5) * 0.25;
-        p.vx = (Math.random() - 0.5) * 1.4; p.vy = 1.6 + Math.random() * 2.2; p.vz = (Math.random() - 0.5) * 1.2;
-        p.life = 0; p.maxLife = 0.45 + Math.random() * 0.3; p.color.setHex(hexColor);
-      }
-    }
-
-    // =========================================================================
-    // 7. ASPECT-AWARE CAMERA (ZERO CLIPPING AT ANY SCREEN SIZE)
-    // =========================================================================
-    const camPresets = {
-      stage:   { target: new THREE.Vector3(0.0, 1.35, -2.0),  theta: 0.0,   phi: 1.05, baseRadius: 19.0 },
-      piano:   { target: new THREE.Vector3(0.0, 1.15, -0.8),  theta: 0.0,   phi: 1.02, baseRadius: 12.0 },
-      guitar:  { target: new THREE.Vector3(-7.4, 0.7, -3.2),  theta: -0.35, phi: 1.04, baseRadius: 10.5 },
-      strings: { target: new THREE.Vector3(6.5, 1.3, -3.5),   theta: 0.38,  phi: 1.06, baseRadius: 10.8 }
-    };
-    const camCtrl = {
-      target: camPresets.stage.target.clone(), desiredTarget: camPresets.stage.target.clone(),
-      theta: 0, desiredTheta: 0, phi: 1.05, desiredPhi: 1.05,
-      radius: 19.0, desiredRadius: 19.0, dragging: false, lastX: 0, lastY: 0
-    };
-
-    function computeResponsiveRadius(camKey) {
-      const p = camPresets[camKey];
-      const aspect = window.innerWidth / Math.max(1, window.innerHeight);
-      // Scale distance smoothly when viewport is narrower than 16:9 so left guitar & right strings never clip
-      const refAspect = 1.65;
-      const scale = aspect < refAspect ? Math.min(1.85, refAspect / Math.max(0.6, aspect)) : 1.0;
-      return p.baseRadius * scale;
-    }
-    camCtrl.radius = camCtrl.desiredRadius = computeResponsiveRadius('stage');
-
-    function applyCamera(dt) {
-      const lerp = 1 - Math.exp(-6.5 * dt);
-      camCtrl.target.lerp(camCtrl.desiredTarget, lerp);
-      camCtrl.theta += (camCtrl.desiredTheta - camCtrl.theta) * lerp;
-      camCtrl.phi += (camCtrl.desiredPhi - camCtrl.phi) * lerp;
-      camCtrl.radius += (camCtrl.desiredRadius - camCtrl.radius) * lerp;
-      const x = camCtrl.target.x + camCtrl.radius * Math.sin(camCtrl.phi) * Math.sin(camCtrl.theta);
-      const y = camCtrl.target.y + camCtrl.radius * Math.cos(camCtrl.phi);
-      const z = camCtrl.target.z + camCtrl.radius * Math.sin(camCtrl.phi) * Math.cos(camCtrl.theta);
-      camera.position.set(x, Math.max(0.7, y), z);
-      camera.lookAt(camCtrl.target);
-    }
-
-    // Orbit + Tap 3D Piano Keys
-    const raycaster = new THREE.Raycaster(), pointerNdc = new THREE.Vector2();
-    let pointerDownPos = { x: 0, y: 0 };
-    renderer.domElement.addEventListener('pointerdown', (e) => {
-      camCtrl.dragging = true; camCtrl.lastX = e.clientX; camCtrl.lastY = e.clientY;
-      pointerDownPos = { x: e.clientX, y: e.clientY };
-    });
-    window.addEventListener('pointermove', (e) => {
-      if (!camCtrl.dragging) return;
-      const dx = e.clientX - camCtrl.lastX, dy = e.clientY - camCtrl.lastY;
-      camCtrl.lastX = e.clientX; camCtrl.lastY = e.clientY;
-      camCtrl.desiredTheta -= dx * 0.0055;
-      camCtrl.desiredPhi = Math.max(0.32, Math.min(1.48, camCtrl.desiredPhi - dy * 0.0055));
-    });
-    window.addEventListener('pointerup', (e) => {
-      if (!camCtrl.dragging) return;
-      camCtrl.dragging = false;
-      if (Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y) < 6) {
-        const rect = renderer.domElement.getBoundingClientRect();
-        pointerNdc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-        pointerNdc.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
-        raycaster.setFromCamera(pointerNdc, camera);
-        const hits = raycaster.intersectObjects([...blackKeyMeshes, ...whiteKeyMeshes]);
-        if (hits.length > 0) triggerManualKey(hits[0].object.userData.midi);
-      }
-    });
-    renderer.domElement.addEventListener('wheel', (e) => {
-      e.preventDefault();
-      camCtrl.desiredRadius = Math.max(6, Math.min(36, camCtrl.desiredRadius + e.deltaY * 0.014));
-    }, { passive: false });
-
-    const manualKeyTimers = new Map();
-    function triggerManualKey(midi) {
-      playPianoSound(midi, 0.55, 0.85);
-      const k = keyMap.get(midi);
-      if (k) {
-        k.manualHold = true;
-        spawnParticles(k.x, k.isBlack ? 0.25 : 0.12, -0.75, k.isBlack ? 0xe879f9 : 0x38bdf8, 5);
-        clearTimeout(manualKeyTimers.get(midi));
-        manualKeyTimers.set(midi, setTimeout(() => { k.manualHold = false; }, 220));
-      }
-    }
-    const kbMap = { a: 60, w: 61, s: 62, e: 63, d: 64, f: 65, t: 66, g: 67, y: 68, h: 69, u: 70, j: 71, k: 72 };
-    window.addEventListener('keydown', (e) => {
-      if (e.repeat) return;
-      if (e.code === 'Space' && document.activeElement.tagName !== 'SELECT') { e.preventDefault(); togglePlay(); return; }
-      const m = kbMap[e.key.toLowerCase()];
-      if (m) triggerManualKey(m);
-    });
-
-    // =========================================================================
-    // 8. 2D MULTI-TRACK DAW VIEW RENDERER & INTERACTION
-    // =========================================================================
-    const dawCtx = dawCanvas.getContext('2d');
-    const RULER_H = 36;
-
-    function buildDawHeaderRows() {
-      dawHeaderRows.innerHTML = '';
-      INSTRUMENTS.forEach(inst => {
-        const row = document.createElement('div');
-        row.className = 'flex-1 border-b border-slate-800/80 px-2.5 flex items-center justify-between gap-1 min-h-0';
-        row.innerHTML = `
-          <div class="flex items-center gap-1.5 min-w-0">
-            <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${inst.color};box-shadow:0 0 8px ${inst.color}"></span>
-            <span class="text-xs font-medium text-slate-200 truncate">${inst.name}</span>
-          </div>
-          <div class="flex items-center gap-1 shrink-0">
-            <button data-daw-mute="${inst.id}" class="daw-m-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700">M</button>
-            <button data-daw-solo="${inst.id}" class="daw-s-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700">S</button>
-          </div>
-        `;
-        dawHeaderRows.appendChild(row);
-      });
-
-      dawHeaderRows.querySelectorAll('.daw-m-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-          const id = btn.getAttribute('data-daw-mute');
-          state.mute[id] = !state.mute[id];
-          syncTrackButtonsUI();
-        });
-      });
-      dawHeaderRows.querySelectorAll('.daw-s-btn').forEach(btn => {
-        btn.addEventListener('click', () => {
-          const id = btn.getAttribute('data-daw-solo');
-          state.solo = state.solo === id ? null : id;
-          syncTrackButtonsUI();
-        });
-      });
-    }
-    buildDawHeaderRows();
-
-    function syncTrackButtonsUI() {
-      document.querySelectorAll('.inst-toggle').forEach(btn => {
-        const id = btn.getAttribute('data-inst');
-        btn.style.opacity = isTrackAudible(id) ? '1' : '0.35';
-      });
-      dawHeaderRows.querySelectorAll('.daw-m-btn').forEach(btn => {
-        const id = btn.getAttribute('data-daw-mute');
-        btn.className = state.mute[id]
-          ? 'daw-m-btn w-5 h-5 rounded text-[10px] font-bold bg-rose-500 text-white'
-          : 'daw-m-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700';
-      });
-      dawHeaderRows.querySelectorAll('.daw-s-btn').forEach(btn => {
-        const id = btn.getAttribute('data-daw-solo');
-        btn.className = state.solo === id
-          ? 'daw-s-btn w-5 h-5 rounded text-[10px] font-bold bg-amber-400 text-slate-950'
-          : 'daw-s-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700';
-      });
-    }
-
-    function resizeDawCanvas() {
-      const rect = dawCanvasWrap.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, state.ecoMode ? 1.0 : 1.5);
-      dawCanvas.width = Math.max(1, Math.floor(rect.width * dpr));
-      dawCanvas.height = Math.max(1, Math.floor(rect.height * dpr));
-      dawCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    }
-
-    function dawClientXToTime(clientX) {
-      const rect = dawCanvas.getBoundingClientRect();
-      const x = clientX - rect.left;
-      return Math.max(0, Math.min(state.duration, (x + state.daw.scrollX) / state.daw.pxPerSec));
-    }
-
-    dawCanvas.addEventListener('pointerdown', (e) => {
-      state.daw.scrubbing = true;
-      seekTo(dawClientXToTime(e.clientX));
-    });
-    window.addEventListener('pointermove', (e) => {
-      if (!state.daw.scrubbing) return;
-      seekTo(dawClientXToTime(e.clientX));
-    });
-    window.addEventListener('pointerup', () => { state.daw.scrubbing = false; });
-
-    dawCanvas.addEventListener('wheel', (e) => {
-      e.preventDefault();
-      if (e.ctrlKey || e.metaKey) {
-        const nextZoom = Math.max(45, Math.min(260, state.daw.pxPerSec - e.deltaY * 0.25));
-        state.daw.pxPerSec = Math.round(nextZoom);
-        dawZoomSlider.value = state.daw.pxPerSec;
-        zoomLabel.textContent = `${state.daw.pxPerSec}px/s`;
-      } else {
-        state.daw.followPlayhead = false;
-        followToggle.textContent = '自动跟随: 关';
-        followToggle.className = 'pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 text-slate-400 border border-slate-700 whitespace-nowrap';
-        const maxScroll = Math.max(0, state.duration * state.daw.pxPerSec - dawCanvas.clientWidth + 100);
-        state.daw.scrollX = Math.max(0, Math.min(maxScroll, state.daw.scrollX + e.deltaY + e.deltaX));
-      }
-    }, { passive: false });
-
-    function renderDaw2D() {
-      const W = dawCanvas.clientWidth;
-      const H = dawCanvas.clientHeight;
-      if (W <= 0 || H <= 0) return;
-
-      const pxPerSec = state.daw.pxPerSec;
-      const t = state.currentTime;
-
-      // Auto-scroll playhead smoothly around 28% from left edge
-      if (state.daw.followPlayhead && !state.daw.scrubbing) {
-        const targetScroll = Math.max(0, t * pxPerSec - W * 0.28);
-        state.daw.scrollX += (targetScroll - state.daw.scrollX) * 0.18;
-      }
-      const scrollX = state.daw.scrollX;
-
-      dawCtx.clearRect(0, 0, W, H);
-      dawCtx.fillStyle = '#070b15';
-      dawCtx.fillRect(0, 0, W, H);
-
-      const laneCount = INSTRUMENTS.length;
-      const laneH = (H - RULER_H) / laneCount;
-
-      // 1. Alternating lane backgrounds & subtle pitch guide lines
-      for (let i = 0; i < laneCount; i++) {
-        const y0 = RULER_H + i * laneH;
-        dawCtx.fillStyle = i % 2 === 0 ? 'rgba(15, 23, 42, 0.55)' : 'rgba(11, 17, 32, 0.72)';
-        dawCtx.fillRect(0, y0, W, laneH);
-        dawCtx.strokeStyle = 'rgba(51, 65, 85, 0.55)';
-        dawCtx.lineWidth = 1;
-        dawCtx.beginPath(); dawCtx.moveTo(0, y0 + laneH); dawCtx.lineTo(W, y0 + laneH); dawCtx.stroke();
-        // Horizontal pitch midpoint line
-        dawCtx.strokeStyle = 'rgba(51, 65, 85, 0.22)';
-        dawCtx.beginPath(); dawCtx.moveTo(0, y0 + laneH * 0.5); dawCtx.lineTo(W, y0 + laneH * 0.5); dawCtx.stroke();
-      }
-
-      // 2. Top Time Ruler + Vertical Time Grid Lines
-      dawCtx.fillStyle = '#0b1121';
-      dawCtx.fillRect(0, 0, W, RULER_H);
-      dawCtx.strokeStyle = 'rgba(71, 85, 105, 0.65)';
-      dawCtx.beginPath(); dawCtx.moveTo(0, RULER_H); dawCtx.lineTo(W, RULER_H); dawCtx.stroke();
-
-      // Adaptive tick interval based on pxPerSec
-      let majorSec = 1;
-      if (pxPerSec < 65) majorSec = 4;
-      else if (pxPerSec < 110) majorSec = 2;
-      else if (pxPerSec > 190) majorSec = 0.5;
-
-      const startSec = Math.max(0, Math.floor((scrollX / pxPerSec) / majorSec) * majorSec);
-      const endSec = (scrollX + W) / pxPerSec + majorSec;
-
-      dawCtx.font = '11px Inter, monospace';
-      dawCtx.textAlign = 'left';
-      for (let s = startSec; s <= endSec; s += majorSec) {
-        const x = Math.round(s * pxPerSec - scrollX) + 0.5;
-        if (x < -30 || x > W + 10) continue;
-        // Major vertical grid line
-        dawCtx.strokeStyle = 'rgba(51, 65, 85, 0.35)';
-        dawCtx.beginPath(); dawCtx.moveTo(x, RULER_H); dawCtx.lineTo(x, H); dawCtx.stroke();
-        // Ruler tick
-        dawCtx.strokeStyle = 'rgba(148, 163, 184, 0.6)';
-        dawCtx.beginPath(); dawCtx.moveTo(x, RULER_H - 10); dawCtx.lineTo(x, RULER_H); dawCtx.stroke();
-        dawCtx.fillStyle = '#94a3b8';
-        const label = majorSec < 1 ? `${s.toFixed(1)}s` : formatTime(s);
-        dawCtx.fillText(label, x + 4, RULER_H - 14);
-      }
-
-      // 3. Draw Horizontal Pitch Bars per Instrument Row + Playhead Intersection Highlight!
-      const visStartT = scrollX / pxPerSec - 2;
-      const visEndT = (scrollX + W) / pxPerSec + 1;
-
-      for (let idx = 0; idx < laneCount; idx++) {
-        const inst = INSTRUMENTS[idx];
-        const audible = isTrackAudible(inst.id);
-        const y0 = RULER_H + idx * laneH;
-        const padY = 8;
-        const usableH = Math.max(12, laneH - padY * 2);
-        const notes = state.notes[inst.id] || [];
-        const barH = Math.max(6, Math.min(13, usableH * 0.16));
-
-        for (let i = 0; i < notes.length; i++) {
-          const n = notes[i];
-          const dur = n.duration || 0.16;
-          const nEnd = n.time + dur;
-          if (nEnd < visStartT || n.time > visEndT) continue;
-
-          const x = n.time * pxPerSec - scrollX;
-          const w = Math.max(inst.id === 'drums' ? 9 : 6, dur * pxPerSec);
-          const normPitch = Math.max(0, Math.min(1, (n.midi - inst.minMidi) / Math.max(1, inst.maxMidi - inst.minMidi)));
-          // Higher pitch -> closer to top of the row
-          const y = y0 + padY + (1 - normPitch) * (usableH - barH);
-
-          const isHit = audible && t >= n.time && t <= nEnd;
-
-          dawCtx.save();
-          if (!audible) dawCtx.globalAlpha = 0.18;
-
-          if (isHit) {
-            // Vivid highlight when vertical playhead passes through this note!
-            dawCtx.shadowColor = inst.color;
-            dawCtx.shadowBlur = 16;
-            dawCtx.fillStyle = '#ffffff';
-            dawCtx.beginPath();
-            dawCtx.roundRect(x - 1, y - 1.5, w + 2, barH + 3, 4);
-            dawCtx.fill();
-
-            dawCtx.fillStyle = inst.glow;
-            dawCtx.beginPath();
-            dawCtx.roundRect(x, y, w, barH, 3);
-            dawCtx.fill();
-
-            // Floating pitch tag on hit
-            dawCtx.shadowBlur = 0;
-            dawCtx.fillStyle = '#ffffff';
-            dawCtx.font = 'bold 10px Inter, monospace';
-            const tag = inst.id === 'drums' ? n.type.toUpperCase() : midiToName(n.midi);
-            dawCtx.fillText(tag, Math.max(4, x + w + 5), y + barH - 1);
-          } else {
-            const grad = dawCtx.createLinearGradient(x, y, x + w, y);
-            grad.addColorStop(0, inst.color);
-            grad.addColorStop(1, inst.glow);
-            dawCtx.fillStyle = grad;
-            dawCtx.globalAlpha = audible ? 0.82 : 0.18;
-            dawCtx.beginPath();
-            dawCtx.roundRect(x, y, w, barH, 3);
-            dawCtx.fill();
-          }
-          dawCtx.restore();
-        }
-      }
-
-      // 4. Glowing Vertical Current-Time Playhead Line
-      const playX = t * pxPerSec - scrollX;
-      if (playX >= -2 && playX <= W + 2) {
-        dawCtx.save();
-        dawCtx.shadowColor = '#38bdf8';
-        dawCtx.shadowBlur = 12;
-        dawCtx.strokeStyle = '#e0f2fe';
-        dawCtx.lineWidth = 2;
-        dawCtx.beginPath();
-        dawCtx.moveTo(playX, 0);
-        dawCtx.lineTo(playX, H);
-        dawCtx.stroke();
-
-        // Top triangle playhead cap on ruler
-        dawCtx.fillStyle = '#38bdf8';
-        dawCtx.beginPath();
-        dawCtx.moveTo(playX - 6, 0);
-        dawCtx.lineTo(playX + 6, 0);
-        dawCtx.lineTo(playX, 11);
-        dawCtx.closePath();
-        dawCtx.fill();
-        dawCtx.restore();
-      }
-    }
-
-    // =========================================================================
-    // 9. PLAYBACK ENGINE, FILE IMPORT & DRAG-AND-DROP
-    // =========================================================================
-    function resetPlayedFlags(fromTime) {
-      for (const inst of INSTRUMENTS) {
-        for (const n of state.notes[inst.id]) n.played = n.time < fromTime;
-      }
-    }
-
-    function stopExternalAudio() {
-      if (state.audioSource) {
-        try { state.audioSource.stop(); } catch (_) {}
-        state.audioSource.disconnect();
-        state.audioSource = null;
-      }
-      if (!hiddenVideo.paused) hiddenVideo.pause();
-    }
-
-    function startExternalAudio(offset) {
-      stopExternalAudio();
-      if ((state.sourceMode === 'audioBuffer' || state.sourceMode === 'demulanEmbedded') && state.audioBuffer) {
-        const ctx = ensureAudioCtx();
-        const src = ctx.createBufferSource();
-        src.buffer = state.audioBuffer;
-        src.connect(masterGain);
-        src.start(0, Math.max(0, offset));
-        state.audioSource = src;
-        state.audioStartOffset = offset;
-        state.audioStartCtxTime = ctx.currentTime;
-      } else if (state.sourceMode === 'videoStream') {
-        ensureAudioCtx();
-        hiddenVideo.currentTime = offset;
-        hiddenVideo.play().catch(() => {});
-      }
-    }
-
-    function updatePlayButtonUI() {
-      iconPlay.classList.toggle('hidden', state.playing);
-      iconPause.classList.toggle('hidden', !state.playing);
-    }
-
-    async function togglePlay() {
-      ensureAudioCtx();
-      if (state.playing) {
-        state.playing = false;
-        stopExternalAudio();
-        updatePlayButtonUI();
-      } else {
-        if (state.currentTime >= state.duration - 0.1) {
-          state.currentTime = 0;
-          resetPlayedFlags(0);
-        }
-        if (state.sourceMode === 'demulanEmbedded' && !state.audioBuffer) {
-          showToast('正在初始化《德穆兰音乐》原声轨道...');
-          try {
-            state.audioBuffer = await ensureDemulanBuffer();
-          } catch (e) {
-            showToast('原声解码失败，自动切换为内置 6 轨合成演奏');
-            state.sourceMode = 'synth';
-          }
-        }
-        state.playing = true;
-        if (state.sourceMode !== 'synth') startExternalAudio(state.currentTime);
-        updatePlayButtonUI();
-      }
-    }
-
-    function seekTo(sec) {
-      state.currentTime = Math.max(0, Math.min(state.duration, sec));
-      resetPlayedFlags(state.currentTime);
-      if (state.playing && state.sourceMode !== 'synth') startExternalAudio(state.currentTime);
-      seekSlider.value = state.currentTime;
-      timeCurrentEl.textContent = formatTime(state.currentTime);
-    }
-
-
-    // =========================================================================
-    // EMBEDDED USER TRACK: 德穆兰音乐 (三角洲行动 — 1000003429.mp4)
-    // =========================================================================
-    const DEMULAN_DATA = {duration:10,piano:[],guitar:[],bass:[],strings:[],synth:[],drums:[]};
-    const DEMULAN_MP3_B64 = "";
-    let demulanDecodedBuffer = null;
-
-    async function ensureDemulanBuffer() {
-      if (demulanDecodedBuffer) return demulanDecodedBuffer;
-      const ctx = ensureAudioCtx();
-      const binStr = atob(DEMULAN_MP3_B64);
-      const bytes = new Uint8Array(binStr.length);
-      for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
-      demulanDecodedBuffer = await ctx.decodeAudioData(bytes.buffer.slice(0));
-      return demulanDecodedBuffer;
-    }
-
-    function loadEmbeddedDemulan() {
-      state.playing = false;
-      stopExternalAudio();
-      state.sourceMode = 'demulanEmbedded';
-      state.audioBuffer = demulanDecodedBuffer;
-      const drumNames = ['kick', 'snare', 'hihat', 'crash'];
-      state.notes.piano = DEMULAN_DATA.piano.map(a => ({ midi: Math.max(MIDI_MIN, Math.min(MIDI_MAX, a[0])), time: a[1], duration: a[2], velocity: a[3], played: false }));
-      state.notes.guitar = DEMULAN_DATA.guitar.map(a => {
-        const gp = assignFret(a[0], GUITAR_OPEN_STRINGS);
-        return { midi: a[0], string: gp.string, fret: gp.fret, time: a[1], duration: a[2], velocity: a[3], played: false };
-      });
-      state.notes.bass = DEMULAN_DATA.bass.map(a => {
-        const bp = assignFret(a[0], BASS_OPEN_STRINGS);
-        return { midi: a[0], string: bp.string, fret: bp.fret, time: a[1], duration: a[2], velocity: a[3], played: false };
-      });
-      state.notes.strings = DEMULAN_DATA.strings.map(a => ({ midi: a[0], time: a[1], duration: a[2], velocity: a[3], played: false }));
-      state.notes.synth = DEMULAN_DATA.synth.map(a => ({ midi: a[0], time: a[1], duration: a[2], velocity: a[3], played: false }));
-      state.notes.drums = DEMULAN_DATA.drums.map(a => ({ type: drumNames[a[0]] || 'hihat', midi: drumTypeToMidi(drumNames[a[0]] || 'hihat'), time: a[1], duration: a[2], velocity: a[3], played: false }));
-      state.duration = DEMULAN_DATA.duration;
-      state.currentTime = 3.2; // Start right as the music kicks in!
-      resetPlayedFlags(state.currentTime);
-      state.daw.scrollX = Math.max(0, state.currentTime * state.daw.pxPerSec - 120);
-      seekSlider.max = state.duration;
-      seekSlider.value = state.currentTime;
-      timeCurrentEl.textContent = formatTime(state.currentTime);
-      timeTotalEl.textContent = formatTime(state.duration);
-      modeBadge.textContent = '原曲音频+6轨HPSS';
-      updatePlayButtonUI();
-    }
-
-    function loadDemo(id) {
-      state.playing = false;
-      stopExternalAudio();
-      state.sourceMode = 'synth';
-      state.audioBuffer = null;
-      const song = buildDemoSong(id);
-      INSTRUMENTS.forEach(inst => { state.notes[inst.id] = song[inst.id]; });
-      state.duration = song.duration;
-      state.currentTime = 0;
-      state.daw.scrollX = 0;
-      seekSlider.max = state.duration; seekSlider.value = 0;
-      timeCurrentEl.textContent = '0:00'; timeTotalEl.textContent = formatTime(state.duration);
-      modeBadge.textContent = '内置 6 轨合成';
-      updatePlayButtonUI();
-    }
-
-    // Unified Local File Import Handler (Click Button OR Drag & Drop)
-    async function handleImportedFile(file) {
-      if (!file) return;
-      state.playing = false;
-      stopExternalAudio();
-      updatePlayButtonUI();
-
-      const name = file.name.toLowerCase();
-      try {
-        if (name.endsWith('.mid') || name.endsWith('.midi')) {
-          const buf = await file.arrayBuffer();
-          const parsed = parseMidiFile(buf);
-          state.sourceMode = 'synth';
-          state.audioBuffer = null;
-          INSTRUMENTS.forEach(inst => { state.notes[inst.id] = parsed[inst.id]; });
-          state.duration = parsed.duration;
-          state.currentTime = 0;
-          state.daw.scrollX = 0;
-          seekSlider.max = state.duration; seekSlider.value = 0;
-          timeTotalEl.textContent = formatTime(state.duration);
-          modeBadge.textContent = '本地 MIDI 多轨';
-          showToast(`已载入 MIDI：${file.name}`);
-          togglePlay();
-          return;
-        }
-
-        analyzeOverlay.classList.remove('hidden');
-        analyzeOverlay.classList.add('flex');
-        analyzeTitle.textContent = `正在本地解析：${file.name}`;
-        analyzeDesc.textContent = '正在提取音频并执行 6 乐器端侧分离与扒谱...';
-        analyzeBar.style.width = '12%';
-
-        const ctx = ensureAudioCtx();
-        const arrayBuf = await file.arrayBuffer();
-        let decoded = null;
-        try {
-          decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
-        } catch (_) {
-          decoded = null;
-        }
-
-        if (decoded) {
-          const analyzed = await analyzeAudioBufferLocal(decoded);
-          state.sourceMode = 'audioBuffer';
-          state.audioBuffer = decoded;
-          INSTRUMENTS.forEach(inst => { state.notes[inst.id] = analyzed[inst.id]; });
-          state.duration = analyzed.duration;
-          state.currentTime = 0;
-          state.daw.scrollX = 0;
-          seekSlider.max = state.duration; seekSlider.value = 0;
-          timeTotalEl.textContent = formatTime(state.duration);
-          modeBadge.textContent = '本地音频+6轨扒谱';
-          analyzeOverlay.classList.add('hidden');
-          analyzeOverlay.classList.remove('flex');
-          showToast(`解析完成：${file.name}（已自动拆分为 6 乐器轨道）`);
-          togglePlay();
-        } else {
-          const url = URL.createObjectURL(file);
-          hiddenVideo.src = url;
-          await new Promise((res, rej) => {
-            hiddenVideo.onloadedmetadata = res;
-            hiddenVideo.onerror = () => rej(new Error('当前浏览器无法解码该音视频编码，建议转为 MP3/WAV/MP4'));
-          });
-          if (!videoSourceNode) {
-            videoSourceNode = ctx.createMediaElementSource(hiddenVideo);
-            streamAnalyser = ctx.createAnalyser();
-            streamAnalyser.fftSize = 1024;
-            videoSourceNode.connect(streamAnalyser);
-            streamAnalyser.connect(masterGain);
-          }
-          state.sourceMode = 'videoStream';
-          state.audioBuffer = null;
-          INSTRUMENTS.forEach(inst => { state.notes[inst.id] = []; });
-          state.duration = hiddenVideo.duration || 60;
-          state.currentTime = 0;
-          seekSlider.max = state.duration; seekSlider.value = 0;
-          timeTotalEl.textContent = formatTime(state.duration);
-          modeBadge.textContent = '本地视频实时频谱';
-          analyzeOverlay.classList.add('hidden');
-          analyzeOverlay.classList.remove('flex');
-          showToast(`已载入视频流：${file.name}`);
-          togglePlay();
-        }
-      } catch (err) {
-        analyzeOverlay.classList.add('hidden');
-        analyzeOverlay.classList.remove('flex');
-        showToast(`导入失败：${err.message || '请检查文件格式'}`);
-      }
-    }
-
-    // Explicit button click + sr-only input (reliable across browsers & iframes)
-
-    // Tauri 2.0 Native 6-Stem AI Bridge (CoreML / NNAPI / DirectML)
-    const isTauriApp = typeof window !== 'undefined' && !!window.__TAURI__;
-    if (isTauriApp && window.__TAURI__.event) {
-      window.__TAURI__.event.listen('analysis-progress', (ev) => {
-        const { progress, message } = ev.payload || {};
-        analyzeBar.style.width = `${Math.round((progress || 0) * 100)}%`;
-        if (message) analyzeDesc.textContent = message;
-      });
-    }
-
-    async function openTauriNativeImport() {
-      try {
-        const selected = await window.__TAURI__.dialog.open({
-          multiple: false,
-          filters: [{ name: 'Audio/Video/MIDI', extensions: ['mp3','wav','flac','m4a','ogg','mp4','webm','mov','mid','midi'] }]
-        });
-        if (!selected) return;
-        analyzeOverlay.classList.remove('hidden');
-        analyzeOverlay.classList.add('flex');
-        analyzeTitle.textContent = 'Rust 原生 6 轨 AI 分离中（中负载温控）';
-        analyzeBar.style.width = '5%';
-
-        let targetPath = selected;
-        if (typeof selected === 'string' && selected.startsWith('content://')) {
-          analyzeDesc.textContent = '正在读取安卓媒体文件到本地缓存...';
-          const bytes = await window.__TAURI__.fs.readFile(selected);
-          await window.__TAURI__.fs.writeFile('import_tmp.media', bytes, {
-            baseDir: window.__TAURI__.path.BaseDirectory.AppCache
-          });
-          targetPath = '__APPCACHE__/import_tmp.media';
-        }
-        const BaseDir = (window.__TAURI__.fs && window.__TAURI__.fs.BaseDirectory)
-        || (window.__TAURI__.path && window.__TAURI__.path.BaseDirectory);
-      const hasModel = await window.__TAURI__.fs.exists('htdemucs_6s.onnx', { baseDir: BaseDir.AppCache });
-      if (!hasModel) {
-        analyzeDesc.textContent = '首次运行：正在流式释放内置 6 轨 AI 模型...';
-        const resp = await fetch('/models/htdemucs_6s.onnx');
-        if (!resp.ok) throw new Error('内置模型读取失败: HTTP ' + resp.status);
-        const totalBytes = Number(resp.headers.get('content-length') || 0);
-        const reader = resp.body.getReader();
-        const CHUNK_LIMIT = 2 * 1024 * 1024;
-        let pending = [], pendingLen = 0, written = 0, firstChunk = true;
-
-        const flushPending = async () => {
-          if (pendingLen === 0) return;
-          const merged = new Uint8Array(pendingLen);
-          let off = 0;
-          for (const arr of pending) { merged.set(arr, off); off += arr.length; }
-          await window.__TAURI__.fs.writeFile('htdemucs_6s.onnx', merged, {
-            baseDir: BaseDir.AppCache,
-            append: !firstChunk
-          });
-          firstChunk = false;
-          written += pendingLen;
-          pending = [];
-          pendingLen = 0;
-          analyzeDesc.textContent = `首次运行：正在释放 AI 模型 (${(written / 1048576).toFixed(1)} MB)...`;
-          if (totalBytes > 0) {
-            analyzeBar.style.width = `${Math.min(95, Math.round((written / totalBytes) * 100))}%`;
-          }
-        };
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          pending.push(value);
-          pendingLen += value.byteLength;
-          if (pendingLen >= CHUNK_LIMIT) await flushPending();
-        }
-        await flushPending();
-      }
-      
-      const res = await window.__TAURI__.core.invoke('analyze_media_file', { filePath: targetPath });
-        
-        state.playing = false;
-        stopExternalAudio();
-        state.duration = res.duration;
-        state.notes.piano = res.piano.map(n => ({ ...n, played: false }));
-        state.notes.guitar = res.guitar.map(n => ({ ...n, ...assignFret(n.midi, GUITAR_OPEN_STRINGS), played: false }));
-        state.notes.bass = res.bass.map(n => ({ ...n, ...assignFret(n.midi, BASS_OPEN_STRINGS), played: false }));
-        state.notes.strings = res.strings.map(n => ({ ...n, played: false }));
-        state.notes.synth = res.synth.map(n => ({ ...n, played: false }));
-        state.notes.drums = res.drums.map(d => ({ ...d, played: false }));
-
-        // Load the 6 real separated WAV stems via Tauri asset protocol for 100% clean Mute/Solo!
-        const ctx = ensureAudioCtx();
-        const stemMap = {
-          drums: res.stems.drums, bass: res.stems.bass, guitar: res.stems.guitar,
-          piano: res.stems.piano, strings: res.stems.vocals, synth: res.stems.other
-        };
-        const entries = await Promise.all(
-          Object.entries(stemMap).map(async ([k, p]) => {
-            const url = window.__TAURI__.core.convertFileSrc(p);
-            const r = await fetch(url);
-            const buf = await ctx.decodeAudioData(await r.arrayBuffer());
-            return [k, buf];
-          })
-        );
-        window.__tauriStemBuffers = Object.fromEntries(entries);
-        state.currentTime = 0;
-        seekSlider.max = state.duration; seekSlider.value = 0;
-        timeTotalEl.textContent = formatTime(state.duration);
-        modeBadge.textContent = 'Tauri 6轨AI原声';
-        analyzeOverlay.classList.add('hidden');
-        analyzeOverlay.classList.remove('flex');
-        showToast('AI 6 轨分离完成！现在静音任意乐器均为真分轨零串音');
-      } catch (err) {
-        analyzeOverlay.classList.add('hidden');
-        analyzeOverlay.classList.remove('flex');
-        showToast(`原生解析失败：${err}`);
-      }
-    }
-
-    importBtn.addEventListener('click', () => {
-      ensureAudioCtx();
-      if (isTauriApp) openTauriNativeImport();
-      else fileInput.click();
-    });
-
-    fileInput.addEventListener('change', (e) => {
-      const f = e.target.files && e.target.files[0];
-      fileInput.value = '';
-      if (f) handleImportedFile(f);
-    });
-
-    // Global Drag & Drop Support
-    let dragCounter = 0;
-    window.addEventListener('dragenter', (e) => {
-      e.preventDefault();
-      dragCounter++;
-      dropOverlay.classList.remove('hidden');
-      dropOverlay.classList.add('flex');
-    });
-    window.addEventListener('dragover', (e) => e.preventDefault());
-    window.addEventListener('dragleave', () => {
-      dragCounter = Math.max(0, dragCounter - 1);
-      if (dragCounter === 0) { dropOverlay.classList.add('hidden'); dropOverlay.classList.remove('flex'); }
-    });
-    window.addEventListener('drop', (e) => {
-      e.preventDefault();
-      dragCounter = 0;
-      dropOverlay.classList.add('hidden'); dropOverlay.classList.remove('flex');
-      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (f) handleImportedFile(f);
-    });
-
-    // =========================================================================
-    // 10. UI CONTROLS & VIEW MODE SWITCHING
-    // =========================================================================
-    function setViewMode(mode) {
-      state.viewMode = mode;
-      const is2d = mode === '2d';
-      daw2dView.classList.toggle('hidden', !is2d);
-      daw2dView.classList.toggle('flex', is2d);
-      camControls.classList.toggle('hidden', is2d);
-      hintChip.classList.toggle('hidden', is2d);
-      speedWrap.classList.toggle('hidden', is2d);
-
-      mode3dBtn.className = !is2d
-        ? 'pill-btn text-xs px-2.5 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold whitespace-nowrap'
-        : 'pill-btn text-xs px-2.5 py-1 rounded-lg text-slate-300 hover:text-white whitespace-nowrap';
-      mode2dBtn.className = is2d
-        ? 'pill-btn text-xs px-2.5 py-1 rounded-lg bg-cyan-500 text-slate-950 font-semibold whitespace-nowrap'
-        : 'pill-btn text-xs px-2.5 py-1 rounded-lg text-slate-300 hover:text-white whitespace-nowrap';
-
-      if (is2d) {
-        resizeDawCanvas();
-        renderDaw2D();
-      }
-    }
-
-    mode3dBtn.addEventListener('click', () => setViewMode('3d'));
-    mode2dBtn.addEventListener('click', () => setViewMode('2d'));
-
-    dawZoomSlider.addEventListener('input', (e) => {
-      state.daw.pxPerSec = parseInt(e.target.value, 10);
-      zoomLabel.textContent = `${state.daw.pxPerSec}px/s`;
-    });
-    zoomInBtn.addEventListener('click', () => {
-      state.daw.pxPerSec = Math.min(260, state.daw.pxPerSec + 20);
-      dawZoomSlider.value = state.daw.pxPerSec;
-      zoomLabel.textContent = `${state.daw.pxPerSec}px/s`;
-    });
-    zoomOutBtn.addEventListener('click', () => {
-      state.daw.pxPerSec = Math.max(45, state.daw.pxPerSec - 20);
-      dawZoomSlider.value = state.daw.pxPerSec;
-      zoomLabel.textContent = `${state.daw.pxPerSec}px/s`;
-    });
-    followToggle.addEventListener('click', () => {
-      state.daw.followPlayhead = !state.daw.followPlayhead;
-      followToggle.textContent = state.daw.followPlayhead ? '自动跟随: 开' : '自动跟随: 关';
-      followToggle.className = state.daw.followPlayhead
-        ? 'pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-cyan-500/20 text-cyan-300 border border-cyan-400/40 whitespace-nowrap'
-        : 'pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 text-slate-400 border border-slate-700 whitespace-nowrap';
-    });
-
-    playBtn.addEventListener('click', togglePlay);
-    restartBtn.addEventListener('click', () => { seekTo(0); if (!state.playing) togglePlay(); });
-    seekSlider.addEventListener('input', (e) => seekTo(parseFloat(e.target.value)));
-    speedSlider.addEventListener('input', (e) => { state.fallSpeed = parseFloat(e.target.value); });
-    songSelect.addEventListener('change', (e) => {
-      if (e.target.value === 'demulan') loadDemo('cyber_rock');
-      else loadDemo(e.target.value);
-      showToast(`已切换：${songSelect.options[songSelect.selectedIndex].text}`);
-    });
-
-    document.querySelectorAll('.cam-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const cam = btn.getAttribute('data-cam');
-        state.activeCam = cam;
-        const p = camPresets[cam];
-        camCtrl.desiredTarget.copy(p.target);
-        camCtrl.desiredTheta = p.theta;
-        camCtrl.desiredPhi = p.phi;
-        camCtrl.desiredRadius = computeResponsiveRadius(cam);
-        document.querySelectorAll('.cam-btn').forEach(b => {
-          b.className = b === btn
-            ? 'cam-btn pill-btn text-xs px-2 py-1 rounded-xl bg-cyan-500/25 text-cyan-300 border border-cyan-400/40 whitespace-nowrap'
-            : 'cam-btn pill-btn text-xs px-2 py-1 rounded-xl text-slate-300 hover:bg-slate-800/80 border border-transparent whitespace-nowrap';
-        });
-      });
-    });
-
-    document.querySelectorAll('.inst-toggle').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const id = btn.getAttribute('data-inst');
-        state.mute[id] = !state.mute[id];
-        if (state.solo === id && state.mute[id]) state.solo = null;
-        syncTrackButtonsUI();
-      });
-    });
-
-    ecoToggle.addEventListener('click', () => {
-      state.ecoMode = !state.ecoMode;
-      renderer.setPixelRatio(state.ecoMode ? 1.0 : Math.min(window.devicePixelRatio || 1, 1.5));
-      if (state.viewMode === '2d') resizeDawCanvas();
-      ecoToggle.textContent = state.ecoMode ? '省电: 开' : '省电: 关';
-      ecoToggle.className = state.ecoMode
-        ? 'pill-btn text-xs px-2 py-1 rounded-xl text-slate-950 bg-emerald-400 font-semibold border border-emerald-300 whitespace-nowrap'
-        : 'pill-btn text-xs px-2 py-1 rounded-xl text-emerald-300 bg-emerald-500/15 border border-emerald-400/30 whitespace-nowrap';
-      showToast(state.ecoMode ? '省电控温模式已开启（30 FPS / 1.0 DPR）' : '已切换为流畅高画质模式（60 FPS）');
-    });
-
-    window.addEventListener('resize', () => {
-      camera.aspect = window.innerWidth / Math.max(1, window.innerHeight);
-      camera.updateProjectionMatrix();
-      renderer.setSize(window.innerWidth, window.innerHeight);
-      camCtrl.desiredRadius = computeResponsiveRadius(state.activeCam);
-      if (state.viewMode === '2d') resizeDawCanvas();
-    });
-
-    // =========================================================================
-    // 11. MAIN ANIMATION LOOP (DRIVES BOTH 3D STAGE & 2D MULTI-TRACK VIEW)
-    // =========================================================================
-    const leds = {
-      piano: document.getElementById('led-piano'),
-      guitar: document.getElementById('led-guitar'),
-      bass: document.getElementById('led-bass'),
-      strings: document.getElementById('led-strings'),
-      synth: document.getElementById('led-synth'),
-      drums: document.getElementById('led-drums')
-    };
-    const liveFreqBins = new Uint8Array(512);
-    let lastDrawTime = 0;
-
-    function getPianoBarColor(midi) {
-      if (midi < 48) return 0xf59e0b;
-      if (midi < 65) return 0x38bdf8;
-      return 0x818cf8;
-    }
-
-    function updateFretboardRig(rig, notesList, audible, t, gSpeed, now, dt, playFn) {
-      let barCount = 0, hitNow = false;
-      if (audible) {
-        for (let i = 0; i < notesList.length; i++) {
-          const n = notesList[i];
-          const endT = n.time + n.duration;
-          if (endT < t - 0.05 || n.time > t + 3.0) continue;
-          if (state.playing && !n.played && t >= n.time) {
-            n.played = true;
-            if (state.sourceMode === 'synth') playFn(n.midi, n.duration, n.velocity);
-            const str = rig.strings[n.string];
-            if (str) str.vib = 1.0;
-          }
-          const str = rig.strings[n.string];
-          if (!str) continue;
-          if (t >= n.time && t <= endT) { hitNow = true; str.vib = Math.max(str.vib, 0.75); }
-          if (state.viewMode === '3d' && barCount < rig.maxBars) {
-            const vs = Math.max(n.time, t), vd = endT - vs;
-            if (vd > 0.01) {
-              const barL = Math.max(0.2, vd * gSpeed);
-              const frontZ = 0.85 - (vs - t) * gSpeed;
-              const centerZ = frontZ - barL / 2;
-              if (centerZ > -rig.neckLen + 1.0) {
-                dummyObj.position.set(str.baseX, 0.13, centerZ);
-                dummyObj.rotation.set(0, 0, 0);
-                dummyObj.scale.set(1, 1, barL);
-                dummyObj.updateMatrix();
-                rig.barsInst.setMatrixAt(barCount, dummyObj.matrix);
-                tempColor.setHex(str.color);
-                rig.barsInst.setColorAt(barCount, tempColor);
-                barCount++;
-              }
-            }
-          }
-        }
-      }
-      if (state.viewMode === '3d') {
-        dummyObj.scale.set(0, 0, 0); dummyObj.updateMatrix();
-        for (let i = barCount; i < rig.maxBars; i++) rig.barsInst.setMatrixAt(i, dummyObj.matrix);
-        rig.barsInst.instanceMatrix.needsUpdate = true;
-        if (rig.barsInst.instanceColor) rig.barsInst.instanceColor.needsUpdate = true;
-        for (let s = 0; s < rig.strings.length; s++) {
-          const str = rig.strings[s];
-          str.vib = Math.max(0, str.vib - dt * 3.8);
-          str.mesh.position.x = str.baseX + Math.sin(now * 0.08 + s) * str.vib * 0.032;
-          str.mat.emissiveIntensity = 0.12 + str.vib * 1.4;
-          str.hitMarker.material.opacity = str.vib * 0.85;
-          str.hitMarker.scale.setScalar(0.8 + str.vib * 0.85);
-        }
-      }
-      return hitNow;
-    }
-
-    function animate(now) {
-      requestAnimationFrame(animate);
-      if (state.ecoMode && now - lastDrawTime < 32) return;
-      const dt = Math.min(0.05, (now - (lastDrawTime || now)) / 1000);
-      lastDrawTime = now;
-
-      state.fpsAccumulator += dt; state.fpsFrames++;
-      if (state.fpsAccumulator >= 0.5) {
-        perfBadge.textContent = `${Math.round(state.fpsFrames / state.fpsAccumulator)} FPS`;
-        state.fpsAccumulator = 0; state.fpsFrames = 0;
-      }
-
-      // Advance master audio clock
-      if (state.playing) {
-        if ((state.sourceMode === 'audioBuffer' || state.sourceMode === 'demulanEmbedded') && audioCtx && state.audioBuffer) {
-          state.currentTime = state.audioStartOffset + (audioCtx.currentTime - state.audioStartCtxTime);
-        } else if (state.sourceMode === 'videoStream') {
-          state.currentTime = hiddenVideo.currentTime || 0;
-        } else {
-          state.currentTime += dt;
-        }
-        if (state.currentTime >= state.duration) {
-          state.currentTime = state.duration;
-          state.playing = false; stopExternalAudio(); updatePlayButtonUI();
-        }
-        seekSlider.value = state.currentTime;
-        timeCurrentEl.textContent = formatTime(state.currentTime);
-      }
-
-      const t = state.currentTime;
-      const speed = state.fallSpeed;
-      const hitFlags = { piano: false, guitar: false, bass: false, strings: false, synth: false, drums: false };
-
-      for (const k of keyMap.values()) k.targetPress = k.manualHold ? 1 : 0;
-
-      // Video Stream Real-time FFT
-      if (state.playing && state.sourceMode === 'videoStream' && streamAnalyser) {
-        streamAnalyser.getByteFrequencyData(liveFreqBins);
-        if ((liveFreqBins[2] + liveFreqBins[3]) / 2 > 175 && isTrackAudible('drums')) {
-          drumParts.kick.hitAmt = 1; hitFlags.drums = true;
-        }
-        for (let b = 6; b < 90; b += 2) {
-          if (liveFreqBins[b] > 165 && isTrackAudible('piano')) {
-            const m = MIDI_MIN + Math.floor(((b - 6) / 84) * (MIDI_MAX - MIDI_MIN));
-            const k = keyMap.get(m); if (k) { k.targetPress = 1; hitFlags.piano = true; }
-          }
-        }
-      }
-
-      // 1. Piano Notes
-      let pBarCount = 0;
-      const lookAhead = 15.0 / speed, keyHitY = 0.25;
-      if (isTrackAudible('piano')) {
-        for (let i = 0; i < state.notes.piano.length; i++) {
-          const n = state.notes.piano[i], endT = n.time + n.duration;
-          if (endT < t - 0.05 || n.time > t + lookAhead) continue;
-          if (state.playing && !n.played && t >= n.time) {
-            n.played = true;
-            if (state.sourceMode === 'synth') playPianoSound(n.midi, n.duration, n.velocity);
-            const k = keyMap.get(n.midi);
-            if (k && state.viewMode === '3d') spawnParticles(k.x, k.isBlack ? 0.28 : 0.14, -0.82, getPianoBarColor(n.midi), 4);
-          }
-          const k = keyMap.get(n.midi);
-          if (!k) continue;
-          if (t >= n.time && t <= endT) { k.targetPress = 1; hitFlags.piano = true; }
-          if (state.viewMode === '3d' && pBarCount < MAX_PIANO_BARS) {
-            const vs = Math.max(n.time, t), vd = endT - vs;
-            if (vd > 0.01) {
-              const barH = Math.max(0.12, vd * speed);
-              const centerY = keyHitY + (vs - t) * speed + barH / 2;
-              dummyObj.position.set(k.x, centerY, -1.02);
-              dummyObj.rotation.set(0, 0, 0);
-              dummyObj.scale.set(k.isBlack ? blackKeyW * 0.88 : whiteKeyW * 0.82, barH, 1);
-              dummyObj.updateMatrix();
-              pianoBarsInst.setMatrixAt(pBarCount, dummyObj.matrix);
-              tempColor.setHex(getPianoBarColor(n.midi));
-              pianoBarsInst.setColorAt(pBarCount, tempColor);
-              pBarCount++;
-            }
-          }
-        }
-      }
-
-      // 2. Electric Guitar & 3. Bass
-      hitFlags.guitar = updateFretboardRig(guitarRig, state.notes.guitar, isTrackAudible('guitar'), t, speed * 0.68, now, dt, playGuitarSound);
-      hitFlags.bass = updateFretboardRig(bassRig, state.notes.bass, isTrackAudible('bass'), t, speed * 0.65, now, dt, playBassSound);
-
-      // 4. Strings / Violin
-      if (isTrackAudible('strings')) {
-        for (let i = 0; i < state.notes.strings.length; i++) {
-          const n = state.notes.strings[i], endT = n.time + n.duration;
-          if (endT < t - 0.05 || n.time > t + 0.15) continue;
-          if (state.playing && !n.played && t >= n.time) {
-            n.played = true;
-            if (state.sourceMode === 'synth') playStringsSound(n.midi, n.duration, n.velocity);
-          }
-          if (t >= n.time && t <= endT) {
-            hitFlags.strings = true;
-            const sIdx = Math.abs(n.midi) % violinStrings.length;
-            violinStrings[sIdx].energy = 1.0;
-          }
-        }
-      }
-
-      // 5. Synth Lead
-      if (isTrackAudible('synth')) {
-        for (let i = 0; i < state.notes.synth.length; i++) {
-          const n = state.notes.synth[i], endT = n.time + n.duration;
-          if (endT < t - 0.05 || n.time > t + 0.15) continue;
-          if (state.playing && !n.played && t >= n.time) {
-            n.played = true;
-            if (state.sourceMode === 'synth') playSynthSound(n.midi, n.duration, n.velocity);
-          }
-          if (t >= n.time && t <= endT) {
-            hitFlags.synth = true;
-            const bIdx = Math.max(0, Math.min(synthBars.length - 1, Math.floor(((n.midi - 52) / 44) * synthBars.length)));
-            synthBars[bIdx].energy = 1.0;
-          }
-        }
-      }
-
-      // 6. Drums
-      if (isTrackAudible('drums')) {
-        for (let i = 0; i < state.notes.drums.length; i++) {
-          const d = state.notes.drums[i];
-          if (state.playing && !d.played && t >= d.time && t <= d.time + 0.15) {
-            d.played = true;
-            if (state.sourceMode === 'synth') playDrumSound(d.type, d.velocity);
-            if (drumParts[d.type]) drumParts[d.type].hitAmt = 1.0;
-            hitFlags.drums = true;
-          }
-        }
-      }
-
-      // Update LED indicators
-      for (const inst of INSTRUMENTS) leds[inst.id].classList.toggle('led-active', hitFlags[inst.id]);
-
-      // Render active view mode only (saves GPU/CPU!)
-      if (state.viewMode === '2d') {
-        renderDaw2D();
-        return;
-      }
-
-      // --- 3D Visual Updates ---
-      dummyObj.scale.set(0, 0, 0); dummyObj.updateMatrix();
-      for (let i = pBarCount; i < MAX_PIANO_BARS; i++) pianoBarsInst.setMatrixAt(i, dummyObj.matrix);
-      pianoBarsInst.instanceMatrix.needsUpdate = true;
-      if (pianoBarsInst.instanceColor) pianoBarsInst.instanceColor.needsUpdate = true;
-
-      for (const [m, k] of keyMap.entries()) {
-        k.pressAmt += (k.targetPress - k.pressAmt) * Math.min(1, dt * 22);
-        k.pivot.rotation.x = k.pressAmt * (k.isBlack ? 0.085 : 0.072);
-        const colHex = getPianoBarColor(m);
-        k.mesh.material.emissive.setHex(colHex);
-        k.mesh.material.emissiveIntensity = k.pressAmt * 0.85;
-        k.glowMesh.material.color.setHex(colHex);
-        k.glowMesh.material.opacity = k.pressAmt * 0.9;
-        k.glowMesh.scale.setScalar(0.8 + k.pressAmt * 0.7);
-      }
-
-      // Animate Strings harp & bow
-      violinStrings.forEach((vs, idx) => {
-        vs.energy = Math.max(0, vs.energy - dt * 3.0);
-        vs.mesh.position.x = vs.baseX + Math.sin(now * 0.07 + idx) * vs.energy * 0.04;
-        vs.mat.emissiveIntensity = 0.18 + vs.energy * 1.8;
-      });
-      violinBow.position.x = Math.sin(now * 0.004) * (hitFlags.strings ? 0.75 : 0.15);
-      violinBow.material.opacity = hitFlags.strings ? 0.92 : 0.35;
-
-      // Animate Synth Crystal Pillars
-      synthBars.forEach(sb => {
-        sb.energy = Math.max(0, sb.energy - dt * 3.5);
-        const sy = 1 + sb.energy * 2.8;
-        sb.mesh.scale.set(1, sy, 1);
-        sb.mat.emissiveIntensity = 0.15 + sb.energy * 2.0;
-      });
-
-      // Animate Drum Kit
-      for (const [name, p] of Object.entries(drumParts)) {
-        p.hitAmt = Math.max(0, p.hitAmt - dt * 4.5);
-        const s = 1 + p.hitAmt * 0.14;
-        p.mesh.scale.set(s, s, s);
-        p.mesh.material.emissiveIntensity = 0.14 + p.hitAmt * 1.6;
-        if (name === 'crash' || name === 'hihat') {
-          p.mesh.rotation.z = (name === 'crash' ? 0.25 : -0.1) + Math.sin(now * 0.04) * p.hitAmt * 0.18;
-        }
-        p.ring.scale.setScalar(1 + (1 - p.hitAmt) * 2.5);
-        p.ringMat.opacity = p.hitAmt * 0.75;
-      }
-
-      rimAmber.intensity = 1.4 + drumParts.kick.hitAmt * 2.6;
-      rimCyan.intensity = 2.0 + (hitFlags.piano ? 0.7 : 0);
-      rimMagenta.intensity = 1.6 + (hitFlags.guitar ? 1.1 : 0);
-      rimEmerald.intensity = 1.4 + (hitFlags.strings ? 1.4 : 0);
-
-      for (let i = 0; i < MAX_PARTICLES; i++) {
-        const p = particles[i];
-        if (!p.active) continue;
-        p.life += dt;
-        if (p.life >= p.maxLife) {
-          p.active = false; dummyObj.scale.set(0, 0, 0); dummyObj.updateMatrix();
-          particlesInst.setMatrixAt(i, dummyObj.matrix); continue;
-        }
-        p.x += p.vx * dt; p.y += p.vy * dt; p.z += p.vz * dt; p.vy -= 3.6 * dt;
-        const sc = Math.max(0.01, 1 - p.life / p.maxLife);
-        dummyObj.position.set(p.x, p.y, p.z); dummyObj.quaternion.copy(camera.quaternion);
-        dummyObj.scale.set(sc, sc, sc); dummyObj.updateMatrix();
-        particlesInst.setMatrixAt(i, dummyObj.matrix); particlesInst.setColorAt(i, p.color);
-      }
-      particlesInst.instanceMatrix.needsUpdate = true;
-      if (particlesInst.instanceColor) particlesInst.instanceColor.needsUpdate = true;
-
-      applyCamera(dt);
-      renderer.render(scene, camera);
-    }
-
-    // Boot
-    loadDemo('cyber_rock');
-    syncTrackButtonsUI();
-    applyCamera(1);
-    requestAnimationFrame(animate);
-  })();
-  </script>
+  <script type="module" src="/src/main.js"></script>
 </body>
 </html>

@@ -1,7 +1,7 @@
 [package]
 name = "aerostage-tauri2"
-version = "1.0.0"
-description = "Offline 6-instrument 3D/2D music visualizer powered by Tauri 2 + ONNX Runtime"
+version = "2.0.0"
+description = "Offline 9-instrument 3D/2D music visualizer powered by Tauri 2 + ONNX Runtime"
 edition = "2021"
 
 [lib]
@@ -18,9 +18,10 @@ tauri-plugin-fs = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 hex = "0.4"
-symphonia = { version = "0.5", features = ["all"] }
+symphonia = { version = "0.6", features = ["all"] }
+symphonia-opus = "0.1"
 hound = "3.5"
 rustfft = "6.2"
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["load-dynamic"] }

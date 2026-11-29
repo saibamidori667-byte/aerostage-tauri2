@@ -1,0 +1,356 @@
+import { INSTRUMENTS, formatTime, midiToName } from './instruments.js';
+
+export class Daw2DView {
+  constructor(els, state, callbacks) {
+    this.canvas = els.canvas;
+    this.wrap = els.wrap;
+    this.headerRows = els.headerRows;
+    this.zoomSlider = els.zoomSlider;
+    this.zoomLabel = els.zoomLabel;
+    this.followToggle = els.followToggle;
+    this.ctx = this.canvas.getContext('2d');
+    this.state = state;
+    this.callbacks = callbacks;
+    this.RULER_H = 34;
+
+    this.buildHeaderRows();
+    this._bindInteractions();
+  }
+
+  buildHeaderRows() {
+    this.headerRows.innerHTML = '';
+    INSTRUMENTS.forEach((inst) => {
+      const row = document.createElement('div');
+      row.className = 'flex-1 border-b border-slate-800/80 px-2 flex items-center justify-between gap-1 min-h-0';
+      row.innerHTML = `
+        <div class="flex items-center gap-1.5 min-w-0">
+          <span class="w-2 h-2 rounded-full shrink-0" style="background:${inst.color};box-shadow:0 0 8px ${inst.color}"></span>
+          <span class="text-[11px] sm:text-xs font-medium text-slate-200 truncate">${inst.name}</span>
+        </div>
+        <div class="flex items-center gap-1 shrink-0">
+          <button data-daw-mute="${inst.id}" class="daw-m-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer">M</button>
+          <button data-daw-solo="${inst.id}" class="daw-s-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer">S</button>
+        </div>
+      `;
+      this.headerRows.appendChild(row);
+    });
+
+    this.headerRows.querySelectorAll('.daw-m-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-daw-mute');
+        this.callbacks.onToggleMute(id);
+      });
+    });
+    this.headerRows.querySelectorAll('.daw-s-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-daw-solo');
+        this.callbacks.onToggleSolo(id);
+      });
+    });
+  }
+
+  syncHeaderButtons() {
+    this.headerRows.querySelectorAll('.daw-m-btn').forEach((btn) => {
+      const id = btn.getAttribute('data-daw-mute');
+      btn.className = this.state.mute[id]
+        ? 'daw-m-btn w-5 h-5 rounded text-[10px] font-bold bg-rose-500 text-white cursor-pointer'
+        : 'daw-m-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer';
+    });
+    this.headerRows.querySelectorAll('.daw-s-btn').forEach((btn) => {
+      const id = btn.getAttribute('data-daw-solo');
+      btn.className = this.state.solo === id
+        ? 'daw-s-btn w-5 h-5 rounded text-[10px] font-bold bg-amber-400 text-slate-950 cursor-pointer'
+        : 'daw-s-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer';
+    });
+  }
+
+  resize() {
+    const rect = this.wrap.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, this.state.ecoMode ? 1.0 : 1.5);
+    this.canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+    this.canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  _clientXToTime(clientX) {
+    const rect = this.canvas.getBoundingClientRect();
+    const x = clientX - rect.left;
+    return Math.max(0, Math.min(this.state.duration, (x + this.state.daw.scrollX) / this.state.daw.pxPerSec));
+  }
+
+  _setZoom(nextPxPerSec) {
+    const clamped = Math.round(Math.max(45, Math.min(280, nextPxPerSec)));
+    this.state.daw.pxPerSec = clamped;
+    this.zoomSlider.value = clamped;
+    this.zoomLabel.textContent = `${clamped}px/s`;
+  }
+
+  _disableFollowUI() {
+    this.state.daw.followPlayhead = false;
+    this.followToggle.textContent = '跟随: 关';
+    this.followToggle.className = 'pill-btn text-[11px] px-2 py-1 rounded-lg bg-slate-800 text-slate-400 border border-slate-700 whitespace-nowrap cursor-pointer';
+  }
+
+  _bindInteractions() {
+    const pointers = new Map();
+    let mode = null; // 'scrub' | 'pan' | 'pinch'
+    let dragStartX = 0;
+    let dragStartScroll = 0;
+    let moved = false;
+    let pinchStartDist = 0;
+    let pinchStartZoom = 115;
+
+    this.canvas.addEventListener('pointerdown', (e) => {
+      this.canvas.setPointerCapture(e.pointerId);
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (pointers.size === 1) {
+        const rect = this.canvas.getBoundingClientRect();
+        const localY = e.clientY - rect.top;
+        dragStartX = e.clientX;
+        dragStartScroll = this.state.daw.scrollX;
+        moved = false;
+
+        if (localY <= this.RULER_H + 6) {
+          mode = 'scrub';
+          this.state.daw.scrubbing = true;
+          this.callbacks.onSeek(this._clientXToTime(e.clientX));
+        } else {
+          mode = 'pan';
+        }
+      } else if (pointers.size === 2) {
+        mode = 'pinch';
+        this.state.daw.scrubbing = false;
+        const pts = Array.from(pointers.values());
+        pinchStartDist = Math.max(10, Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y));
+        pinchStartZoom = this.state.daw.pxPerSec;
+      }
+    });
+
+    this.canvas.addEventListener('pointermove', (e) => {
+      if (!pointers.has(e.pointerId)) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (mode === 'scrub') {
+        this.callbacks.onSeek(this._clientXToTime(e.clientX));
+      } else if (mode === 'pan' && pointers.size === 1) {
+        const dx = e.clientX - dragStartX;
+        if (Math.abs(dx) > 6) {
+          moved = true;
+          this._disableFollowUI();
+          const maxScroll = Math.max(0, this.state.duration * this.state.daw.pxPerSec - this.canvas.clientWidth + 120);
+          this.state.daw.scrollX = Math.max(0, Math.min(maxScroll, dragStartScroll - dx));
+        }
+      } else if (mode === 'pinch' && pointers.size === 2) {
+        const pts = Array.from(pointers.values());
+        const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+        const ratio = dist / pinchStartDist;
+        this._setZoom(pinchStartZoom * ratio);
+      }
+    });
+
+    const onEnd = (e) => {
+      if (mode === 'pan' && !moved && pointers.size === 1) {
+        this.callbacks.onSeek(this._clientXToTime(e.clientX));
+      }
+      pointers.delete(e.pointerId);
+      if (pointers.size === 0) {
+        mode = null;
+        this.state.daw.scrubbing = false;
+      }
+    };
+    this.canvas.addEventListener('pointerup', onEnd);
+    this.canvas.addEventListener('pointercancel', onEnd);
+
+    this.canvas.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      if (e.ctrlKey || e.metaKey) {
+        this._setZoom(this.state.daw.pxPerSec - e.deltaY * 0.25);
+      } else {
+        this._disableFollowUI();
+        const maxScroll = Math.max(0, this.state.duration * this.state.daw.pxPerSec - this.canvas.clientWidth + 120);
+        this.state.daw.scrollX = Math.max(0, Math.min(maxScroll, this.state.daw.scrollX + e.deltaY + e.deltaX));
+      }
+    }, { passive: false });
+  }
+
+  render(isTrackAudible) {
+    const W = this.canvas.clientWidth;
+    const H = this.canvas.clientHeight;
+    if (W <= 0 || H <= 0) return;
+
+    const ctx = this.ctx;
+    const pxPerSec = this.state.daw.pxPerSec;
+    const t = this.state.currentTime;
+
+    if (this.state.daw.followPlayhead && !this.state.daw.scrubbing) {
+      const targetScroll = Math.max(0, t * pxPerSec - W * 0.28);
+      this.state.daw.scrollX += (targetScroll - this.state.daw.scrollX) * 0.18;
+    }
+    const scrollX = this.state.daw.scrollX;
+
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = '#070b15';
+    ctx.fillRect(0, 0, W, H);
+
+    const laneCount = INSTRUMENTS.length;
+    const laneH = (H - this.RULER_H) / laneCount;
+
+    // 1. Lane stripes
+    for (let i = 0; i < laneCount; i++) {
+      const y0 = this.RULER_H + i * laneH;
+      ctx.fillStyle = i % 2 === 0 ? 'rgba(15, 23, 42, 0.55)' : 'rgba(11, 17, 32, 0.72)';
+      ctx.fillRect(0, y0, W, laneH);
+      ctx.strokeStyle = 'rgba(51, 65, 85, 0.52)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(0, y0 + laneH);
+      ctx.lineTo(W, y0 + laneH);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(51, 65, 85, 0.18)';
+      ctx.beginPath();
+      ctx.moveTo(0, y0 + laneH * 0.5);
+      ctx.lineTo(W, y0 + laneH * 0.5);
+      ctx.stroke();
+    }
+
+    // 2. A-B Loop Region Overlay
+    const { loopA, loopB } = this.state;
+    if (loopA !== null && loopB !== null && loopB > loopA) {
+      const ax = loopA * pxPerSec - scrollX;
+      const bx = loopB * pxPerSec - scrollX;
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.10)';
+      ctx.fillRect(ax, this.RULER_H, bx - ax, H - this.RULER_H);
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(ax, 0); ctx.lineTo(ax, H);
+      ctx.moveTo(bx, 0); ctx.lineTo(bx, H);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+
+    // 3. Top Time Ruler + Grid Lines
+    ctx.fillStyle = '#0b1121';
+    ctx.fillRect(0, 0, W, this.RULER_H);
+    ctx.strokeStyle = 'rgba(71, 85, 105, 0.65)';
+    ctx.beginPath();
+    ctx.moveTo(0, this.RULER_H);
+    ctx.lineTo(W, this.RULER_H);
+    ctx.stroke();
+
+    let majorSec = 1;
+    if (pxPerSec < 65) majorSec = 4;
+    else if (pxPerSec < 110) majorSec = 2;
+    else if (pxPerSec > 190) majorSec = 0.5;
+
+    const startSec = Math.max(0, Math.floor((scrollX / pxPerSec) / majorSec) * majorSec);
+    const endSec = (scrollX + W) / pxPerSec + majorSec;
+
+    ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
+    ctx.textAlign = 'left';
+    for (let s = startSec; s <= endSec; s += majorSec) {
+      const x = Math.round(s * pxPerSec - scrollX) + 0.5;
+      if (x < -30 || x > W + 10) continue;
+      ctx.strokeStyle = 'rgba(51, 65, 85, 0.34)';
+      ctx.beginPath();
+      ctx.moveTo(x, this.RULER_H);
+      ctx.lineTo(x, H);
+      ctx.stroke();
+
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.6)';
+      ctx.beginPath();
+      ctx.moveTo(x, this.RULER_H - 9);
+      ctx.lineTo(x, this.RULER_H);
+      ctx.stroke();
+
+      ctx.fillStyle = '#94a3b8';
+      const label = majorSec < 1 ? `${s.toFixed(1)}s` : formatTime(s);
+      ctx.fillText(label, x + 4, this.RULER_H - 13);
+    }
+
+    // 4. Draw Notes across all 9 lanes
+    const visStartT = scrollX / pxPerSec - 2;
+    const visEndT = (scrollX + W) / pxPerSec + 1;
+
+    for (let idx = 0; idx < laneCount; idx++) {
+      const inst = INSTRUMENTS[idx];
+      const audible = isTrackAudible(inst.id);
+      const y0 = this.RULER_H + idx * laneH;
+      const padY = Math.min(6, laneH * 0.14);
+      const usableH = Math.max(10, laneH - padY * 2);
+      const notes = this.state.notes[inst.id] || [];
+      const barH = Math.max(4.5, Math.min(11, usableH * 0.22));
+
+      for (let i = 0; i < notes.length; i++) {
+        const n = notes[i];
+        const dur = n.duration || 0.16;
+        const nEnd = n.time + dur;
+        if (nEnd < visStartT || n.time > visEndT) continue;
+
+        const x = n.time * pxPerSec - scrollX;
+        const w = Math.max(inst.id === 'drums' ? 8 : 5, dur * pxPerSec);
+        const normPitch = Math.max(0, Math.min(1, (n.midi - inst.minMidi) / Math.max(1, inst.maxMidi - inst.minMidi)));
+        const y = y0 + padY + (1 - normPitch) * (usableH - barH);
+        const isHit = audible && t >= n.time && t <= nEnd;
+
+        ctx.save();
+        if (!audible) ctx.globalAlpha = 0.16;
+        if (isHit) {
+          ctx.shadowColor = inst.color;
+          ctx.shadowBlur = 14;
+          ctx.fillStyle = '#ffffff';
+          ctx.beginPath();
+          ctx.roundRect(x - 1, y - 1, w + 2, barH + 2, 3);
+          ctx.fill();
+
+          ctx.fillStyle = inst.glow;
+          ctx.beginPath();
+          ctx.roundRect(x, y, w, barH, 2.5);
+          ctx.fill();
+
+          ctx.shadowBlur = 0;
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 9.5px ui-monospace, monospace';
+          const tag = inst.id === 'drums' ? (n.type || 'HIT').toUpperCase().replace('_', ' ') : midiToName(n.midi);
+          ctx.fillText(tag, Math.max(4, x + w + 4), y + barH);
+        } else {
+          const grad = ctx.createLinearGradient(x, y, x + w, y);
+          grad.addColorStop(0, inst.color);
+          grad.addColorStop(1, inst.glow);
+          ctx.fillStyle = grad;
+          ctx.globalAlpha = audible ? 0.84 : 0.16;
+          ctx.beginPath();
+          ctx.roundRect(x, y, w, barH, 2.5);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
+    // 5. Glowing Vertical Playhead Line
+    const playX = t * pxPerSec - scrollX;
+    if (playX >= -2 && playX <= W + 2) {
+      ctx.save();
+      ctx.shadowColor = '#38bdf8';
+      ctx.shadowBlur = 12;
+      ctx.strokeStyle = '#e0f2fe';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(playX, 0);
+      ctx.lineTo(playX, H);
+      ctx.stroke();
+
+      ctx.fillStyle = '#38bdf8';
+      ctx.beginPath();
+      ctx.moveTo(playX - 6, 0);
+      ctx.lineTo(playX + 6, 0);
+      ctx.lineTo(playX, 10);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+}

@@ -1,10 +1,28 @@
 use anyhow::Result;
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
+use serde::Deserialize;
 use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Offline GM SoundFont2 (.sf2) synthesizer wrapper for high-realism instrument resynthesis
+use crate::audio_decode::write_stereo_wav;
+use crate::cache::{DrumEvent, NoteEvent};
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SynthRenderSong {
+    pub duration: f32,
+    pub piano: Vec<NoteEvent>,
+    pub guitar: Vec<NoteEvent>,
+    pub bass: Vec<NoteEvent>,
+    pub vocals: Vec<NoteEvent>,
+    pub strings: Vec<NoteEvent>,
+    pub brass: Vec<NoteEvent>,
+    pub woodwind: Vec<NoteEvent>,
+    pub synth: Vec<NoteEvent>,
+    pub drums: Vec<DrumEvent>,
+}
+
+/// Offline GM SoundFont2 (.sf2) synthesizer wrapper for high-realism 9-instrument rendering
 pub struct OfflineSf2Synth {
     synth: Synthesizer,
 }
@@ -18,24 +36,87 @@ impl OfflineSf2Synth {
         Ok(Self { synth })
     }
 
-    /// Channel GM program mapping: 0=Acoustic Grand Piano, 30=Distortion Guitar, 33=Electric Bass, 48=Strings, 81=Synth Saw Lead
-    pub fn setup_default_band(&mut self) {
-        self.synth.process_midi_message(0, 0xC0, 0, 0);
-        self.synth.process_midi_message(1, 0xC0, 30, 0);
-        self.synth.process_midi_message(2, 0xC0, 33, 0);
-        self.synth.process_midi_message(3, 0xC0, 48, 0);
-        self.synth.process_midi_message(4, 0xC0, 81, 0);
+    /// 9-instrument General MIDI program mapping:
+    /// Ch 0: Acoustic Grand Piano (0)
+    /// Ch 1: Overdriven Guitar (29)
+    /// Ch 2: Electric Bass Finger (33)
+    /// Ch 3: Choir Aahs / Vocals (52)
+    /// Ch 4: String Ensemble 1 (48)
+    /// Ch 5: Brass Section (61)
+    /// Ch 6: Flute / Woodwind (73)
+    /// Ch 7: Synth Saw Lead (81)
+    /// Ch 9: GM Percussion (standard channel 10)
+    pub fn setup_9_instrument_band(&mut self) {
+        let programs = [
+            (0, 0),
+            (1, 29),
+            (2, 33),
+            (3, 52),
+            (4, 48),
+            (5, 61),
+            (6, 73),
+            (7, 81),
+        ];
+        for (ch, prog) in programs {
+            self.synth.process_midi_message(ch, 0xC0, prog, 0);
+        }
     }
 
-    pub fn note_on(&mut self, channel: i32, midi: i32, velocity: i32) {
-        self.synth.note_on(channel, midi, velocity);
-    }
+    pub fn render_song_to_wav(&mut self, song: &SynthRenderSong, out_wav: &Path) -> Result<()> {
+        let sr = 44100usize;
+        let total_samples = (((song.duration + 1.5).clamp(2.0, 900.0)) * sr as f32) as usize;
+        let mut events: Vec<(usize, bool, i32, i32, i32)> = Vec::new();
 
-    pub fn note_off(&mut self, channel: i32, midi: i32) {
-        self.synth.note_off(channel, midi);
-    }
+        let mut push_track = |ch: i32, notes: &[NoteEvent]| {
+            for n in notes {
+                let on_s = (n.time.max(0.0) * sr as f32) as usize;
+                let off_s = ((n.time + n.duration.max(0.05)) * sr as f32) as usize;
+                let vel = ((n.velocity * 127.0).round() as i32).clamp(18, 127);
+                events.push((on_s, true, ch, n.midi as i32, vel));
+                events.push((off_s, false, ch, n.midi as i32, 0));
+            }
+        };
 
-    pub fn render_block(&mut self, left: &mut [f32], right: &mut [f32]) {
-        self.synth.render(left, right);
+        push_track(0, &song.piano);
+        push_track(1, &song.guitar);
+        push_track(2, &song.bass);
+        push_track(3, &song.vocals);
+        push_track(4, &song.strings);
+        push_track(5, &song.brass);
+        push_track(6, &song.woodwind);
+        push_track(7, &song.synth);
+
+        for d in &song.drums {
+            let on_s = (d.time.max(0.0) * sr as f32) as usize;
+            let off_s = ((d.time + d.duration.max(0.08)) * sr as f32) as usize;
+            let vel = ((d.velocity * 127.0).round() as i32).clamp(24, 127);
+            events.push((on_s, true, 9, d.midi as i32, vel));
+            events.push((off_s, false, 9, d.midi as i32, 0));
+        }
+
+        events.sort_by_key(|e| (e.0, !e.1));
+
+        let mut left = vec![0.0f32; total_samples];
+        let mut right = vec![0.0f32; total_samples];
+        let block = 512usize;
+        let mut ev_idx = 0usize;
+        let mut pos = 0usize;
+
+        while pos < total_samples {
+            let end = (pos + block).min(total_samples);
+            while ev_idx < events.len() && events[ev_idx].0 <= pos {
+                let (_, is_on, ch, midi, vel) = events[ev_idx];
+                if is_on {
+                    self.synth.note_on(ch, midi, vel);
+                } else {
+                    self.synth.note_off(ch, midi);
+                }
+                ev_idx += 1;
+            }
+            self.synth.render(&mut left[pos..end], &mut right[pos..end]);
+            pos = end;
+        }
+
+        write_stereo_wav(out_wav, &left, &right, sr as u32)
     }
 }
