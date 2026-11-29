@@ -1896,12 +1896,43 @@
         || (window.__TAURI__.path && window.__TAURI__.path.BaseDirectory);
       const hasModel = await window.__TAURI__.fs.exists('htdemucs_6s.onnx', { baseDir: BaseDir.AppCache });
       if (!hasModel) {
-        analyzeDesc.textContent = '首次运行：正在从内置包释放 6 轨 AI 模型到手机缓存...';
+        analyzeDesc.textContent = '首次运行：正在流式释放内置 6 轨 AI 模型...';
         const resp = await fetch('/models/htdemucs_6s.onnx');
         if (!resp.ok) throw new Error('内置模型读取失败: HTTP ' + resp.status);
-        const modelBytes = new Uint8Array(await resp.arrayBuffer());
-        await window.__TAURI__.fs.writeFile('htdemucs_6s.onnx', modelBytes, { baseDir: BaseDir.AppCache });
+        const totalBytes = Number(resp.headers.get('content-length') || 0);
+        const reader = resp.body.getReader();
+        const CHUNK_LIMIT = 2 * 1024 * 1024;
+        let pending = [], pendingLen = 0, written = 0, firstChunk = true;
+
+        const flushPending = async () => {
+          if (pendingLen === 0) return;
+          const merged = new Uint8Array(pendingLen);
+          let off = 0;
+          for (const arr of pending) { merged.set(arr, off); off += arr.length; }
+          await window.__TAURI__.fs.writeFile('htdemucs_6s.onnx', merged, {
+            baseDir: BaseDir.AppCache,
+            append: !firstChunk
+          });
+          firstChunk = false;
+          written += pendingLen;
+          pending = [];
+          pendingLen = 0;
+          analyzeDesc.textContent = `首次运行：正在释放 AI 模型 (${(written / 1048576).toFixed(1)} MB)...`;
+          if (totalBytes > 0) {
+            analyzeBar.style.width = `${Math.min(95, Math.round((written / totalBytes) * 100))}%`;
+          }
+        };
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          pending.push(value);
+          pendingLen += value.byteLength;
+          if (pendingLen >= CHUNK_LIMIT) await flushPending();
+        }
+        await flushPending();
       }
+      
       const res = await window.__TAURI__.core.invoke('analyze_media_file', { filePath: targetPath });
         
         state.playing = false;
