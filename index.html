@@ -1893,15 +1893,17 @@
           targetPath = '__APPCACHE__/import_tmp.media';
         }
         const res = await window.__TAURI__.core.invoke('analyze_media_file', { filePath: targetPath });
-        const { BaseDirectory } = window.__TAURI__.path;
-        const hasModel = await window.__TAURI__.fs.exists('htdemucs_6s.onnx', { baseDir: BaseDirectory.AppCache });
+        const BaseDir = (window.__TAURI__.fs && window.__TAURI__.fs.BaseDirectory)
+          || (window.__TAURI__.path && window.__TAURI__.path.BaseDirectory);
+        const hasModel = await window.__TAURI__.fs.exists('htdemucs_6s.onnx', { baseDir: BaseDir.AppCache });
         if (!hasModel) {
-          analyzeDesc.textContent = '首次运行：正在释放内置 6 轨 AI 模型到手机缓存...';
-          await window.__TAURI__.fs.copyFile('htdemucs_6s.onnx', 'htdemucs_6s.onnx', {
-            fromPathBaseDir: BaseDirectory.Resource,
-            toPathBaseDir: BaseDirectory.AppCache
-          });
+          analyzeDesc.textContent = '首次运行：正在从内置包释放 6 轨 AI 模型到手机缓存...';
+          const resp = await fetch('/models/htdemucs_6s.onnx');
+          if (!resp.ok) throw new Error('内置模型读取失败: HTTP ' + resp.status);
+          const modelBytes = new Uint8Array(await resp.arrayBuffer());
+          await window.__TAURI__.fs.writeFile('htdemucs_6s.onnx', modelBytes, { baseDir: BaseDir.AppCache });
         }
+        
         state.playing = false;
         stopExternalAudio();
         state.duration = res.duration;
