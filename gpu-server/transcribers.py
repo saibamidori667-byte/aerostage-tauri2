@@ -1,0 +1,992 @@
+"""
+AeroStage 3D GPU Server — Stage 2 Specialized Per-Instrument High-Precision Transcribers
+========================================================================================
+Each instrument stem uses its best-in-class model in strict serial GPU relay (peak VRAM < 5 GB):
+- Piano:  ByteDance `piano_transcription_inference` (CUDA FP16) -> Basic Pitch -> FFT
+- Guitar / Bass / Vocals / Other: YourMT3+ (CUDA FP16) -> Spotify Basic Pitch ONNX -> FFT
+- Drums:  Optional DrumSep sub-stem detector -> Multi-Band SFM Adaptive Detector (52–116 dynamic vel)
+Every GPU model is deleted and VRAM purged via `release_gpu_memory()` before loading the next stage.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import numpy as np
+from scipy import ndimage, signal
+
+from dsp_utils import (
+    USE_FP16,
+    compute_rms,
+    prepare_gated_normalized_stem,
+    release_gpu_memory,
+    write_stereo_wav,
+)
+from separators import ENABLE_DRUMSEP, separate_drum_sub_stems
+
+logger = logging.getLogger("aerostage-gpu-server.transcribers")
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BP_ONNX = REPO_ROOT / "src-tauri" / "resources" / "models" / "basic_pitch_nmp.onnx"
+
+
+def _resolve_bp_onnx() -> Path:
+    env_p = os.environ.get("AEROSTAGE_BASIC_PITCH_ONNX", "").strip()
+    if env_p and Path(env_p).is_file():
+        return Path(env_p)
+    for cand in (
+        DEFAULT_BP_ONNX,
+        Path(__file__).resolve().parent / "basic_pitch_nmp.onnx",
+        Path(__file__).resolve().parent.parent / "models" / "basic_pitch_nmp.onnx",
+    ):
+        if cand.is_file():
+            return cand
+    return DEFAULT_BP_ONNX
+
+
+BP_ONNX_PATH = _resolve_bp_onnx()
+
+TRANSCRIBER_PREF = os.environ.get("AEROSTAGE_TRANSCRIBER", "auto").strip().lower()
+YOURMT3_DIR = os.environ.get("AEROSTAGE_YOURMT3_DIR", "").strip()
+YOURMT3_CKPT = os.environ.get("AEROSTAGE_YOURMT3_CKPT", "").strip()
+PIANO_CKPT = os.environ.get("AEROSTAGE_PIANO_CKPT", "").strip() or None
+
+
+def _has_module(name: str) -> bool:
+    try:
+        __import__(name)
+        return True
+    except Exception:
+        return False
+
+
+def _has_yourmt3() -> bool:
+    if YOURMT3_DIR and Path(YOURMT3_DIR).is_dir():
+        return True
+    return _has_module("yourmt3")
+
+
+def get_transcriber_capabilities() -> Dict[str, Any]:
+    has_bytedance = _has_module("piano_transcription_inference")
+    has_yourmt3 = _has_yourmt3()
+    has_bp_onnx = BP_ONNX_PATH.is_file() and _has_module("onnxruntime")
+    has_bp_pkg = _has_module("basic_pitch")
+
+    piano_model = (
+        "ByteDance Piano (CUDA FP16)"
+        if (has_bytedance and TRANSCRIBER_PREF in ("auto", "piano_transcription"))
+        else ("Basic Pitch ONNX" if has_bp_onnx else ("Basic Pitch" if has_bp_pkg else "High-Res FFT"))
+    )
+    if has_yourmt3 and TRANSCRIBER_PREF in ("auto", "yourmt3"):
+        melodic_model = "YourMT3+ (CUDA FP16)"
+    elif has_bp_onnx:
+        melodic_model = "Basic Pitch ONNX (回退)"
+    elif has_bp_pkg:
+        melodic_model = "Basic Pitch (回退)"
+    else:
+        melodic_model = "High-Res FFT (兜底)"
+
+    drums_model = (
+        "DrumSep + Adaptive Peak"
+        if (ENABLE_DRUMSEP and _has_module("audio_separator"))
+        else "SFM Multi-Band Adaptive"
+    )
+
+    if has_bytedance and has_yourmt3:
+        tier = "SOTA"
+    elif has_bytedance or has_yourmt3 or has_bp_onnx or has_bp_pkg:
+        tier = "hybrid"
+    else:
+        tier = "fallback"
+
+    summary = f"Piano:{piano_model.split(' ')[0]} | Melodic:{melodic_model.split(' ')[0]} | Drums:{drums_model.split(' ')[0]}"
+    return {
+        "transcriber_model": summary,
+        "transcriber_tier": tier,
+        "transcriber_models": {
+            "piano": piano_model,
+            "melodic": melodic_model,
+            "drums": drums_model,
+        },
+        "has_bytedance_piano": has_bytedance,
+        "has_yourmt3": has_yourmt3,
+        "has_basic_pitch": has_bp_onnx or has_bp_pkg,
+    }
+
+
+# =============================================================================
+# 1. DEDICATED PIANO: BYTEDANCE PIANO TRANSCRIPTION (CUDA FP16)
+# =============================================================================
+def transcribe_piano_bytedance(mono_44100: np.ndarray) -> Optional[List[Dict[str, Any]]]:
+    """
+    Runs ByteDance `piano_transcription_inference` (Kong et al., 2021) under CUDA FP16
+    with pedal/velocity modeling, then immediately deletes model & purges CUDA VRAM.
+    """
+    if TRANSCRIBER_PREF not in ("auto", "piano_transcription"):
+        return None
+    try:
+        import torch
+        from piano_transcription_inference import PianoTranscription, sample_rate as pt_sr
+    except Exception:
+        return None
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    use_amp = device == "cuda" and USE_FP16
+    transcriptor = None
+    try:
+        audio_16k = signal.resample_poly(mono_44100, int(pt_sr), 44100).astype(np.float32)
+        transcriptor = PianoTranscription(device=device, checkpoint_path=PIANO_CKPT)
+        with torch.inference_mode():
+            if use_amp:
+                try:
+                    with torch.amp.autocast("cuda", dtype=torch.float16):
+                        res = transcriptor.transcribe(audio_16k, midi_path=None)
+                except Exception as amp_exc:
+                    # Some torchlibrosa STFT ops require FP32 on older wheels; retry safely in FP32
+                    logger.info("ByteDance Piano FP16 autocast 回退 FP32 安全运行: %s", amp_exc)
+                    res = transcriptor.transcribe(audio_16k, midi_path=None)
+            else:
+                res = transcriptor.transcribe(audio_16k, midi_path=None)
+
+        notes: List[Dict[str, Any]] = []
+        for ev in res.get("est_note_events", []):
+            midi = int(ev["midi_note"])
+            if 28 <= midi <= 103:
+                t0 = float(ev["onset_time"])
+                dur = max(0.085, min(8.0, float(ev["offset_time"]) - t0))
+                vel = max(0.24, min(0.98, float(ev["velocity"]) / 127.0))
+                notes.append(
+                    {
+                        "midi": midi,
+                        "time": round(t0, 4),
+                        "duration": round(dur, 4),
+                        "velocity": round(vel, 4),
+                    }
+                )
+        notes.sort(key=lambda n: n["time"])
+        return notes
+    except Exception as exc:
+        logger.warning("ByteDance piano_transcription_inference 执行失败，自动回退: %s", exc)
+        return None
+    finally:
+        if transcriptor is not None:
+            del transcriptor
+        release_gpu_memory()
+
+
+# =============================================================================
+# 2. DEDICATED MELODIC (GUITAR/BASS/VOCALS/OTHER): YOURMT3+ (CUDA FP16)
+# =============================================================================
+class YourMT3Session:
+    """
+    Adapter for YourMT3+ (https://github.com/mimbres/YourMT3) running in CUDA FP16.
+    Supports either:
+      - An installed `yourmt3` package exposing `transcribe_audio(path)` / `YourMT3Wrapper`
+      - A local clone pointed to by `AEROSTAGE_YOURMT3_DIR` (+ optional `AEROSTAGE_YOURMT3_CKPT`)
+    Gracefully raises ImportError/RuntimeError if unavailable so Basic Pitch fallback runs seamlessly.
+    """
+
+    def __init__(self) -> None:
+        import torch
+
+        if YOURMT3_DIR and Path(YOURMT3_DIR).is_dir():
+            for p in (YOURMT3_DIR, str(Path(YOURMT3_DIR) / "amt" / "src")):
+                if p not in sys.path and Path(p).is_dir():
+                    sys.path.insert(0, p)
+
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.use_amp = self.device == "cuda" and USE_FP16
+        self._mode = ""
+        self._model: Any = None
+        self._transcribe_fn: Any = None
+
+        # Path A: official YourMT3 repo (`amt/src/model_helper.py` + `infer.py`)
+        try:
+            from model_helper import load_model_checkpoint  # type: ignore
+            import infer as ymt3_infer  # type: ignore
+
+            ckpt_args = YOURMT3_CKPT.split() if YOURMT3_CKPT else [
+                "mc13_256_g4_all_v7_mt3f_sqr_rms_moe_wf4_n8k2_silu_rope_rp_b36_nops@last.ckpt",
+                "-p",
+                "2024",
+                "-tk",
+                "mc13_full_plus_256",
+                "-dec",
+                "multi-t5",
+                "-nl",
+                "26",
+                "-eh",
+                "16",
+                "-bd",
+                "1",
+                "-pr",
+                "bf16-mixed" if self.use_amp else "32",
+            ]
+            self._model = load_model_checkpoint(args=ckpt_args, device=self.device)
+            self._transcribe_fn = ymt3_infer.transcribe
+            self._mode = "repo"
+            return
+        except Exception:
+            pass
+
+        # Path B: pip-packaged `yourmt3` wrapper if installed
+        import yourmt3  # type: ignore
+
+        if hasattr(yourmt3, "YourMT3"):
+            self._model = yourmt3.YourMT3(
+                checkpoint=YOURMT3_CKPT or None,
+                device=self.device,
+                fp16=self.use_amp,
+            )
+            self._mode = "pkg"
+            return
+        raise RuntimeError("未检测到可用的 YourMT3+ 推理入口或权重")
+
+    def transcribe_stem(
+        self,
+        mono_44100: np.ndarray,
+        min_midi: int,
+        max_midi: int,
+        max_polyphony: int,
+        work_dir: Path,
+        tag: str,
+    ) -> List[Dict[str, Any]]:
+        import torch
+
+        tmp_wav = work_dir / f"ymt3_{tag}.wav"
+        stereo = np.stack([mono_44100, mono_44100], axis=0)
+        write_stereo_wav(tmp_wav, stereo, 44100)
+        try:
+            with torch.inference_mode():
+                if self._mode == "repo":
+                    audio_info = {
+                        "filepath": str(tmp_wav),
+                        "track_name": tag,
+                        "sample_rate": 44100,
+                        "duration": float(mono_44100.size) / 44100.0,
+                    }
+                    if self.use_amp:
+                        with torch.amp.autocast("cuda", dtype=torch.float16):
+                            midi_path = self._transcribe_fn(self._model, audio_info)
+                    else:
+                        midi_path = self._transcribe_fn(self._model, audio_info)
+                    notes = _read_midi_file_notes(Path(midi_path), min_midi, max_midi)
+                else:
+                    raw = self._model.transcribe(str(tmp_wav))
+                    notes = [
+                        {
+                            "midi": int(n["midi"]),
+                            "time": round(float(n["time"]), 4),
+                            "duration": round(max(0.085, min(6.0, float(n["duration"]))), 4),
+                            "velocity": round(max(0.28, min(0.96, float(n.get("velocity", 0.78)))), 4),
+                        }
+                        for n in raw
+                        if min_midi <= int(n["midi"]) <= max_midi
+                    ]
+        finally:
+            tmp_wav.unlink(missing_ok=True)
+
+        return _enforce_polyphony(notes, max_polyphony)
+
+    def close(self) -> None:
+        self._model = None
+        self._transcribe_fn = None
+        release_gpu_memory()
+
+
+def _read_midi_file_notes(midi_path: Path, min_midi: int, max_midi: int) -> List[Dict[str, Any]]:
+    """Parses a MIDI file produced by YourMT3+ / external transcribers into NoteEvent dicts."""
+    if not midi_path.is_file():
+        return []
+    try:
+        import pretty_midi  # type: ignore
+
+        pm = pretty_midi.PrettyMIDI(str(midi_path))
+        notes: List[Dict[str, Any]] = []
+        for inst in pm.instruments:
+            if inst.is_drum:
+                continue
+            for n in inst.notes:
+                if min_midi <= n.pitch <= max_midi:
+                    dur = max(0.085, min(6.0, float(n.end - n.start)))
+                    notes.append(
+                        {
+                            "midi": int(n.pitch),
+                            "time": round(float(n.start), 4),
+                            "duration": round(dur, 4),
+                            "velocity": round(max(0.28, min(0.96, float(n.velocity) / 127.0)), 4),
+                        }
+                    )
+        notes.sort(key=lambda x: x["time"])
+        return notes
+    except Exception:
+        return []
+
+
+def _enforce_polyphony(notes: List[Dict[str, Any]], max_polyphony: int) -> List[Dict[str, Any]]:
+    notes.sort(key=lambda n: (n["time"], -n["velocity"]))
+    filtered: List[Dict[str, Any]] = []
+    for n in notes:
+        t0 = n["time"]
+        concurrent = sum(
+            1
+            for prev in filtered
+            if prev["time"] + prev["duration"] > t0 + 0.02 and prev["time"] <= t0 + 0.02
+        )
+        if concurrent < max_polyphony:
+            filtered.append(n)
+    return filtered
+
+
+# =============================================================================
+# 3. BASIC PITCH ONNX (HYSTERESIS DECODER) + HIGH-RES FFT FALLBACK
+# =============================================================================
+def decode_basic_pitch_posteriorgrams(
+    note_frames: np.ndarray,
+    onset_frames: np.ndarray,
+    frame_sec: float,
+    min_midi: int,
+    max_midi: int,
+    onset_thresh: float,
+    frame_thresh: float,
+    max_polyphony: int,
+) -> List[Dict[str, Any]]:
+    n_frames = note_frames.shape[0]
+    if n_frames < 4:
+        return []
+
+    p_min = max(0, min(87, min_midi - 21))
+    p_max = max(0, min(87, max_midi - 21))
+    min_note_frames = 8
+    energy_tol = 6
+    sustain_thresh = max(0.16, frame_thresh * 0.72)
+
+    used = np.zeros((n_frames, 88), dtype=bool)
+    notes: List[Dict[str, Any]] = []
+
+    for p in range(p_min, p_max + 1):
+        t = 1
+        while t + 1 < n_frames:
+            ov = float(onset_frames[t, p])
+            if (
+                ov < onset_thresh
+                or ov < float(onset_frames[t - 1, p])
+                or ov < float(onset_frames[t + 1, p])
+                or used[t, p]
+            ):
+                t += 1
+                continue
+            end = t + 1
+            misses = 0
+            peak_vel = max(ov, float(note_frames[t, p]))
+            re_thresh = min(0.90, onset_thresh * 1.25)
+            while end < n_frames:
+                if (
+                    end > t + 7
+                    and float(onset_frames[end, p]) >= re_thresh
+                    and float(onset_frames[end, p]) >= float(onset_frames[end - 1, p])
+                    and float(note_frames[end - 1, p]) < sustain_thresh * 1.15
+                ):
+                    break
+                nv = float(note_frames[end, p])
+                if nv >= sustain_thresh:
+                    if nv > peak_vel:
+                        peak_vel = nv
+                    misses = 0
+                else:
+                    misses += 1
+                    if misses > energy_tol:
+                        break
+                end += 1
+            clean_end = max(t + 1, end - misses)
+            if clean_end - t >= min_note_frames:
+                used[t:clean_end, p] = True
+                notes.append(
+                    {
+                        "midi": int(p + 21),
+                        "time": round(float(t * frame_sec), 4),
+                        "duration": round(min(6.0, float((clean_end - t) * frame_sec)), 4),
+                        "velocity": round(max(0.32, min(0.96, peak_vel)), 4),
+                    }
+                )
+            t = max(t + 1, clean_end)
+
+    legato_thresh = min(0.82, frame_thresh + 0.09)
+    for p in range(p_min, p_max + 1):
+        t = 0
+        while t < n_frames:
+            if used[t, p] or float(note_frames[t, p]) < legato_thresh:
+                t += 1
+                continue
+            end = t + 1
+            misses = 0
+            peak_vel = float(note_frames[t, p])
+            while end < n_frames and not used[end, p]:
+                nv = float(note_frames[end, p])
+                if nv >= sustain_thresh:
+                    if nv > peak_vel:
+                        peak_vel = nv
+                    misses = 0
+                else:
+                    misses += 1
+                    if misses > energy_tol:
+                        break
+                end += 1
+            clean_end = max(t + 1, end - misses)
+            if clean_end - t >= min_note_frames + 3:
+                notes.append(
+                    {
+                        "midi": int(p + 21),
+                        "time": round(float(t * frame_sec), 4),
+                        "duration": round(min(6.0, float((clean_end - t) * frame_sec)), 4),
+                        "velocity": round(max(0.30, min(0.94, peak_vel * 0.92)), 4),
+                    }
+                )
+            t = max(t + 1, clean_end)
+
+    return _enforce_polyphony(notes, max_polyphony)
+
+
+class BasicPitchOnnxTranscriber:
+    """Runs Spotify Basic Pitch 225KB ONNX directly via ONNX Runtime (CUDA or CPU)."""
+
+    def __init__(self, model_path: Path):
+        import onnxruntime as ort
+
+        avail = set(ort.get_available_providers())
+        providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider") if p in avail]
+        self.session = ort.InferenceSession(str(model_path), providers=providers or ["CPUExecutionProvider"])
+        self.input_name = self.session.get_inputs()[0].name
+        outputs = self.session.get_outputs()
+        idx_88 = [
+            (i, o.name)
+            for i, o in enumerate(outputs)
+            if o.name.endswith(":1") or o.name.endswith(":2") or (len(o.shape) == 3 and o.shape[-1] == 88)
+        ]
+        self.note_idx = next((i for i, n in idx_88 if n.endswith(":1") or "note" in n), 1)
+        self.onset_idx = next((i for i, n in idx_88 if n.endswith(":2") or "onset" in n), 0)
+
+    def transcribe(
+        self,
+        mono_44100: np.ndarray,
+        min_midi: int,
+        max_midi: int,
+        onset_thresh: float,
+        frame_thresh: float,
+        max_polyphony: int,
+    ) -> List[Dict[str, Any]]:
+        if mono_44100.size < 4096:
+            return []
+        audio_22k = signal.resample_poly(mono_44100, 1, 2).astype(np.float32)
+
+        win_samples = 43844
+        hop_frames = 172
+        overlap_frames = 30
+        half_ov = overlap_frames // 2
+        fft_hop = 256
+        hop_samples = win_samples - overlap_frames * fft_hop
+        pad_front = half_ov * fft_hop
+
+        padded = np.pad(audio_22k, (pad_front, win_samples))
+        starts = list(range(0, audio_22k.size + pad_front, hop_samples)) or [0]
+
+        note_chunks: List[np.ndarray] = []
+        onset_chunks: List[np.ndarray] = []
+        swapped: Optional[bool] = None
+
+        for b0 in range(0, len(starts), 24):
+            batch_starts = starts[b0 : b0 + 24]
+            batch = np.zeros((len(batch_starts), win_samples, 1), dtype=np.float32)
+            for bi, st in enumerate(batch_starts):
+                seg = padded[st : st + win_samples]
+                batch[bi, : seg.size, 0] = seg
+            outs = self.session.run(None, {self.input_name: batch})
+            raw_a = outs[self.note_idx]
+            raw_b = outs[self.onset_idx]
+            if swapped is None:
+                swapped = float(np.sum(raw_b)) > float(np.sum(raw_a)) * 1.15
+            nf, of = (raw_b, raw_a) if swapped else (raw_a, raw_b)
+            note_chunks.append(nf[:, half_ov : hop_frames - half_ov, :].reshape(-1, 88))
+            onset_chunks.append(of[:, half_ov : hop_frames - half_ov, :].reshape(-1, 88))
+
+        all_notes = np.concatenate(note_chunks, axis=0)
+        all_onsets = np.concatenate(onset_chunks, axis=0)
+        max_valid = min(all_notes.shape[0], int(math.ceil(audio_22k.size / fft_hop)))
+        return decode_basic_pitch_posteriorgrams(
+            all_notes[:max_valid],
+            all_onsets[:max_valid],
+            fft_hop / 22050.0,
+            min_midi,
+            max_midi,
+            onset_thresh,
+            frame_thresh,
+            max_polyphony,
+        )
+
+
+def transcribe_fft_fallback(
+    mono_44100: np.ndarray,
+    min_midi: int,
+    max_midi: int,
+    max_polyphony: int,
+) -> List[Dict[str, Any]]:
+    if mono_44100.size < 8192:
+        return []
+    sr = 44100.0
+    f, times, z = signal.stft(mono_44100, fs=sr, window="hann", nperseg=8192, noverlap=6144)
+    mags = np.abs(z)
+    min_hz = 440.0 * (2.0 ** ((min_midi - 69.5) / 12.0))
+    max_hz = 440.0 * (2.0 ** ((max_midi - 68.5) / 12.0))
+    valid_bins = np.where((f >= max(32.0, min_hz)) & (f <= min(4200.0, max_hz)))[0]
+    if valid_bins.size == 0:
+        return []
+
+    active: Dict[int, List[float]] = {}
+    notes: List[Dict[str, Any]] = []
+    for fi, t in enumerate(times):
+        col = mags[:, fi]
+        sub = col[valid_bins]
+        thresh = max(float(np.mean(sub)) * 3.8, 0.012)
+        cands: Dict[int, float] = {}
+        for b in valid_bins:
+            if 1 <= b < col.size - 1 and col[b] > thresh and col[b] >= col[b - 1] and col[b] >= col[b + 1]:
+                m = int(round(69.0 + 12.0 * math.log2(f[b] / 440.0)))
+                if min_midi <= m <= max_midi and col[b] > cands.get(m, 0.0):
+                    cands[m] = float(col[b])
+        top = sorted(cands.items(), key=lambda x: -x[1])[:max_polyphony]
+        frame_set = set()
+        for m, v in top:
+            frame_set.add(m)
+            vel = max(0.32, min(0.95, v / (thresh * 2.8)))
+            if m in active:
+                active[m][1] = max(active[m][1], vel)
+                active[m][2] = 0.0
+            else:
+                active[m] = [float(t), vel, 0.0]
+        for m in list(active.keys()):
+            if m not in frame_set:
+                active[m][2] += 1.0
+                if active[m][2] > 1.0:
+                    dur = float(t) - active[m][0]
+                    if dur >= 0.09:
+                        notes.append(
+                            {
+                                "midi": m,
+                                "time": round(active[m][0], 4),
+                                "duration": round(min(4.0, dur), 4),
+                                "velocity": round(active[m][1], 4),
+                            }
+                        )
+                    del active[m]
+    notes.sort(key=lambda n: n["time"])
+    return notes
+
+
+# =============================================================================
+# 4. DRUMS: OPTIONAL DRUMSEP SUB-STEM DETECTOR & SFM MULTI-BAND DETECTOR
+# =============================================================================
+def _finalize_drum_hits(raw_hits: List[Dict[str, Any]], track_dur: float) -> List[Dict[str, Any]]:
+    """Shared anti-spam concurrency cap (30ms <= 3) + density ceiling + 10%–95% quantile -> MIDI 52–116."""
+    if not raw_hits:
+        return []
+
+    raw_hits.sort(key=lambda h: -h["prio"])
+    kept: List[Dict[str, Any]] = []
+    for h in raw_hits:
+        if sum(1 for o in kept if abs(o["time"] - h["time"]) <= 0.030) < 3:
+            kept.append(h)
+
+    max_hits = max(12, int(math.ceil(max(1.0, track_dur) * 5.8)))
+    if len(kept) > max_hits:
+        core = [h for h in kept if h["core"]]
+        sec = sorted([h for h in kept if not h["core"]], key=lambda x: -x["prio"])
+        kept = core + sec[: max(0, max_hits - len(core))]
+
+    strengths = np.array([h["strength"] for h in kept], dtype=np.float32)
+    q10 = float(np.percentile(strengths, 10))
+    q95 = max(q10 + 1e-4, float(np.percentile(strengths, 95)))
+    q995 = max(q95 + 1e-4, float(np.percentile(strengths, 99.5)))
+
+    events: List[Dict[str, Any]] = []
+    for h in kept:
+        s = float(h["strength"])
+        if s <= q95:
+            ratio = max(0.0, min(1.0, (s - q10) / (q95 - q10)))
+            midi_vel = 52.0 + ratio * (116.0 - 52.0)
+        else:
+            ratio = max(0.0, min(1.0, (s - q95) / (q995 - q95)))
+            midi_vel = 116.0 + ratio * (120.0 - 116.0)
+        events.append(
+            {
+                "type": h["type"],
+                "midi": int(h["midi"]),
+                "time": round(float(h["time"]), 4),
+                "duration": round(float(h["duration"]), 4),
+                "velocity": round(max(48.0, min(120.0, midi_vel)) / 127.0, 4),
+            }
+        )
+    events.sort(key=lambda e: e["time"])
+    return events
+
+
+def extract_drums_from_sub_stems(sub_stems: Dict[str, np.ndarray], sr: int = 44100) -> List[Dict[str, Any]]:
+    """High-precision per-piece onset detector when DrumSep has isolated individual drum kit stems."""
+    piece_cfg = {
+        "kick": (36, 0.18, 0.145, 1.95, True, 1.32),
+        "snare": (38, 0.16, 0.155, 2.05, True, 1.25),
+        "hihat": (42, 0.10, 0.105, 1.85, False, 1.02),
+        "tom_low": (43, 0.20, 0.210, 2.15, False, 0.92),
+        "ride": (51, 0.22, 0.210, 2.15, False, 0.88),
+        "crash": (49, 0.34, 0.750, 2.40, False, 1.05),
+    }
+    fft_size, hop = 2048, 512
+    frame_sec = hop / float(sr)
+    raw_hits: List[Dict[str, Any]] = []
+    max_dur = 1.0
+
+    for piece, mono in sub_stems.items():
+        if piece not in piece_cfg or mono.size < fft_size or compute_rms(mono) < 3e-4:
+            continue
+        max_dur = max(max_dur, mono.size / float(sr))
+        midi, dur, cd, k_std, is_core, prio_w = piece_cfg[piece]
+        _, _, z = signal.stft(mono, fs=sr, window="hann", nperseg=fft_size, noverlap=fft_size - hop, boundary=None)
+        mags = np.abs(z) * (fft_size / 2.0)
+        flux = np.sum(np.maximum(0.0, np.diff(mags, axis=1, prepend=mags[:, :1])), axis=0)
+        flux[0] = 0.0
+        pos = flux[flux > 0.0]
+        if pos.size < 4:
+            continue
+        p75 = float(np.percentile(pos, 75))
+        p95 = max(1e-3, float(np.percentile(pos, 95)))
+        gf = max(p75 * 1.50, p95 * 0.30, 4.0)
+        mean = ndimage.uniform_filter1d(flux.astype(np.float64), size=71, mode="nearest")
+        mean_sq = ndimage.uniform_filter1d(flux.astype(np.float64) ** 2, size=71, mode="nearest")
+        std = np.sqrt(np.maximum(0.0, mean_sq - mean * mean))
+        th_arr = np.maximum(mean + k_std * std, gf)
+
+        last_t = -10.0
+        for fi in range(1, flux.size - 1):
+            v = float(flux[fi])
+            t = fi * frame_sec
+            if v > float(th_arr[fi]) and v >= float(flux[fi - 1]) and v >= float(flux[fi + 1]) and (t - last_t) >= cd:
+                raw_hits.append(
+                    {
+                        "type": piece,
+                        "midi": midi,
+                        "time": t,
+                        "duration": dur,
+                        "strength": v / p95,
+                        "prio": (v / float(th_arr[fi])) * prio_w,
+                        "core": is_core,
+                    }
+                )
+                last_t = t
+
+    return _finalize_drum_hits(raw_hits, max_dur)
+
+
+def _spectral_flatness_band(mags: np.ndarray, b_lo: int, b_hi: int) -> np.ndarray:
+    sub = (mags[b_lo : b_hi + 1, :].astype(np.float64) ** 2) + 1e-12
+    arith = np.mean(sub, axis=0)
+    geom = np.exp(np.mean(np.log(sub), axis=0))
+    return np.clip(np.where(arith > 1e-11, geom / arith, 0.0), 0.0, 1.0).astype(np.float32)
+
+
+def extract_drum_events_sfm(drums_mono: np.ndarray, sr: int = 44100) -> List[Dict[str, Any]]:
+    """Anti-spam SFM-filtered multi-band adaptive drum detector with 52–116 quantile dynamic velocities."""
+    if drums_mono.size < 2048 or compute_rms(drums_mono) < 2e-4:
+        return []
+
+    fft_size, hop = 2048, 512
+    _, _, z = signal.stft(drums_mono, fs=sr, window="hann", nperseg=fft_size, noverlap=fft_size - hop, boundary=None)
+    mags = np.abs(z) * (fft_size / 2.0)
+    num_frames = mags.shape[1]
+    if num_frames < 5:
+        return []
+
+    bin_hz = sr / float(fft_size)
+    half = mags.shape[0]
+    hz_to_bin = lambda hz: max(1, min(half - 1, int(round(hz / bin_hz))))
+
+    kick_lo, kick_hi = hz_to_bin(35.0), hz_to_bin(125.0)
+    ltom_lo, ltom_hi = hz_to_bin(125.0), hz_to_bin(220.0)
+    snare_b_lo, snare_b_hi = hz_to_bin(180.0), hz_to_bin(850.0)
+    htom_lo, htom_hi = hz_to_bin(220.0), hz_to_bin(480.0)
+    crack_lo, crack_hi = hz_to_bin(1800.0), hz_to_bin(5500.0)
+    ride_lo, ride_hi = hz_to_bin(3400.0), hz_to_bin(6500.0)
+    hat_lo, hat_hi = hz_to_bin(6800.0), hz_to_bin(16000.0)
+
+    diff = np.maximum(0.0, np.diff(mags, axis=1, prepend=mags[:, :1]))
+
+    def band_fe(lo: int, hi: int) -> Tuple[np.ndarray, np.ndarray]:
+        return np.sum(diff[lo : hi + 1, :], axis=0), np.sum(mags[lo : hi + 1, :], axis=0)
+
+    kf, ke = band_fe(kick_lo, kick_hi)
+    ltf, lte = band_fe(ltom_lo, ltom_hi)
+    sbf, sbe = band_fe(snare_b_lo, snare_b_hi)
+    htf, hte = band_fe(htom_lo, htom_hi)
+    crf, cre = band_fe(crack_lo, crack_hi)
+    rf, re = band_fe(ride_lo, ride_hi)
+    hf, he = band_fe(hat_lo, hat_hi)
+
+    snare_f = np.where((crf > 2.2) & (sbf > 2.0) & (crf >= sbf * 0.20), sbf * 0.45 + crf * 0.70, 0.0)
+    crash_f = np.where((rf > 6.5) & (hf > 6.5), rf + hf, 0.0)
+
+    flux = np.stack([kf, ltf, snare_f, htf, hf, rf, crash_f], axis=0).astype(np.float32)
+    flux[:, 0] = 0.0
+    band_e = np.stack([ke, lte, sbe + cre, hte, he, re, re + he], axis=0).astype(np.float32)
+
+    sfm_snare = _spectral_flatness_band(mags, crack_lo, crack_hi)
+    sfm_hat = _spectral_flatness_band(mags, hat_lo, hat_hi)
+    sfm_tom = _spectral_flatness_band(mags, ltom_lo, htom_hi)
+
+    min_abs = [4.5, 6.5, 8.0, 6.5, 4.2, 6.5, 20.0]
+    p95_ratios = [0.30, 0.38, 0.42, 0.38, 0.28, 0.38, 0.64]
+    cooldowns = [0.150, 0.220, 0.165, 0.220, 0.115, 0.220, 0.850]
+    std_mult = [2.05, 2.35, 2.40, 2.35, 2.05, 2.35, 2.65]
+
+    p95_flux = np.ones(7, dtype=np.float32)
+    local_th = np.zeros_like(flux)
+    for c in range(7):
+        pos_vals = flux[c][flux[c] > 0.0]
+        if pos_vals.size == 0:
+            local_th[c] = float("inf")
+            continue
+        p75 = float(np.percentile(pos_vals, 75))
+        p95 = max(1e-3, float(np.percentile(pos_vals, 95)))
+        p95_flux[c] = p95
+        gf = max(p75 * 1.55, p95 * p95_ratios[c], min_abs[c])
+        mean = ndimage.uniform_filter1d(flux[c].astype(np.float64), size=71, mode="nearest")
+        mean_sq = ndimage.uniform_filter1d((flux[c].astype(np.float64)) ** 2, size=71, mode="nearest")
+        std = np.sqrt(np.maximum(0.0, mean_sq - mean * mean))
+        local_th[c] = np.maximum(mean + std_mult[c] * std, gf).astype(np.float32)
+
+    frame_sec = hop / float(sr)
+    last_t = [-10.0] * 7
+    raw_hits: List[Dict[str, Any]] = []
+
+    for fi in range(1, num_frames - 1):
+        t = fi * frame_sec
+        kicked = snared = crashed = False
+
+        def is_pk(c: int) -> bool:
+            v = flux[c, fi]
+            return v > 0.0 and v >= flux[c, fi - 1] and v >= flux[c, fi + 1]
+
+        if is_pk(0) and t - last_t[0] >= cooldowns[0]:
+            v, th = float(flux[0, fi]), float(local_th[0, fi])
+            if v > th and (v / (float(band_e[0, fi]) + 1e-4)) >= 0.20:
+                raw_hits.append(
+                    {"type": "kick", "midi": 36, "time": t, "duration": 0.18, "strength": v / p95_flux[0], "prio": (v / th) * 1.32, "core": True}
+                )
+                last_t[0] = t
+                kicked = True
+
+        if is_pk(2) and t - last_t[2] >= cooldowns[2]:
+            v, th = float(flux[2, fi]), float(local_th[2, fi])
+            sfm = float(sfm_snare[fi])
+            if v > th and 0.22 <= sfm <= 0.82 and (v / (float(band_e[2, fi]) + 1e-4)) >= 0.26:
+                raw_hits.append(
+                    {"type": "snare", "midi": 38, "time": t, "duration": 0.16, "strength": v / p95_flux[2], "prio": (v / th) * 1.25, "core": True}
+                )
+                last_t[2] = t
+                snared = True
+
+        if not kicked and is_pk(1) and t - last_t[1] >= cooldowns[1] and t - last_t[0] >= 0.035:
+            v, th = float(flux[1, fi]), float(local_th[1, fi])
+            if v > th and v > float(flux[0, fi]) * 1.15 and float(sfm_tom[fi]) <= 0.46 and (v / (float(band_e[1, fi]) + 1e-4)) >= 0.30:
+                raw_hits.append(
+                    {"type": "tom_low", "midi": 43, "time": t, "duration": 0.20, "strength": v / p95_flux[1], "prio": (v / th) * 0.90, "core": False}
+                )
+                last_t[1] = t
+
+        if not snared and is_pk(3) and t - last_t[3] >= cooldowns[3] and t - last_t[2] >= 0.035:
+            v, th = float(flux[3, fi]), float(local_th[3, fi])
+            if v > th and float(sfm_tom[fi]) <= 0.45 and float(sfm_snare[fi]) < 0.20 and (v / (float(band_e[3, fi]) + 1e-4)) >= 0.30:
+                raw_hits.append(
+                    {"type": "tom_high", "midi": 48, "time": t, "duration": 0.18, "strength": v / p95_flux[3], "prio": (v / th) * 0.88, "core": False}
+                )
+                last_t[3] = t
+
+        if is_pk(6) and t - last_t[6] >= cooldowns[6]:
+            v, th = float(flux[6, fi]), float(local_th[6, fi])
+            if v > th * 1.50 and v > float(p95_flux[6]) * 0.85 and float(sfm_hat[fi]) >= 0.24 and (v / (float(band_e[6, fi]) + 1e-4)) >= 0.32:
+                raw_hits.append(
+                    {"type": "crash", "midi": 49, "time": t, "duration": 0.34, "strength": v / p95_flux[6], "prio": (v / th) * 1.05, "core": False}
+                )
+                last_t[6] = last_t[4] = last_t[5] = t
+                crashed = True
+
+        if not crashed and is_pk(4) and t - last_t[4] >= cooldowns[4]:
+            v, th = float(flux[4, fi]), float(local_th[4, fi])
+            if v > th and float(sfm_hat[fi]) >= 0.18 and (v / (float(band_e[4, fi]) + 1e-4)) >= 0.24:
+                raw_hits.append(
+                    {"type": "hihat", "midi": 42, "time": t, "duration": 0.10, "strength": v / p95_flux[4], "prio": (v / th) * 1.02, "core": False}
+                )
+                last_t[4] = t
+
+        if not crashed and is_pk(5) and t - last_t[5] >= cooldowns[5] and t - last_t[4] >= 0.035:
+            v, th = float(flux[5, fi]), float(local_th[5, fi])
+            if v > th and v > float(flux[4, fi]) * 1.30 and float(sfm_snare[fi]) >= 0.18 and (v / (float(band_e[5, fi]) + 1e-4)) >= 0.25:
+                raw_hits.append(
+                    {"type": "ride", "midi": 51, "time": t, "duration": 0.22, "strength": v / p95_flux[5], "prio": (v / th) * 0.88, "core": False}
+                )
+                last_t[5] = t
+
+    return _finalize_drum_hits(raw_hits, drums_mono.size / float(sr))
+
+
+# =============================================================================
+# 5. STAGE 2 SERIAL RELAY ORCHESTRATOR
+# =============================================================================
+def run_stage2_transcription(
+    mix_rms: float,
+    stems: Dict[str, np.ndarray],
+    work_dir: Path,
+    on_progress: Callable[[float, str], None],
+) -> Tuple[Dict[str, Any], Dict[str, np.ndarray], List[str]]:
+    """
+    Runs Stage 2 strictly serialized on GPU (clearing VRAM after every model):
+      2A: Piano -> ByteDance piano_transcription_inference (CUDA FP16) -> release VRAM
+      2B: Guitar/Bass/Vocals/Other -> YourMT3+ (CUDA FP16) [or Basic Pitch ONNX] -> release VRAM
+      2C: Drums -> Optional DrumSep sub-stem detector [or SFM adaptive detector] -> release VRAM
+    Returns (raw_tracks_dict, gated_raw_monos_for_dedup, used_model_tags).
+    """
+    mono = {k: 0.5 * (v[0] + v[1]) for k, v in stems.items()}
+
+    # Whole-mix relative RMS gate (-26 dB instruments / -22.5 dB vocals) + peak norm + -35 dB noise gate
+    g_piano = prepare_gated_normalized_stem(mono["piano"], mix_rms, -26.0, normalize_peak=True)
+    g_guitar = prepare_gated_normalized_stem(mono["guitar"], mix_rms, -26.0, normalize_peak=True)
+    g_bass = prepare_gated_normalized_stem(mono["bass"], mix_rms, -26.0, normalize_peak=True)
+    g_vocals = prepare_gated_normalized_stem(mono["vocals"], mix_rms, -22.5, normalize_peak=True)
+    g_other = prepare_gated_normalized_stem(mono["other"], mix_rms, -26.0, normalize_peak=True)
+    g_drums = prepare_gated_normalized_stem(mono["drums"], mix_rms, -26.0, normalize_peak=False)
+
+    logger.info(
+        "Stem rel RMS (dB): drums=%.1f%s | bass=%.1f%s | guitar=%.1f%s | piano=%.1f%s | vocals=%.1f%s | other=%.1f%s",
+        g_drums["rel_db"], "(GATED)" if g_drums["is_silent"] else "",
+        g_bass["rel_db"], "(GATED)" if g_bass["is_silent"] else "",
+        g_guitar["rel_db"], "(GATED)" if g_guitar["is_silent"] else "",
+        g_piano["rel_db"], "(GATED)" if g_piano["is_silent"] else "",
+        g_vocals["rel_db"], "(GATED)" if g_vocals["is_silent"] else "",
+        g_other["rel_db"], "(GATED)" if g_other["is_silent"] else "",
+    )
+
+    used_tags: List[str] = []
+
+    # -------------------------------------------------------------------------
+    # Stage 2A: Dedicated ByteDance Piano Transcription (CUDA FP16 -> free VRAM)
+    # -------------------------------------------------------------------------
+    piano_raw: Optional[List[Dict[str, Any]]] = None
+    if g_piano["is_silent"]:
+        piano_raw = []
+    else:
+        on_progress(0.48, "阶段 2A/4 · 钢琴高精转录（ByteDance Piano FP16）...")
+        piano_raw = transcribe_piano_bytedance(g_piano["audio"])
+        if piano_raw is not None:
+            used_tags.append("ByteDance Piano")
+        release_gpu_memory()
+
+    # -------------------------------------------------------------------------
+    # Stage 2B: YourMT3+ (CUDA FP16) for Guitar/Bass/Vocals/Other -> Basic Pitch fallback
+    # -------------------------------------------------------------------------
+    ymt3: Optional[YourMT3Session] = None
+    if TRANSCRIBER_PREF in ("auto", "yourmt3") and _has_yourmt3():
+        try:
+            on_progress(0.56, "阶段 2B/4 · YourMT3+ 多乐器抗失真高精转录（CUDA FP16）...")
+            ymt3 = YourMT3Session()
+            used_tags.append("YourMT3+")
+        except Exception as exc:
+            logger.warning("YourMT3+ 未就绪，优雅回退至 Basic Pitch: %s", exc)
+            release_gpu_memory()
+            ymt3 = None
+
+    bp: Optional[BasicPitchOnnxTranscriber] = None
+    if ymt3 is None and BP_ONNX_PATH.is_file():
+        try:
+            on_progress(0.58, "阶段 2B/4 · Basic Pitch 神经网络多乐器转录...")
+            bp = BasicPitchOnnxTranscriber(BP_ONNX_PATH)
+            used_tags.append("BasicPitch")
+        except Exception as exc:
+            logger.warning("Basic Pitch ONNX 加载失败，回退高分辨率 FFT: %s", exc)
+
+    def tr_melodic(
+        g: Dict[str, Any],
+        tag: str,
+        min_m: int,
+        max_m: int,
+        base_on: float,
+        base_fr: float,
+        poly: int,
+    ) -> List[Dict[str, Any]]:
+        if g["is_silent"] or g["audio"].size < 4096:
+            return []
+        if ymt3 is not None:
+            try:
+                return ymt3.transcribe_stem(g["audio"], min_m, max_m, poly, work_dir, tag)
+            except Exception as exc:
+                logger.warning("YourMT3+ 轨 %s 失败，尝试回退: %s", tag, exc)
+        if bp is not None:
+            return bp.transcribe(
+                g["audio"],
+                min_m,
+                max_m,
+                min(0.84, base_on + g["thresh_boost"]),
+                min(0.74, base_fr + g["thresh_boost"] * 0.85),
+                poly,
+            )
+        return transcribe_fft_fallback(g["audio"], min_m, max_m, poly)
+
+    try:
+        if piano_raw is None:
+            piano_raw = tr_melodic(g_piano, "piano", 36, 96, 0.48, 0.33, 6)
+
+        on_progress(0.62, "阶段 2B/4 · 正在转录电吉他（含 HPSS 回流谐波）与贝斯...")
+        g_on, g_fr = (0.37, 0.26) if g_guitar["rel_db"] >= -13.0 else (0.49, 0.34)
+        guitar_raw = tr_melodic(g_guitar, "guitar", 36, 86, g_on, g_fr, 5)
+        bass_raw = tr_melodic(g_bass, "bass", 28, 60, 0.46, 0.32, 2)
+
+        on_progress(0.70, "阶段 2B/4 · 正在转录人声与合成器/弦乐铺底...")
+        vocals_raw = tr_melodic(g_vocals, "vocals", 48, 88, 0.52, 0.36, 2)
+        other_raw = tr_melodic(g_other, "other", 45, 96, 0.42, 0.30, 6)
+    finally:
+        if ymt3 is not None:
+            ymt3.close()
+        del bp
+        release_gpu_memory()
+
+    # -------------------------------------------------------------------------
+    # Stage 2C: Dedicated Drums (Optional DrumSep -> SFM Multi-Band Adaptive)
+    # -------------------------------------------------------------------------
+    drums_raw: List[Dict[str, Any]] = []
+    if not g_drums["is_silent"]:
+        sub_stems = separate_drum_sub_stems(stems["drums"], work_dir, on_progress)
+        if sub_stems is not None:
+            used_tags.append("DrumSep")
+            on_progress(0.80, "阶段 2C/4 · 鼓件子轨精准起音提取与动态力度映射...")
+            drums_raw = extract_drums_from_sub_stems(sub_stems, 44100)
+        else:
+            on_progress(0.78, "阶段 2C/4 · 鼓轨 SFM 频谱平坦度防爆检测与 52–116 动态力度映射...")
+            drums_raw = extract_drum_events_sfm(g_drums["gated_raw"], 44100)
+        release_gpu_memory()
+
+    raw_tracks = {
+        "piano": piano_raw,
+        "guitar": guitar_raw,
+        "bass": bass_raw,
+        "vocals": vocals_raw,
+        "other": other_raw,
+        "drums": drums_raw,
+    }
+    gated_raw_monos = {
+        "piano": g_piano["gated_raw"],
+        "guitar": g_guitar["gated_raw"],
+        "other": g_other["gated_raw"],
+    }
+    return raw_tracks, gated_raw_monos, used_tags

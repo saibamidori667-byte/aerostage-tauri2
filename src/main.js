@@ -61,6 +61,7 @@ const state = {
   remoteUrl: savedEngineCfg.remoteUrl || 'http://192.168.1.100:8765',
   remoteToken: savedEngineCfg.remoteToken || '',
   remoteStemFormat: savedEngineCfg.remoteStemFormat === 'ogg' ? 'ogg' : 'mp3',
+  localGpuProxy: savedEngineCfg.localGpuProxy || '',
   mute: Object.fromEntries(INSTRUMENTS.map((i) => [i.id, false])),
   volumes: Object.fromEntries(INSTRUMENTS.map((i) => [i.id, 1.0])),
   solo: null,
@@ -84,7 +85,8 @@ function saveEngineConfig() {
       thermalMode: state.thermalMode,
       remoteUrl: state.remoteUrl,
       remoteToken: state.remoteToken,
-      remoteStemFormat: state.remoteStemFormat
+      remoteStemFormat: state.remoteStemFormat,
+      localGpuProxy: state.localGpuProxy
     }));
   } catch (_) {}
 }
@@ -158,6 +160,13 @@ const els = {
   remoteFormatSelect: $('remote-format-select'),
   testRemoteBtn: $('test-remote-btn'),
   remoteHealthBox: $('remote-health-box'),
+  local4060HostBox: $('local-4060-host-box'),
+  local4060Badge: $('local-4060-badge'),
+  localGpuProxyInput: $('local-gpu-proxy-input'),
+  install4060Btn: $('install-4060-btn'),
+  start4060Btn: $('start-4060-btn'),
+  stop4060Btn: $('stop-4060-btn'),
+  local4060Info: $('local-4060-info'),
   remoteErrorModal: $('remote-error-modal'),
   remoteErrorReason: $('remote-error-reason'),
   remoteFallbackLocalBtn: $('remote-fallback-local-btn'),
@@ -789,8 +798,45 @@ function syncEngineModeUI() {
   els.remoteUrlInput.value = state.remoteUrl;
   els.remoteTokenInput.value = state.remoteToken;
   els.remoteFormatSelect.value = state.remoteStemFormat;
+  if (els.localGpuProxyInput) els.localGpuProxyInput.value = state.localGpuProxy;
   els.engineSelect.value = state.engineMode;
   els.thermalSelect.value = state.thermalMode;
+}
+
+async function refreshLocal4060HostUI() {
+  if (!isTauriApp || !els.local4060HostBox) return;
+  try {
+    const st = await window.__TAURI__.core.invoke('get_local_gpu_server_status', { port: 8765 });
+    if (!st || !st.supported) {
+      els.local4060HostBox.classList.add('hidden');
+      return;
+    }
+    els.local4060HostBox.classList.remove('hidden');
+    if (st.running) {
+      els.local4060Badge.textContent = st.managed_by_app ? '本机运行中' : '端口 8765 运行中';
+      els.local4060Badge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/25 text-emerald-200 font-semibold';
+      els.start4060Btn.textContent = '已运行 (点击连接本机)';
+      els.stop4060Btn.classList.toggle('hidden', !st.managed_by_app);
+    } else if (st.installed) {
+      els.local4060Badge.textContent = '环境已就绪 · 未启动';
+      els.local4060Badge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-200';
+      els.start4060Btn.textContent = '一键启动本机 4060 服务';
+      els.stop4060Btn.classList.add('hidden');
+    } else {
+      els.local4060Badge.textContent = '尚未部署 CUDA 环境';
+      els.local4060Badge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200';
+      els.start4060Btn.textContent = '一键启动本机 4060 服务';
+      els.stop4060Btn.classList.add('hidden');
+    }
+
+    const lanText = (st.lan_urls && st.lan_urls.length > 0)
+      ? `手机局域网地址：<span class="text-fuchsia-300 font-mono select-all">${st.lan_urls.join(' / ')}</span>`
+      : '手机连接地址：请查看电脑局域网 IP + :8765';
+    const dirText = st.work_dir ? `部署目录：<span class="font-mono text-slate-300">${st.work_dir}</span>` : '';
+    els.local4060Info.innerHTML = `${lanText}${dirText ? `<br/>${dirText}` : ''}`;
+  } catch (_) {
+    els.local4060HostBox.classList.add('hidden');
+  }
 }
 
 async function testRemoteGpuConnection() {
@@ -823,13 +869,26 @@ async function testRemoteGpuConnection() {
     const gpuName = info.gpu_name || (info.cuda_available ? 'CUDA GPU' : 'CPU 模式');
     const vramStr = info.vram_total_gb ? `${Number(info.vram_total_gb).toFixed(1)} GB 显存` : '';
     const sepModel = info.separator_model || 'BS-RoFormer-SW';
-    const trModel = info.transcriber_model || 'Basic Pitch';
-    const busyStr = info.busy ? '处理任务中（队列锁定）' : '空闲就绪';
+    const tierRaw = (info.pipeline_tier || info.separator_tier || '').toUpperCase();
+    const tierBadge = tierRaw === 'SOTA'
+      ? '<span class="px-1.5 py-0.5 rounded bg-fuchsia-500/30 text-fuchsia-200 font-semibold">SOTA 商业级</span>'
+      : (tierRaw === 'HYBRID'
+        ? '<span class="px-1.5 py-0.5 rounded bg-cyan-500/25 text-cyan-200 font-semibold">混合高精档</span>'
+        : '<span class="px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 font-semibold">降级兼容档</span>');
+    const tm = info.transcriber_models || null;
+    const trDetail = tm
+      ? `钢琴: ${tm.piano || '-'} · 旋律: ${tm.melodic || '-'} · 鼓: ${tm.drums || '-'} · 节拍: ${tm.beat_tracker || info.beat_tracker || '-'}`
+      : (info.transcriber_model || 'Basic Pitch');
+    const busyStr = info.busy ? '处理任务中（单任务锁）' : '空闲就绪';
     els.remoteHealthBox.className = 'rounded-lg bg-emerald-950/45 border border-emerald-500/45 px-2.5 py-2 text-[11px] text-emerald-200 leading-relaxed';
     els.remoteHealthBox.innerHTML = `
-      <div class="font-semibold">连接成功（${rtt}ms）· ${busyStr}</div>
+      <div class="flex flex-wrap items-center gap-1.5 font-semibold">
+        <span>连接成功（${rtt}ms）· ${busyStr}</span>
+        ${tierBadge}
+      </div>
       <div class="text-emerald-300/90 mt-0.5">显卡：${gpuName}${vramStr ? ` (${vramStr})` : ''} · FP16 ${info.fp16 ? '已开启' : '关闭'}</div>
-      <div class="text-slate-300 mt-0.5">分离：${sepModel} · 扒谱：${trModel}</div>
+      <div class="text-slate-200 mt-0.5">分离：${sepModel}</div>
+      <div class="text-slate-300 mt-0.5">${trDetail}</div>
     `;
     showToast(`远程 GPU 就绪：${gpuName}`);
   } catch (err) {
@@ -1012,7 +1071,8 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
     const committed = await window.__TAURI__.core.invoke('commit_remote_analysis_atomic', { result: payload });
     await applyTauriAnalysisResult(committed);
     hideAnalyzeOverlay();
-    showToast(`RTX 4060 高精解析完成并已离线缓存：${committed.title}（断网也可 0 秒秒播）`, 4200);
+    const keyTag = jobResult.key ? ` · 调性 ${jobResult.key}` : '';
+    showToast(`RTX 4060 高精解析完成并已离线缓存：${committed.title}（${Math.round(committed.bpm)} BPM${keyTag}）`, 4600);
   } else {
     // Browser Web mode: decode downloaded 6 compressed stems directly in WebAudio!
     const ctx = audio.ensureCtx();
@@ -1690,6 +1750,7 @@ els.settingsBtn.addEventListener('click', () => {
   els.settingsModal.classList.remove('hidden');
   els.settingsModal.classList.add('flex');
   refreshRuntimeAndCacheUI();
+  refreshLocal4060HostUI();
 });
 els.settingsCloseBtn.addEventListener('click', () => {
   els.settingsModal.classList.add('hidden');
@@ -1713,6 +1774,7 @@ els.computeModeRemoteBtn.addEventListener('click', () => {
   state.computeMode = 'remote_gpu';
   saveEngineConfig();
   syncEngineModeUI();
+  refreshLocal4060HostUI();
   showToast('已切换为「远程 GPU 高精引擎（RTX 4060 / 云端）」');
 });
 els.remoteUrlInput.addEventListener('change', (e) => {
@@ -1729,6 +1791,87 @@ els.remoteFormatSelect.addEventListener('change', (e) => {
   saveEngineConfig();
 });
 els.testRemoteBtn.addEventListener('click', testRemoteGpuConnection);
+
+// Desktop-only One-Click Local RTX 4060 Deploy / Start / Stop
+if (els.localGpuProxyInput) {
+  els.localGpuProxyInput.addEventListener('change', (e) => {
+    state.localGpuProxy = e.target.value.trim();
+    saveEngineConfig();
+  });
+}
+if (els.install4060Btn) {
+  els.install4060Btn.addEventListener('click', async () => {
+    if (!isTauriApp) return;
+    state.localGpuProxy = (els.localGpuProxyInput.value || '').trim();
+    saveEngineConfig();
+    try {
+      const workDir = await window.__TAURI__.core.invoke('install_local_gpu_server', {
+        proxy: state.localGpuProxy || null,
+        port: 8765
+      });
+      showToast(`已弹出 PowerShell 安装窗口（目录：${workDir}），完成后点击「一键启动」`, 5500);
+      setTimeout(refreshLocal4060HostUI, 3000);
+    } catch (err) {
+      showToast(`启动部署脚本失败：${err}`, 5000);
+    }
+  });
+}
+if (els.start4060Btn) {
+  els.start4060Btn.addEventListener('click', async () => {
+    if (!isTauriApp) return;
+    state.localGpuProxy = (els.localGpuProxyInput.value || '').trim();
+    state.remoteToken = (els.remoteTokenInput.value || '').trim();
+    saveEngineConfig();
+    els.start4060Btn.disabled = true;
+    els.start4060Btn.textContent = '启动中...';
+    try {
+      const st = await window.__TAURI__.core.invoke('start_local_gpu_server', {
+        token: state.remoteToken || null,
+        proxy: state.localGpuProxy || null,
+        port: 8765
+      });
+      state.remoteUrl = st.local_url || 'http://127.0.0.1:8765';
+      els.remoteUrlInput.value = state.remoteUrl;
+      saveEngineConfig();
+
+      // Wait up to 16s for uvicorn /health to come online
+      let ready = false;
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 800));
+        try {
+          const r = await fetchWithTimeout(`${state.remoteUrl}/health`, {
+            method: 'GET',
+            headers: buildRemoteHeaders()
+          }, 1500);
+          if (r.ok) { ready = true; break; }
+        } catch (_) {}
+      }
+      await refreshLocal4060HostUI();
+      if (ready) {
+        await testRemoteGpuConnection();
+      } else {
+        showToast('本机 4060 服务已拉起（首次加载模型可能需数秒），可稍候点击「测试连接」查看状态', 5000);
+      }
+    } catch (err) {
+      showToast(`${err}`, 5200);
+      await refreshLocal4060HostUI();
+    } finally {
+      els.start4060Btn.disabled = false;
+    }
+  });
+}
+if (els.stop4060Btn) {
+  els.stop4060Btn.addEventListener('click', async () => {
+    if (!isTauriApp) return;
+    try {
+      await window.__TAURI__.core.invoke('stop_local_gpu_server', { port: 8765 });
+      await refreshLocal4060HostUI();
+      showToast('已停止本机 RTX 4060 服务并释放显存');
+    } catch (err) {
+      showToast(`停止失败：${err}`);
+    }
+  });
+}
 
 // Remote Failure / Timeout Modal Actions
 els.remoteFallbackLocalBtn.addEventListener('click', async () => {

@@ -134,10 +134,12 @@ jobs:
           npm run icons
           node scripts/prepare_models.mjs --skip-demucs --ort-win
 
-      - name: Build Windows Installer (NSIS + MSI with DirectML 1.22.1 + Basic Pitch)
+      - name: Build Windows Installer (NSIS + MSI with DirectML 1.22.1 + Basic Pitch + RTX 4060 One-Click Engine)
         shell: pwsh
         run: |
-          '{"bundle":{"resources":["resources/models/basic_pitch_nmp.onnx","resources/ort/*.dll"]}}' | Set-Content -Encoding utf8 src-tauri/tauri.win.ci.json
+          New-Item -ItemType Directory -Force -Path src-tauri/resources/gpu-server | Out-Null
+          Copy-Item -Force gpu-server/*.py, gpu-server/requirements.txt, gpu-server/*.ps1, gpu-server/*.bat, gpu-server/README.md src-tauri/resources/gpu-server/
+          '{"bundle":{"resources":["resources/models/basic_pitch_nmp.onnx","resources/ort/*.dll","resources/gpu-server/*"]}}' | Set-Content -Encoding utf8 src-tauri/tauri.win.ci.json
           npx tauri build --config src-tauri/tauri.win.ci.json
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe -ErrorAction SilentlyContinue | Copy-Item -Destination release-assets/

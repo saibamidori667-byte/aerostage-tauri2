@@ -35,18 +35,17 @@ impl ThermalProfile {
                 max_threads: if is_mobile {
                     cores.clamp(4, 6)
                 } else {
-                    cores.clamp(4, 8)
+                    cores.clamp(6, 12)
                 },
                 chunk_cooldown_ms: 0,
                 overlap_ratio: 0.05,
             },
             _ => Self {
-                // "balanced": mobile medium-high load (4–6 threads, 5% overlap, 0–5ms cooldown)
-                // targeting 1–2 min full-song offline separation on ARM64 XNNPACK
+                // "balanced": mobile 4–6 threads (ARM XNNPACK); desktop 6–10 threads
                 max_threads: if is_mobile {
                     ((cores * 3) / 4).clamp(4, 6)
                 } else {
-                    (cores / 2).clamp(4, 6)
+                    ((cores * 3) / 4).clamp(6, 10)
                 },
                 chunk_cooldown_ms: if is_mobile { 5 } else { 0 },
                 overlap_ratio: 0.05,
@@ -228,17 +227,27 @@ pub fn build_ort_session(
     #[cfg(target_os = "windows")]
     let builder = {
         use ort::execution_providers::{CPUExecutionProvider, DirectMLExecutionProvider};
+        let dml_device = std::env::var("AEROSTAGE_DML_DEVICE")
+            .ok()
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(0);
+        // Disable DirectML graph fusion (`ep.dml.disable_graph_fusion=1`) to prevent
+        // `DmlFusedNode_0_0` / `0x887A0006 DXGI_ERROR_DEVICE_HUNG` TDR crashes on complex
+        // FP16 Demucs STFT/Transformer graphs while keeping full DX12 GPU acceleration.
         match builder
             .with_memory_pattern(false)
             .and_then(|b| b.with_parallel_execution(false))
+            .and_then(|b| b.with_config_entry("ep.dml.disable_graph_fusion", "1"))
             .and_then(|b| {
                 b.with_execution_providers([
-                    DirectMLExecutionProvider::default().build(),
+                    DirectMLExecutionProvider::default()
+                        .with_device_id(dml_device)
+                        .build(),
                     CPUExecutionProvider::default().build(),
                 ])
             }) {
             Ok(b) => {
-                accelerator = "DirectML / CPU".to_string();
+                accelerator = format!("DirectML(GPU#{dml_device}) / CPU");
                 b
             }
             Err(_) => Session::builder()
@@ -360,7 +369,32 @@ where
     );
 
     ensure_ort_initialized(search_dirs)?;
-    let (mut session, mut accelerator) = build_ort_session(model_path, profile)?;
+
+    // On Windows DirectML (DX12), `htdemucs_6s.onnx`'s 4096-pt ISTFT node (`/real_istft/ConvTranspose_1`)
+    // triggers DX12 workspace OOM (0x8007000E) or WDDM GPU TDR hang (0x887A0006).
+    // Route `htdemucs_6s` directly to multi-threaded ONNX CPU on Windows to avoid GPU flicker & double-loading
+    // (while Basic Pitch still uses DirectML GPU, and RTX 4060 users get full CUDA FP16 via `gpu-server`).
+    let (mut session, mut accelerator) = {
+        #[cfg(target_os = "windows")]
+        {
+            if std::env::var("AEROSTAGE_FORCE_DML_DEMUCS").as_deref() == Ok("1") {
+                build_ort_session(model_path, profile)?
+            } else {
+                on_progress(
+                    0.11,
+                    &format!(
+                        "Windows 本地模式：已启用 ONNX CPU {} 线程优化执行 htdemucs_6s（避开 DX12 ISTFT 显存限制）...",
+                        profile.max_threads
+                    ),
+                );
+                build_ort_session_cpu(model_path, profile)?
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            build_ort_session(model_path, profile)?
+        }
+    };
 
     let total = audio.left.len();
     let seg_len: usize = 343_980;

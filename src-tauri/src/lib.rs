@@ -1,5 +1,6 @@
 mod audio_decode;
 mod cache;
+mod local_gpu_server;
 mod model_pack;
 mod separator;
 mod synth;
@@ -418,6 +419,45 @@ fn commit_remote_analysis_atomic(
 }
 
 #[tauri::command]
+fn get_local_gpu_server_status(
+    app: AppHandle,
+    state: tauri::State<'_, local_gpu_server::LocalGpuServerState>,
+    port: Option<u16>,
+) -> local_gpu_server::LocalGpuServerStatus {
+    local_gpu_server::get_status(&app, &state, port.unwrap_or(8765))
+}
+
+#[tauri::command]
+fn install_local_gpu_server(
+    app: AppHandle,
+    proxy: Option<String>,
+    port: Option<u16>,
+) -> Result<String, String> {
+    local_gpu_server::launch_installer(&app, proxy, port.unwrap_or(8765))
+}
+
+#[tauri::command]
+fn start_local_gpu_server(
+    app: AppHandle,
+    state: tauri::State<'_, local_gpu_server::LocalGpuServerState>,
+    token: Option<String>,
+    proxy: Option<String>,
+    port: Option<u16>,
+) -> Result<local_gpu_server::LocalGpuServerStatus, String> {
+    let bp_path = resolve_basic_pitch_path(&app);
+    local_gpu_server::start_server(&app, &state, token, proxy, port.unwrap_or(8765), bp_path)
+}
+
+#[tauri::command]
+fn stop_local_gpu_server(
+    app: AppHandle,
+    state: tauri::State<'_, local_gpu_server::LocalGpuServerState>,
+    port: Option<u16>,
+) -> Result<local_gpu_server::LocalGpuServerStatus, String> {
+    local_gpu_server::stop_server(&app, &state, port.unwrap_or(8765))
+}
+
+#[tauri::command]
 async fn import_model_file(
     app: AppHandle,
     source_path: String,
@@ -760,16 +800,21 @@ pub fn debug_decode_and_analyze(
 
 /// CLI/integration helper to verify ORT 1.22.x dynamic loading + hardware EP + ONNX tensor I/O metadata
 pub fn debug_inspect_onnx_model(model_path: &std::path::Path) -> Result<String, String> {
+    use ort::value::Tensor;
+    use std::time::Instant;
+
     let search_dirs = vec![
         PathBuf::from("src-tauri/resources/ort"),
         PathBuf::from("resources/ort"),
     ];
     let init_info = separator::ensure_ort_initialized(&search_dirs).map_err(|e| e.to_string())?;
     let profile = ThermalProfile::from_name("balanced");
-    let (session, accel) =
+    let t0 = Instant::now();
+    let (mut session, accel) =
         separator::build_ort_session(model_path, profile).map_err(|e| e.to_string())?;
+    let load_s = t0.elapsed().as_secs_f32();
 
-    let mut out = format!("ORT init: {init_info}\nAccelerator: {accel}\nInputs:\n");
+    let mut out = format!("ORT init: {init_info}\nAccelerator: {accel} (load={load_s:.2}s)\nInputs:\n");
     for inp in &session.inputs {
         out.push_str(&format!("  - {} : {:?}\n", inp.name, inp.input_type));
     }
@@ -777,12 +822,36 @@ pub fn debug_inspect_onnx_model(model_path: &std::path::Path) -> Result<String, 
     for o in &session.outputs {
         out.push_str(&format!("  - {} : {:?}\n", o.name, o.output_type));
     }
+
+    if model_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .contains("htdemucs")
+    {
+        let seg_len = 343_980usize;
+        let dummy = vec![0.01f32; 2 * seg_len];
+        let tensor = Tensor::from_array(([1usize, 2, seg_len], dummy)).map_err(|e| e.to_string())?;
+        let t1 = Instant::now();
+        let outputs = session
+            .run(ort::inputs![tensor])
+            .map_err(|e| format!("Direct inference failed: {e}"))?;
+        let run_s = t1.elapsed().as_secs_f32();
+        let (shape, flat) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| e.to_string())?;
+        out.push_str(&format!(
+            "Inference OK! 1 chunk (7.8s) took {run_s:.2}s | shape={shape:?}, len={}\n",
+            flat.len()
+        ));
+    }
     Ok(out)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(local_gpu_server::LocalGpuServerState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
@@ -791,6 +860,10 @@ pub fn run() {
             read_media_binary,
             save_remote_stem_atomic,
             commit_remote_analysis_atomic,
+            get_local_gpu_server_status,
+            install_local_gpu_server,
+            start_local_gpu_server,
+            stop_local_gpu_server,
             get_runtime_status,
             get_cached_songs,
             load_cached_song,

@@ -8,6 +8,8 @@ src-tauri/resources/ort/*.dll
 src-tauri/resources/ort/*.so
 src-tauri/resources/ort/*.dylib
 src-tauri/resources/ort/*.zip
+src-tauri/resources/gpu-server/
+src-tauri/tauri.win.ci.json
 *.part
 *.tmp
 gpu-server/.venv/

@@ -196,6 +196,32 @@
             <div id="remote-health-box" class="rounded-lg bg-slate-950/75 border border-slate-800 px-2.5 py-2 text-[11px] text-slate-400">
               填写 4060 电脑局域网 IP 后点击「测试连接」检查显卡与模型就绪状态。解析完成后将自动原子回存至手机离线缓存，断网也可 0 算力秒播。
             </div>
+
+            <!-- Desktop-Only One-Click RTX 4060 Local Host Manager (auto-hidden on Android/Web) -->
+            <div id="local-4060-host-box" class="hidden rounded-xl border border-violet-500/35 bg-slate-950/70 p-2.5 space-y-2">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-[11px] font-semibold text-violet-200">本机 RTX 4060 服务一键管理（仅 PC 端）</span>
+                <span id="local-4060-badge" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">检测中...</span>
+              </div>
+              <label class="flex flex-col gap-1">
+                <span class="text-[10px] text-slate-400">安装依赖/拉取权重代理（可选，如不需要请留空）</span>
+                <input id="local-gpu-proxy-input" type="text" placeholder="http://127.0.0.1:7892" class="bg-slate-900 text-slate-100 rounded-lg px-2 py-1 border border-slate-700 font-mono text-[11px] focus:outline-none focus:border-violet-400" />
+              </label>
+              <div class="flex flex-wrap items-center gap-1.5">
+                <button id="install-4060-btn" type="button" class="pill-btn px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-200 border border-amber-500/35 text-[11px] font-medium cursor-pointer">
+                  一键部署 4060 环境
+                </button>
+                <button id="start-4060-btn" type="button" class="pill-btn px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-cyan-600 hover:from-emerald-400 hover:to-cyan-500 text-white text-[11px] font-semibold cursor-pointer">
+                  一键启动本机 4060 服务
+                </button>
+                <button id="stop-4060-btn" type="button" class="hidden pill-btn px-2.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/40 text-[11px] cursor-pointer">
+                  停止服务
+                </button>
+              </div>
+              <div id="local-4060-info" class="text-[10px] text-slate-400 leading-relaxed break-all">
+                首次使用点击「一键部署 4060 环境」自动安装 CUDA 12.4 与 BS-RoFormer-SW 依赖；部署完成后点「一键启动」即可供本机与手机局域网共用。
+              </div>
+            </div>
           </div>
 
           <!-- Local Offline Engine Panel -->

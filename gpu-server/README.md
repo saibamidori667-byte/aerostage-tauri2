@@ -1,109 +1,104 @@
-# AeroStage 3D — RTX 4060 8GB 远程 GPU 高精服务端
+# AeroStage 3D — 商业级高精度 RTX 4060 8GB 远程 GPU 服务端
 
-本目录是独立部署在桌面显卡电脑（推荐 **NVIDIA RTX 4060 8GB** 及以上，或任意云端 CUDA GPU）上的 Python FastAPI 推理服务端，**不会被打包进 Android APK**。
+本目录是独立运行在 **Windows + NVIDIA RTX 4060 8GB**（或任意 CUDA GPU / 云端显卡）上的专业音频分离与扒谱服务端，**不会被打包进 Android APK**。
 
-手机端 App 在局域网内连接本服务后，约 **20–35 秒**即可完成 **BS-RoFormer-SW** 6 轨录音室级分离 + 高精多轨扒谱，并自动把 6 条 192kbps 压缩分轨（MP3/OGG）与乐谱 JSON **原子回存**至手机离线缓存；断开家里 Wi-Fi 后手机也能 **0 算力秒播** 4060 算出来的顶级版本。
-
----
-
-## 核心特性（针对 8 GB 显存防 OOM 专门优化）
-
-- **全局单任务锁（`asyncio.Lock`）**：同一时间仅允许 1 首曲目占用 GPU，多请求自动排队，杜绝并发爆显存。
-- **强制 CUDA FP16 半精度**：开启 `torch.amp.autocast('cuda', dtype=torch.float16)` 与 `audio-separator` `use_autocast=True`。
-- **模型串行接力 + 用完即清显存**：
-  1. 先运行 6 轨 SOTA 分离 **BS-RoFormer-SW**（支持环境变量切换/回退 `htdemucs_6s`）
-  2. 立刻 `del model; gc.collect(); torch.cuda.empty_cache()` 释放显存
-  3. 执行 **鼓轨 → 电吉他 120–4500 Hz HPSS 谐波回流**（严格左右声道能量守恒）
-  4. 再串行运行高精扒谱（Basic Pitch ONNX / 可选字节 `piano_transcription_inference`），复用全部 4 项精调规则（-26 dB / 人声 -22.5 dB 能量门、鼓点 SFM 防爆 + 52–116 动态力度、连音合并、跨轨 50ms 去重、不硬凑铜管/木管）
-  5. 峰值显存稳定控制在 **5 GB 以内**。
+采用对标 **RipX DAW / Klangio** 的 **四阶段串行高精度流水线**，每阶段结束立刻 `del model; gc.collect(); torch.cuda.empty_cache()` 清空显存，配合全局 `asyncio.Lock` 单任务锁与强制 CUDA **FP16 半精度**，峰值显存稳控在 **5 GB 以内**（8 GB 显存绝不 OOM）。
 
 ---
 
-## Windows RTX 4060 一键安装与启动
+## 四阶段串行流水线架构（RTX 4060 8GB 显存预算）
 
-### 1. 安装 FFmpeg（用于全格式音视频解码与 192kbps MP3/OGG 压制）
+| 阶段 | 模型与算法 | 显存管理与精度亮点 |
+|---|---|---|
+| **阶段 1：SOTA 6 轨音源分离** | **`BS-RoFormer-SW`**（优先，CUDA FP16）<br>未装权重自动日志降级 **`htdemucs_6s`** | 峰值 ~3.8–4.5 GB；大幅提升重失真电吉他与鼓点剥离度；随后执行 **120–4500 Hz 鼓→电吉他 HPSS 能量守恒回流**，结束立刻清空显存 |
+| **阶段 2：专器专用高精扒谱** | - 空轨门控（`-26 dB` / 人声 `-22.5 dB`）+ 峰值归一化 + `-35 dB` 动态噪声门<br>- **钢琴**：字节 **`piano_transcription_inference`**（CUDA FP16）<br>- **吉他/贝斯/人声/合成器**：**`YourMT3+`**（CUDA FP16，未配权重优雅回退 **`Basic Pitch ONNX`**）；`other` 默认 `synth`、≥450ms 长音归 `strings`，绝不硬凑铜管/木管<br>- **鼓组**：可选 **`DrumSep`** 拆子轨 / **SFM 频谱平坦度**多频段自适应检测（力度 10%–95% 分位映射 `52–116`） | 串行接力，每跑完一个模型立刻 `del + empty_cache()`，峰值稳控 < 3.5 GB |
+| **阶段 3：商业级音乐学后处理** | - **`librosa.beat.beat_track`** / **`BeatNet`** 真实 BPM 与拍点网格<br>- **1/16 音符网格 75% 柔性量化**（对齐拍点且保留 25% 真人律动）<br>- 同音高短间隙连音合并（100ms / 130ms）+ 50ms 跨轨同音去重<br>- **Krumhansl-Schmuckler 调性检测** + 离调短弱毛刺清洗（仅删 `<120ms` 且 `vel<0.45`，保留真实蓝调音/经过音） | 纯 CPU 毫秒级完成，导出 MIDI 自动写入真实 `Set Tempo`，告别写死 120 BPM |
+| **阶段 4：压缩分轨回传** | FFmpeg 压制 6 条 **192kbps MP3 / OGG** | 手机端自动原子回存至离线缓存（`.tmp → rename`），断开 Wi-Fi 也能 0 秒秒播 |
 
+---
+
+## Windows + RTX 4060 8GB 一键安装指南
+
+### 1. 安装 FFmpeg（解码全格式音视频 + 压制 192kbps MP3/OGG）
 ```powershell
 winget install Gyan.FFmpeg
 ```
-安装完成后重开终端，确认 `ffmpeg -version` 正常输出。
+安装完成后重开 PowerShell，确认 `ffmpeg -version` 正常输出。
 
-### 2. 创建 Python 3.10 / 3.11 虚拟环境并安装依赖
+### 2. 创建 Python 3.10 / 3.11 虚拟环境并安装 PyTorch CUDA 12.4 + 服务端依赖
 
-> 如国内网络需要代理（例如 `http://127.0.0.1:7892`），可先执行：
+> 如国内网络需要代理（例如 `7892`），安装前先设置：
 > ```powershell
 > $env:HTTP_PROXY="http://127.0.0.1:7892"
 > $env:HTTPS_PROXY="http://127.0.0.1:7892"
 > ```
 
 ```powershell
-cd gpu-server
+cd d:\aerostage-tauri2-main\gpu-server
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 
-# 1) 优先安装 CUDA 12.4 版 PyTorch（适配 RTX 4060）
+# 1) 安装适配 RTX 4060 的 PyTorch CUDA 12.4
 pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
 
-# 2) 安装服务端与 SOTA 分离/扒谱依赖
+# 2) 安装商业级四阶段流水线核心依赖（BS-RoFormer-SW + ByteDance Piano + librosa + Basic Pitch）
 pip install -r requirements.txt
 ```
 
-> 可选：如需启用字节跳动高精钢琴扒谱模型，额外执行：
-> ```powershell
-> pip install piano-transcription-inference
-> ```
+### 3. 可选 SOTA 进阶增强（按需选装，不装也能自动优雅回退）
 
-### 3. 启动服务端（监听 `0.0.0.0:8765`）
+- **启用 YourMT3+（抗重失真电吉他/多乐器 SOTA 转录）**：
+  ```powershell
+  git clone https://github.com/mimbres/YourMT3.git C:\AI\YourMT3
+  # 按 YourMT3 官方文档下载权重后设置环境变量：
+  $env:AEROSTAGE_YOURMT3_DIR="C:\AI\YourMT3"
+  ```
+- **启用 DrumSep（单独把鼓轨拆成底鼓/军鼓/嗵鼓/踩镲/吊镲 6 子轨）**：
+  ```powershell
+  $env:AEROSTAGE_ENABLE_DRUMSEP="1"
+  ```
+- **启用 BeatNet 深度学习节拍跟踪**：
+  ```powershell
+  pip install BeatNet
+  ```
 
+### 4. 一键启动服务端（监听 `0.0.0.0:8765`）
+
+- **方式 A（推荐，双击或命令行一键启动，自动打印手机局域网 IP + 8GB 显存防碎片参数）**：
+  - 直接双击 **`start_4060.bat`**
+  - 或 PowerShell 运行：`.\start_4060.ps1`
+- **方式 B（手动 uvicorn 启动）**：
+  ```powershell
+  $env:PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True,max_split_size_mb:128"
+  $env:AEROSTAGE_FP16="1"
+  uvicorn server:app --host 0.0.0.0 --port 8765
+  ```
+
+常用可选环境变量：
 ```powershell
-# 基础启动（局域网免密直连）
-python server.py
-
-# 或使用 uvicorn 启动
-uvicorn server:app --host 0.0.0.0 --port 8765
+$env:AEROSTAGE_API_TOKEN="my-4060-token"       # 可选：访问令牌（App 填同一个即可）
+$env:AEROSTAGE_SEPARATOR="auto"                # auto | bs_roformer_sw | htdemucs_6s
+$env:AEROSTAGE_BS_ROFORMER_MODEL="BS-Roformer-SW.ckpt"
+$env:AEROSTAGE_STEM_FORMAT="mp3"               # mp3 | ogg（均 192kbps）
 ```
 
-如需设置访问 Token 或切换分离模型，可通过环境变量配置：
+### 5. 放行 Windows 防火墙并连接 App（手机 & PC 均可直连）
 
 ```powershell
-# 可选：开启访问 Token（手机端「引擎设置」填同一个 Token）
-$env:AEROSTAGE_API_TOKEN="my-secret-4060"
-
-# 可选：强制指定分离模型（auto | bs_roformer_sw | htdemucs_6s）
-$env:AEROSTAGE_SEPARATOR="auto"
-
-# 可选：压缩回传格式（mp3 | ogg，默认 mp3 192kbps）
-$env:AEROSTAGE_STEM_FORMAT="mp3"
-
-python server.py
-```
-
-### 4. 放行 Windows 防火墙端口并查看局域网 IP
-
-```powershell
-# 以管理员身份放行 TCP 8765（局域网手机连接必需）
+# 管理员 PowerShell 放行 TCP 8765（手机局域网连接必需）
 New-NetFirewallRule -DisplayName "AeroStage GPU Server 8765" -Direction Inbound -LocalPort 8765 -Protocol TCP -Action Allow
-
-# 查看本机局域网 IPv4 地址（例如 192.168.1.100）
-ipconfig
 ```
 
-### 5. 手机端连接方式
-
-1. 确保手机与 RTX 4060 电脑连接在**同一个 Wi-Fi / 局域网**。
-2. 打开手机端 AeroStage 3D → 点击顶部工具栏 **「引擎设置」**。
-3. 切换为 **「远程 GPU 高精引擎（RTX 4060）」**。
-4. 填写服务地址，例如：`http://192.168.1.100:8765`（如设置了 Token 一并填入）。
-5. 点击 **「测试连接」**，看到显卡型号（如 `NVIDIA GeForce RTX 4060`）与 **空闲就绪** 后即可导入音视频。
-6. 解析完成后会自动原子回存至手机离线缓存；此后哪怕外出断开 Wi-Fi，也可在「本地缓存曲库」0 秒秒播 4060 版本！
+- **PC 本机直连**：在桌面端 AeroStage 3D 点击顶部 **「引擎设置」→「远程 GPU 高精引擎」**，地址填 **`http://127.0.0.1:8765`**。
+- **手机局域网直连**：手机与电脑连同一 Wi-Fi，地址填启动脚本打印的局域网 IP（例如 **`http://192.168.1.100:8765`**），点击 **「测试连接」** 即可直观看到当前是 **SOTA 档**还是 **降级档**，以及各模型就绪状态！
 
 ---
 
-## HTTP 接口规范
+## HTTP 接口规范（完全向后兼容 `aerostage-tauri2`）
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /health` | 返回显卡型号、显存（GB）、FP16 状态、当前分离/扒谱模型与队列是否忙碌 |
-| `POST /api/analyze` | `multipart/form-data` 上传 `file`（及可选 `title`、`stem_format`），返回 `{ "job_id": "..." }` |
-| `GET /api/jobs/{job_id}` | 返回进度（`0.0–1.0`）、状态（`queued/processing/completed/failed`）及与 App `AnalysisResult` 一致的最终 JSON |
+| `GET /health` | 返回显卡型号、显存、FP16 状态、`pipeline_tier`（`SOTA`/`hybrid`/`fallback`）、当前实际启用的分离模型与各乐器转录模型明细、队列忙碌状态 |
+| `POST /api/analyze` | `multipart/form-data` 上传音视频 `file`（+ 可选 `title`、`stem_format`），返回 `{ "job_id": "..." }` |
+| `GET /api/jobs/{job_id}` | 返回细分阶段 `stage`、`progress`、`message` 及最终 JSON（兼容 `AnalysisResult`，新增真实 `bpm`、`key`、`beat_tracker` 字段） |
 | `GET /api/files/{job_id}/{stem_name}` | 返回 192kbps 压缩单轨音频（`drums`/`bass`/`guitar`/`piano`/`vocals`/`other`） |

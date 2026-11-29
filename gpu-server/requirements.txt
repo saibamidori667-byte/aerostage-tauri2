@@ -1,21 +1,30 @@
-# AeroStage 3D — RTX 4060 8GB Remote GPU Server Dependencies
-# 注意：PyTorch CUDA 版本请按 README.md 命令优先单独安装（cu121 / cu124）
+# AeroStage 3D — 商业级 RTX 4060 8GB 远程 GPU 服务端依赖
+# 注意：PyTorch CUDA 12.4 版本请按 README.md 命令优先单独安装！
 
+# Web 服务端
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
 python-multipart>=0.0.9
+
+# 核心数值与音乐学处理（真实 BPM 节拍追踪、STFT HPSS、音频读写）
 numpy>=1.26.0,<2.3.0
 scipy>=1.13.0
 soundfile>=0.12.1
+librosa>=0.10.2
+pretty_midi>=0.2.10
 
-# 6 轨 SOTA 分离引擎（BS-RoFormer-SW，含 CUDA FP16 autocast）
+# 阶段 1：SOTA 6 轨音源分离（BS-RoFormer-SW + 可选 DrumSep 鼓件细分）
 audio-separator[gpu]>=0.30.0
 
-# 可选回退分离引擎（HTDemucs 6s）
+# 阶段 1 自动兜底：HTDemucs 6 轨分离
 demucs>=4.0.1
 
-# 高精多轨扒谱（轻量 Basic Pitch ONNX 推理，支持 CUDA）
+# 阶段 2A：专器专用高精钢琴转录（字节跳动 Kong et al.）
+piano-transcription-inference>=0.0.6
+
+# 阶段 2B：轻量回退多乐器神经转录（Basic Pitch ONNX CUDA 推理）
 onnxruntime-gpu>=1.20.0
 
-# 可选：字节跳动高精钢琴扒谱模型（若需钢琴录音室级细节，取消下行注释）
-# piano-transcription-inference>=0.0.6
+# 可选增强（按 README.md 说明选装）：
+# - YourMT3+（抗失真多乐器高精转录，克隆仓库并配置 AEROSTAGE_YOURMT3_DIR）
+# - BeatNet（深度学习实时节拍跟踪：pip install BeatNet）
