@@ -49,40 +49,23 @@ jobs:
           echo "NDK_HOME=$NDK" >> "$GITHUB_ENV"
           echo "Using SDK=$SDK NDK=$NDK"
 
-      - name: Install frontend dependencies & download FP16 htdemucs_6s + Basic Pitch
+      - name: Install frontend dependencies & prepare INT8 quantized htdemucs_6s + Basic Pitch
         run: |
           npm install
-          python3 scripts/prepare_models.py
+          python3 -m pip install --upgrade --quiet onnxruntime onnx
+          python3 scripts/prepare_models.py --quantize-int8
 
-      - name: Generate App Icons, Configure Portrait/Landscape & Build Android APK (arm64-v8a)
+      - name: Generate App Icons, Configure Portrait/Landscape + LAN HTTP & Build Android APK (arm64-v8a)
         run: |
           npm run icons
           if [ ! -d "src-tauri/gen/android" ]; then
             npx tauri android init --ci
           fi
 
-          # Enable smooth full-sensor Portrait <-> Landscape rotation without recreating WebView/audio
-          MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
-          if [ -f "$MANIFEST" ]; then
-            python3 - "$MANIFEST" << 'PY'
-          import re, sys
-          path = sys.argv[1]
-          xml = open(path, 'r', encoding='utf-8').read()
-          if 'android:screenOrientation=' not in xml:
-              xml = xml.replace('<activity', '<activity android:screenOrientation="fullSensor"', 1)
-          if 'android:configChanges=' in xml:
-              xml = re.sub(
-                  r'android:configChanges="[^"]*"',
-                  'android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|density"',
-                  xml,
-                  count=1
-              )
-          open(path, 'w', encoding='utf-8').write(xml)
-          print('[OK] Updated AndroidManifest.xml for seamless Portrait/Landscape support')
-          PY
-          fi
+          # Enable seamless Portrait <-> Landscape + LAN cleartext HTTP (for remote RTX 4060 GPU server)
+          python3 scripts/patch_android_manifest.py src-tauri/gen/android/app/src/main
 
-          # Embed htdemucs_6s.onnx (FP16 130MB) & basic_pitch_nmp.onnx (225KB) for Android streaming extraction
+          # Embed INT8/FP16 htdemucs_6s.onnx & basic_pitch_nmp.onnx (225KB) for Android streaming extraction
           mkdir -p public/models
           cp -f src-tauri/resources/models/htdemucs_6s.onnx public/models/htdemucs_6s.onnx
           if [ -f "src-tauri/resources/models/basic_pitch_nmp.onnx" ]; then
@@ -168,8 +151,35 @@ jobs:
           path: release-assets/*
           retention-days: 30
 
+  package-model-pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download PC AI Model Pack (HTDemucs 6s FP16 + Basic Pitch)
+        run: |
+          python3 scripts/prepare_models.py --no-quantize
+
+      - name: Package AeroStage3D-AI-ModelPack-6stems.zip for PC One-Click Import
+        run: |
+          mkdir -p model-pack-stage release-assets
+          cp -f src-tauri/resources/models/htdemucs_6s.onnx model-pack-stage/htdemucs_6s.onnx
+          cp -f src-tauri/resources/models/basic_pitch_nmp.onnx model-pack-stage/basic_pitch_nmp.onnx
+          python3 -c "open('model-pack-stage/README_PC_IMPORT.txt','w',encoding='utf-8').write('AeroStage 3D — PC 一键导入 AI 模型包 (6轨精分 + Basic Pitch)\n\n无需手动解压！只需以下任意一种方式即可一键完成配置：\n1. 直接把本 .zip 压缩包拖入 AeroStage 3D 桌面端主窗口松开鼠标；\n2. 点击顶部「导入」按钮选择本 .zip 压缩包；\n3. 点击顶部「引擎设置」->「一键导入模型 (.zip 压缩包 / .onnx)」选择本文件。\n\n包含模型：\n- htdemucs_6s.onnx (FP16 权重版 ~130 MB，6 轨分离)\n- basic_pitch_nmp.onnx (~225 KB，Spotify 神经多音轨扒谱)\n')"
+          (cd model-pack-stage && zip -1 -r ../release-assets/AeroStage3D-AI-ModelPack-6stems.zip .)
+          ls -lh release-assets/
+
+      - name: Upload PC AI Model Pack Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AeroStage3D-AI-ModelPack
+          path: release-assets/*.zip
+          retention-days: 30
+
   publish-release:
-    needs: [build-android, build-windows]
+    needs: [build-android, build-windows, package-model-pack]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -185,6 +195,12 @@ jobs:
           name: AeroStage3D-Windows-Installer
           path: release-dist
 
+      - name: Download PC AI Model Pack ZIP
+        uses: actions/download-artifact@v4
+        with:
+          name: AeroStage3D-AI-ModelPack
+          path: release-dist
+
       - name: Create GitHub Release & Attach Binaries
         uses: softprops/action-gh-release@v2
         with:
@@ -193,3 +209,4 @@ jobs:
             release-dist/*.apk
             release-dist/*.exe
             release-dist/*.msi
+            release-dist/*.zip

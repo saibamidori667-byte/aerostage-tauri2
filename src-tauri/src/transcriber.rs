@@ -1,6 +1,8 @@
 use crate::audio_decode::lanczos_resample;
 use crate::cache::{DrumEvent, NoteEvent};
-use crate::separator::{build_ort_session, ensure_ort_initialized, ThermalProfile};
+use crate::separator::{
+    build_ort_session, build_ort_session_cpu, ensure_ort_initialized, ThermalProfile,
+};
 use anyhow::{anyhow, Result};
 use ort::session::Session;
 use ort::value::Tensor;
@@ -8,11 +10,166 @@ use rustfft::{num_complex::Complex, FftPlanner};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub struct OtherStemSplit {
+    pub strings: Vec<NoteEvent>,
+    pub brass: Vec<NoteEvent>,
+    pub woodwind: Vec<NoteEvent>,
+    pub synth: Vec<NoteEvent>,
+}
+
+/// Output of per-stem relative RMS gating & -35 dB silence frame gating
+pub struct GatedStem {
+    pub audio: Vec<f32>,
+    pub rel_db: f32,
+    pub is_silent: bool,
+    pub thresh_boost: f32,
+}
+
+/// Computes overall RMS of a mono signal
+pub fn compute_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples.iter().map(|&x| (x as f64) * (x as f64)).sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+/// Computes mono mix RMS from stereo L/R audio
+pub fn compute_mix_rms(left: &[f32], right: &[f32]) -> f32 {
+    let n = left.len().min(right.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let sum_sq: f64 = left[..n]
+        .iter()
+        .zip(&right[..n])
+        .map(|(&l, &r)| {
+            let m = 0.5 * (l as f64 + r as f64);
+            m * m
+        })
+        .sum();
+    (sum_sq / n as f64).sqrt() as f32
+}
+
+/// Computes local RMS energy of a stem around a note's attack/body window (used for cross-track dedup)
+fn local_stem_rms(stem: &[f32], start_sec: f32, dur_sec: f32) -> f32 {
+    if stem.is_empty() {
+        return 0.0;
+    }
+    let sr = 44100.0f32;
+    let s0 = ((start_sec.max(0.0) * sr) as usize).min(stem.len().saturating_sub(1));
+    let win_sec = dur_sec.clamp(0.04, 0.25);
+    let s1 = (((start_sec + win_sec) * sr) as usize).clamp(s0 + 1, stem.len());
+    compute_rms(&stem[s0..s1])
+}
+
+/// Fix 3: Per-stem relative RMS gate (-26 dB hard cutoff, borderline boost below -18 dB)
+/// + frame-level -35 dB quiet bleed zeroing (with smooth 4ms ramps to avoid click transients).
+pub fn prepare_gated_stem(
+    stem_mono: &[f32],
+    mix_rms: f32,
+    hard_cutoff_db: f32,
+) -> GatedStem {
+    if stem_mono.is_empty() || mix_rms < 1e-6 {
+        return GatedStem {
+            audio: Vec::new(),
+            rel_db: -96.0,
+            is_silent: true,
+            thresh_boost: 0.25,
+        };
+    }
+
+    let stem_rms = compute_rms(stem_mono);
+    let rel_db = 20.0 * ((stem_rms + 1e-9) / (mix_rms + 1e-9)).log10();
+
+    if stem_rms < 1e-4 || rel_db < hard_cutoff_db {
+        return GatedStem {
+            audio: Vec::new(),
+            rel_db,
+            is_silent: true,
+            thresh_boost: 0.25,
+        };
+    }
+
+    // Borderline low-energy stems (-26 dB .. -17 dB) receive stricter transcription thresholds
+    let thresh_boost = if rel_db < -17.0 {
+        let t = ((-17.0 - rel_db) / (-17.0 - hard_cutoff_db).max(1.0)).clamp(0.0, 1.0);
+        0.04 + 0.14 * t
+    } else {
+        0.0
+    };
+
+    // Frame-level -35 dB silence/bleed gate (20ms frames = 882 samples @ 44.1kHz)
+    let win = 882usize;
+    let n_frames = stem_mono.len().div_ceil(win);
+    let mut frame_rms = vec![0.0f32; n_frames];
+    let mut peak_frame_rms = 0.0f32;
+    for (fi, chunk) in stem_mono.chunks(win).enumerate() {
+        let r = compute_rms(chunk);
+        frame_rms[fi] = r;
+        if r > peak_frame_rms {
+            peak_frame_rms = r;
+        }
+    }
+
+    // -35 dB relative to this stem's own peak RMS (and floor relative to whole mix -45 dB)
+    let floor_self = peak_frame_rms * 10.0f32.powf(-35.0 / 20.0); // ~0.01778 * peak
+    let floor_mix = mix_rms * 10.0f32.powf(-45.0 / 20.0);
+    let frame_gate = floor_self.max(floor_mix);
+
+    // Small 1-frame holdover prevents abrupt mid-sustain chopping
+    let mut active = vec![false; n_frames];
+    for fi in 0..n_frames {
+        if frame_rms[fi] >= frame_gate {
+            active[fi] = true;
+            if fi > 0 {
+                active[fi - 1] = true;
+            }
+            if fi + 1 < n_frames {
+                active[fi + 1] = true;
+            }
+        }
+    }
+
+    let mut gated = stem_mono.to_vec();
+    let ramp = 176usize; // ~4ms smooth fade
+    for fi in 0..n_frames {
+        if active[fi] {
+            continue;
+        }
+        let s0 = fi * win;
+        let s1 = (s0 + win).min(gated.len());
+        let prev_active = fi > 0 && active[fi - 1];
+        let next_active = fi + 1 < n_frames && active[fi + 1];
+        for i in s0..s1 {
+            let mut gain = 0.0f32;
+            if prev_active && i - s0 < ramp {
+                let p = (i - s0) as f32 / ramp as f32;
+                gain = gain.max(0.5 * (1.0 + (std::f32::consts::PI * p).cos()));
+            }
+            if next_active && s1 - 1 - i < ramp {
+                let p = (s1 - 1 - i) as f32 / ramp as f32;
+                gain = gain.max(0.5 * (1.0 + (std::f32::consts::PI * p).cos()));
+            }
+            gated[i] *= gain;
+        }
+    }
+
+    GatedStem {
+        audio: gated,
+        rel_db,
+        is_silent: false,
+        thresh_boost,
+    }
+}
+
 /// Reusable Spotify Basic Pitch (ICASSP 2022, 225KB ONNX) neural polyphonic transcriber.
 /// Input: [B, 43844, 1] float32 mono @ 22,050 Hz
 /// Outputs: contour [B, 172, 264], note [B, 172, 88], onset [B, 172, 88] (MIDI 21..=108)
 pub struct BasicPitchSession {
     session: Session,
+    model_path: PathBuf,
+    profile: ThermalProfile,
     note_out_idx: usize,
     onset_out_idx: usize,
     pub accelerator: String,
@@ -27,15 +184,16 @@ impl BasicPitchSession {
         ensure_ort_initialized(search_dirs)?;
         let (session, accelerator) = build_ort_session(model_path, profile)?;
 
-        // Match Spotify's exported ONNX output indices dynamically by name/shape
         let mut idx_88 = Vec::new();
         for (idx, o) in session.outputs.iter().enumerate() {
             let name = o.name.as_str();
-            if name.ends_with(":1") || name.ends_with(":2") || format!("{:?}", o.output_type).contains(", 88]") {
+            if name.ends_with(":1")
+                || name.ends_with(":2")
+                || format!("{:?}", o.output_type).contains(", 88]")
+            {
                 idx_88.push((idx, name.to_string()));
             }
         }
-        // In Spotify nmp.onnx: StatefulPartitionedCall:1 = note (frames), StatefulPartitionedCall:2 = onset
         let note_out_idx = idx_88
             .iter()
             .find(|(_, n)| n.ends_with(":1") || n.contains("note"))
@@ -49,6 +207,8 @@ impl BasicPitchSession {
 
         Ok(Self {
             session,
+            model_path: model_path.to_path_buf(),
+            profile,
             note_out_idx,
             onset_out_idx,
             accelerator,
@@ -69,19 +229,17 @@ impl BasicPitchSession {
             return Ok(Vec::new());
         }
 
-        // Exact 44.1 kHz -> 22.05 kHz anti-aliased downsample
         let audio_22k = lanczos_resample(mono_44100, 44100, 22050);
 
         const WIN_SAMPLES: usize = 43844;
         const HOP_FRAMES: usize = 172;
         const OVERLAP_FRAMES: usize = 30;
-        const HALF_OV: usize = OVERLAP_FRAMES / 2; // 15 frames trimmed on interior boundaries
+        const HALF_OV: usize = OVERLAP_FRAMES / 2;
         const FFT_HOP: usize = 256;
         const HOP_SAMPLES: usize = WIN_SAMPLES - OVERLAP_FRAMES * FFT_HOP; // 36164
         const N_PITCHES: usize = 88; // MIDI 21..=108
         const BATCH_SIZE: usize = 16;
 
-        // Pad start by half-overlap so timestamps align cleanly at t = 0
         let pad_front = HALF_OV * FFT_HOP;
         let mut padded = Vec::with_capacity(pad_front + audio_22k.len() + WIN_SAMPLES);
         padded.resize(pad_front, 0.0f32);
@@ -106,53 +264,83 @@ impl BasicPitchSession {
 
         for batch_starts in starts.chunks(BATCH_SIZE) {
             let bsz = batch_starts.len();
-            let mut input_vec = vec![0.0f32; bsz * WIN_SAMPLES];
-            for (bi, &st) in batch_starts.iter().enumerate() {
-                let dst = &mut input_vec[bi * WIN_SAMPLES..(bi + 1) * WIN_SAMPLES];
-                let avail = padded.len().saturating_sub(st).min(WIN_SAMPLES);
-                dst[..avail].copy_from_slice(&padded[st..st + avail]);
-            }
-
-            let input_tensor = Tensor::from_array(([bsz, WIN_SAMPLES, 1usize], input_vec))
-                .map_err(|e| anyhow!("{e}"))?;
-            let outputs = self
-                .session
-                .run(ort::inputs![input_tensor])
-                .map_err(|e| anyhow!("{e}"))?;
-
-            let (_, raw_a) = outputs[self.note_out_idx]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| anyhow!("{e}"))?;
-            let (_, raw_b) = outputs[self.onset_out_idx]
-                .try_extract_tensor::<f32>()
-                .map_err(|e| anyhow!("{e}"))?;
-
-            // Self-verify note vs onset head on first non-silent batch:
-            // Sustained frame activations always have noticeably higher mean probability than sparse onset impulses!
-            let swapped = *auto_swapped.get_or_insert_with(|| {
-                let sum_a: f32 = raw_a.iter().copied().sum();
-                let sum_b: f32 = raw_b.iter().copied().sum();
-                sum_b > sum_a * 1.15
-            });
-            let (note_flat, onset_flat) = if swapped {
-                (raw_b, raw_a)
-            } else {
-                (raw_a, raw_b)
+            let build_batch = || {
+                let mut input_vec = vec![0.0f32; bsz * WIN_SAMPLES];
+                for (bi, &st) in batch_starts.iter().enumerate() {
+                    let dst = &mut input_vec[bi * WIN_SAMPLES..(bi + 1) * WIN_SAMPLES];
+                    let avail = padded.len().saturating_sub(st).min(WIN_SAMPLES);
+                    dst[..avail].copy_from_slice(&padded[st..st + avail]);
+                }
+                input_vec
             };
 
-            let stride = HOP_FRAMES * N_PITCHES;
-            for bi in 0..bsz {
-                let f_start = HALF_OV;
-                let f_end = HOP_FRAMES - HALF_OV;
-                for f in f_start..f_end {
-                    let base = bi * stride + f * N_PITCHES;
-                    let mut nf = [0.0f32; N_PITCHES];
-                    let mut of = [0.0f32; N_PITCHES];
-                    nf.copy_from_slice(&note_flat[base..base + N_PITCHES]);
-                    of.copy_from_slice(&onset_flat[base..base + N_PITCHES]);
-                    all_note_frames.push(nf);
-                    all_onset_frames.push(of);
+            let mut consume_outputs = |raw_a: &[f32], raw_b: &[f32]| {
+                let swapped = *auto_swapped.get_or_insert_with(|| {
+                    let sum_a: f32 = raw_a.iter().copied().sum();
+                    let sum_b: f32 = raw_b.iter().copied().sum();
+                    sum_b > sum_a * 1.15
+                });
+                let (note_flat, onset_flat) = if swapped {
+                    (raw_b, raw_a)
+                } else {
+                    (raw_a, raw_b)
+                };
+
+                let stride = HOP_FRAMES * N_PITCHES;
+                for bi in 0..bsz {
+                    let f_start = HALF_OV;
+                    let f_end = HOP_FRAMES - HALF_OV;
+                    for f in f_start..f_end {
+                        let base = bi * stride + f * N_PITCHES;
+                        let mut nf = [0.0f32; N_PITCHES];
+                        let mut of = [0.0f32; N_PITCHES];
+                        nf.copy_from_slice(&note_flat[base..base + N_PITCHES]);
+                        of.copy_from_slice(&onset_flat[base..base + N_PITCHES]);
+                        all_note_frames.push(nf);
+                        all_onset_frames.push(of);
+                    }
                 }
+            };
+
+            let mut need_cpu_fallback = false;
+            {
+                let input_tensor = Tensor::from_array(([bsz, WIN_SAMPLES, 1usize], build_batch()))
+                    .map_err(|e| anyhow!("{e}"))?;
+                match self.session.run(ort::inputs![input_tensor]) {
+                    Ok(outputs) => {
+                        let (_, raw_a) = outputs[self.note_out_idx]
+                            .try_extract_tensor::<f32>()
+                            .map_err(|e| anyhow!("{e}"))?;
+                        let (_, raw_b) = outputs[self.onset_out_idx]
+                            .try_extract_tensor::<f32>()
+                            .map_err(|e| anyhow!("{e}"))?;
+                        consume_outputs(raw_a, raw_b);
+                    }
+                    Err(_) if self.accelerator != "CPU" => {
+                        need_cpu_fallback = true;
+                    }
+                    Err(e) => return Err(anyhow!("{e}")),
+                }
+            }
+            if need_cpu_fallback {
+                let (cpu_sess, cpu_acc) =
+                    build_ort_session_cpu(&self.model_path, self.profile)?;
+                self.session = cpu_sess;
+                self.accelerator = cpu_acc;
+                let retry_tensor =
+                    Tensor::from_array(([bsz, WIN_SAMPLES, 1usize], build_batch()))
+                        .map_err(|e| anyhow!("{e}"))?;
+                let outputs = self
+                    .session
+                    .run(ort::inputs![retry_tensor])
+                    .map_err(|e| anyhow!("{e}"))?;
+                let (_, raw_a) = outputs[self.note_out_idx]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow!("{e}"))?;
+                let (_, raw_b) = outputs[self.onset_out_idx]
+                    .try_extract_tensor::<f32>()
+                    .map_err(|e| anyhow!("{e}"))?;
+                consume_outputs(raw_a, raw_b);
             }
         }
 
@@ -193,13 +381,16 @@ fn decode_basic_pitch_posteriorgrams(
 
     let p_min = min_midi.saturating_sub(21).min(87) as usize;
     let p_max = max_midi.saturating_sub(21).min(87) as usize;
-    let min_note_frames = 7usize; // ~81 ms
-    let energy_tol = 2usize;
+    let min_note_frames = 8usize; // ~93 ms (eliminates tiny 80ms distortion/bleed blips)
+    // Tolerate short sidechain/distortion dips (~70ms) before closing a sustained note
+    let energy_tol = 6usize;
+    // Schmitt-trigger hysteresis: once a note starts above onset/legato threshold, sustain down to 72% of frame_thresh
+    let sustain_thresh = (frame_thresh * 0.72).max(0.16);
 
     let mut used = vec![vec![false; 88]; n_frames];
     let mut notes = Vec::new();
 
-    // 1. Onset-anchored polyphonic note decoding (highest timing & attack precision)
+    // 1. Onset-anchored polyphonic note decoding
     for p in p_min..=p_max {
         let mut t = 1usize;
         while t + 1 < n_frames {
@@ -216,15 +407,16 @@ fn decode_basic_pitch_posteriorgrams(
             let mut misses = 0usize;
             let mut peak_vel = ov.max(note_frames[t][p]);
             while end < n_frames {
-                // Stop if a new re-articulation onset occurs on the same pitch
-                if end > t + 3
-                    && onset_frames[end][p] >= onset_thresh * 1.1
+                // Only split on a clearly stronger re-articulation onset after >= 80ms with an actual dip
+                if end > t + 7
+                    && onset_frames[end][p] >= (onset_thresh * 1.25).min(0.90)
                     && onset_frames[end][p] >= onset_frames[end - 1][p]
+                    && note_frames[end - 1][p] < sustain_thresh * 1.15
                 {
                     break;
                 }
                 let nv = note_frames[end][p];
-                if nv >= frame_thresh {
+                if nv >= sustain_thresh {
                     peak_vel = peak_vel.max(nv);
                     misses = 0;
                 } else {
@@ -240,20 +432,20 @@ fn decode_basic_pitch_posteriorgrams(
                 for u in &mut used[t..clean_end] {
                     u[p] = true;
                 }
-                let dur = ((clean_end - t) as f32 * frame_sec).min(4.0);
+                let dur = ((clean_end - t) as f32 * frame_sec).min(6.0);
                 notes.push(NoteEvent {
                     midi: (p + 21) as u8,
                     time: t as f32 * frame_sec,
                     duration: dur,
-                    velocity: peak_vel.clamp(0.32, 1.0),
+                    velocity: peak_vel.clamp(0.32, 0.96),
                 });
             }
             t = clean_end.max(t + 1);
         }
     }
 
-    // 2. Sustained legato notes without sharp onset (captures bowed strings, vocals, pads)
-    let legato_thresh = (frame_thresh + 0.16).min(0.85);
+    // 2. Sustained legato notes without sharp onset (captures distorted chords, pads, bowed strings, vocals)
+    let legato_thresh = (frame_thresh + 0.09).min(0.82);
     for p in p_min..=p_max {
         let mut t = 0usize;
         while t < n_frames {
@@ -262,26 +454,41 @@ fn decode_basic_pitch_posteriorgrams(
                 continue;
             }
             let mut end = t + 1;
+            let mut misses = 0usize;
             let mut peak_vel = note_frames[t][p];
-            while end < n_frames && !used[end][p] && note_frames[end][p] >= frame_thresh {
-                peak_vel = peak_vel.max(note_frames[end][p]);
+            while end < n_frames && !used[end][p] {
+                let nv = note_frames[end][p];
+                if nv >= sustain_thresh {
+                    peak_vel = peak_vel.max(nv);
+                    misses = 0;
+                } else {
+                    misses += 1;
+                    if misses > energy_tol {
+                        break;
+                    }
+                }
                 end += 1;
             }
-            if end - t >= min_note_frames + 3 {
-                let dur = ((end - t) as f32 * frame_sec).min(4.0);
+            let clean_end = end.saturating_sub(misses).max(t + 1);
+            if clean_end - t >= min_note_frames + 3 {
+                let dur = ((clean_end - t) as f32 * frame_sec).min(6.0);
                 notes.push(NoteEvent {
                     midi: (p + 21) as u8,
                     time: t as f32 * frame_sec,
                     duration: dur,
-                    velocity: (peak_vel * 0.92).clamp(0.30, 1.0),
+                    velocity: (peak_vel * 0.92).clamp(0.30, 0.94),
                 });
             }
-            t = end;
+            t = clean_end.max(t + 1);
         }
     }
 
-    // 3. Enforce per-stem polyphony cap so dense mixes stay clean & playable
-    notes.sort_by(|a, b| a.time.total_cmp(&b.time).then_with(|| b.velocity.total_cmp(&a.velocity)));
+    // 3. Enforce per-stem polyphony cap
+    notes.sort_by(|a, b| {
+        a.time
+            .total_cmp(&b.time)
+            .then_with(|| b.velocity.total_cmp(&a.velocity))
+    });
     let mut filtered: Vec<NoteEvent> = Vec::with_capacity(notes.len());
     for n in notes {
         let concurrent = filtered
@@ -296,93 +503,139 @@ fn decode_basic_pitch_posteriorgrams(
     filtered
 }
 
-/// Routes neural Basic Pitch notes from the `other` stem into Strings / Brass / Woodwind / Synth
-/// by measuring local FFT harmonic richness, odd/even overtone balance, and attack flux at each note's onset.
-pub fn classify_other_notes_by_timbre(
-    other_mono_44100: &[f32],
-    neural_notes: Vec<NoteEvent>,
-) -> OtherStemSplit {
+/// Fix 4A: Same-pitch short-gap Legato Merge.
+/// Merges consecutive notes of identical MIDI pitch within the same track whenever
+/// `next.time - (prev.time + prev.duration) <= max_gap_sec` (fixes 150ms sidechain/distortion chopping).
+pub fn merge_legato_notes(mut notes: Vec<NoteEvent>, max_gap_sec: f32) -> Vec<NoteEvent> {
+    if notes.len() <= 1 {
+        return notes;
+    }
+    notes.sort_by(|a, b| {
+        a.midi
+            .cmp(&b.midi)
+            .then_with(|| a.time.total_cmp(&b.time))
+    });
+
+    let mut merged: Vec<NoteEvent> = Vec::with_capacity(notes.len());
+    for n in notes {
+        if let Some(last) = merged.last_mut() {
+            let prev_end = last.time + last.duration;
+            let gap = n.time - prev_end;
+            if last.midi == n.midi && gap <= max_gap_sec {
+                let new_end = (n.time + n.duration).max(prev_end);
+                last.duration = (new_end - last.time).min(8.0);
+                last.velocity = last.velocity.max(n.velocity);
+                continue;
+            }
+        }
+        merged.push(n);
+    }
+
+    merged.retain(|n| n.duration >= 0.090);
+    merged.sort_by(|a, b| a.time.total_cmp(&b.time));
+    merged
+}
+
+/// Fix 3: Faithful 6-physical-stem routing for the `other` stem.
+/// Merges fragmented notes first so genuine sustained pads reconstruct their true duration:
+/// - `duration >= 0.45s` -> `strings` (GM 48 sustained harmony/pads)
+/// - `duration < 0.45s`  -> `synth` (GM 81/80 leads, plucks, arps, EDM riffs)
+/// - `brass` & `woodwind` remain cleanly empty (no forced EDM/rock misclassification).
+pub fn route_other_stem_notes(other_notes: Vec<NoteEvent>) -> OtherStemSplit {
+    let pre_merged = merge_legato_notes(other_notes, 0.110);
     let mut strings = Vec::new();
-    let mut brass = Vec::new();
-    let mut woodwind = Vec::new();
     let mut synth = Vec::new();
 
-    if neural_notes.is_empty() || other_mono_44100.len() < 4096 {
-        return OtherStemSplit {
-            strings,
-            brass,
-            woodwind,
-            synth,
-        };
-    }
-
-    let sr = 44100.0f32;
-    let fft_size = 4096usize;
-    let half = fft_size / 2;
-    let bin_hz = sr / fft_size as f32;
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(fft_size);
-    let hann: Vec<f32> = (0..fft_size)
-        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (fft_size - 1) as f32).cos()))
-        .collect();
-    let mut buf = vec![Complex::new(0.0f32, 0.0f32); fft_size];
-    let mut mags = vec![0.0f32; half];
-
-    let sample_harm = |mags: &[f32], freq: f32| -> f32 {
-        let b = (freq / bin_hz).round() as usize;
-        if b < 1 || b + 1 >= mags.len() {
-            return 0.0;
-        }
-        mags[b - 1].max(mags[b]).max(mags[b + 1])
-    };
-
-    for n in neural_notes {
-        let center_sample = ((n.time + (n.duration * 0.25).min(0.12)) * sr) as usize;
-        let start = center_sample
-            .saturating_sub(fft_size / 2)
-            .min(other_mono_44100.len() - fft_size);
-        for i in 0..fft_size {
-            buf[i] = Complex::new(other_mono_44100[start + i] * hann[i], 0.0);
-        }
-        fft.process(&mut buf);
-        for b in 0..half {
-            mags[b] = buf[b].norm();
-        }
-
-        let f0 = 440.0 * 2.0f32.powf((n.midi as f32 - 69.0) / 12.0);
-        let h1 = sample_harm(&mags, f0).max(1e-5);
-        let h2 = sample_harm(&mags, f0 * 2.0);
-        let h3 = sample_harm(&mags, f0 * 3.0);
-        let h4 = sample_harm(&mags, f0 * 4.0);
-        let h5 = sample_harm(&mags, f0 * 5.0);
-
-        let harm_richness = (h2 + h3 + h4) / h1;
-        let odd_ratio = (h3 + h5) / (h2 + h4 + 1e-5);
-
-        if n.midi >= 64 && harm_richness < 0.45 {
-            woodwind.push(n);
-        } else if (50..=82).contains(&n.midi) && harm_richness >= 0.72 && n.duration < 1.35 {
-            brass.push(n);
-        } else if odd_ratio > 1.25 || (n.midi >= 74 && n.duration < 0.55) {
-            synth.push(n);
-        } else {
+    for n in pre_merged {
+        if n.duration >= 0.45 {
             strings.push(n);
+        } else {
+            synth.push(n);
         }
     }
+
+    let strings = merge_legato_notes(strings, 0.130);
+    let synth = merge_legato_notes(synth, 0.100);
 
     OtherStemSplit {
         strings,
-        brass,
-        woodwind,
+        brass: Vec::new(),
+        woodwind: Vec::new(),
         synth,
     }
 }
 
-pub struct OtherStemSplit {
-    pub strings: Vec<NoteEvent>,
-    pub brass: Vec<NoteEvent>,
-    pub woodwind: Vec<NoteEvent>,
-    pub synth: Vec<NoteEvent>,
+/// Fix 4B: Cross-Track Same-Pitch Deduplication across `{piano, guitar, synth, strings}`.
+/// If the exact same MIDI pitch appears in multiple harmonic/melodic tracks within a 50ms window,
+/// keeps ONLY the copy with the highest physical stem energy * velocity score, removing bleed clones.
+pub fn deduplicate_cross_track_notes(
+    piano: &mut Vec<NoteEvent>,
+    guitar: &mut Vec<NoteEvent>,
+    synth: &mut Vec<NoteEvent>,
+    strings: &mut Vec<NoteEvent>,
+    piano_stem: &[f32],
+    guitar_stem: &[f32],
+    other_stem: &[f32],
+) {
+    #[derive(Clone)]
+    struct Tagged {
+        track: u8, // 0=piano, 1=guitar, 2=synth, 3=strings
+        note: NoteEvent,
+        score: f32,
+    }
+
+    let mut all = Vec::with_capacity(piano.len() + guitar.len() + synth.len() + strings.len());
+
+    let mut push_all = |track: u8, list: &Vec<NoteEvent>, stem: &[f32]| {
+        for n in list {
+            let rms = if stem.is_empty() {
+                1.0
+            } else {
+                local_stem_rms(stem, n.time, n.duration).max(1e-4)
+            };
+            let score = rms * (0.4 + 0.6 * n.velocity);
+            all.push(Tagged {
+                track,
+                note: n.clone(),
+                score,
+            });
+        }
+    };
+
+    push_all(0, piano, piano_stem);
+    push_all(1, guitar, guitar_stem);
+    push_all(2, synth, other_stem);
+    push_all(3, strings, other_stem);
+
+    // Highest physical stem energy * velocity wins!
+    all.sort_by(|a, b| b.score.total_cmp(&a.score));
+
+    // Bucket kept notes by MIDI pitch for O(1) lookup
+    let mut kept_by_midi: HashMap<u8, Vec<(u8, f32)>> = HashMap::new();
+    let mut out: [Vec<NoteEvent>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    const WINDOW_SEC: f32 = 0.050; // 50ms cross-track deduplication window
+
+    for item in all {
+        let entry = kept_by_midi.entry(item.note.midi).or_default();
+        let is_dup_other_track = entry
+            .iter()
+            .any(|&(other_track, other_t)| {
+                other_track != item.track && (other_t - item.note.time).abs() <= WINDOW_SEC
+            });
+        if !is_dup_other_track {
+            entry.push((item.track, item.note.time));
+            out[item.track as usize].push(item.note);
+        }
+    }
+
+    for list in &mut out {
+        list.sort_by(|a, b| a.time.total_cmp(&b.time));
+    }
+    let [p, g, sy, st] = out;
+    *piano = p;
+    *guitar = g;
+    *synth = sy;
+    *strings = st;
 }
 
 /// Parabolic interpolation around FFT magnitude peak for sub-bin pitch accuracy (critical for Bass E1-E2!)
@@ -403,7 +656,7 @@ fn peak_freq_interpolated(mags: &[f32], peak_bin: usize, bin_hz: f32) -> f32 {
 }
 
 /// High-resolution polyphonic note extractor (8192-pt FFT = 5.38 Hz bins + parabolic interpolation).
-/// Accurately tracks everything from Bass E1 (MIDI 28) up to Flute/Piano C7 (MIDI 96).
+/// Fallback when Basic Pitch ONNX is unavailable.
 pub fn transcribe_clean_stem(
     mono_44100: &[f32],
     min_midi: u8,
@@ -432,7 +685,7 @@ pub fn transcribe_clean_stem(
     let min_bin = ((min_hz / bin_hz).floor() as usize).max(2);
     let max_bin = ((max_hz / bin_hz).ceil() as usize).min(half - 2);
 
-    let mut active: HashMap<u8, (f32, f32, u8)> = HashMap::new(); // midi -> (start_t, max_vel, miss_frames)
+    let mut active: HashMap<u8, (f32, f32, u8)> = HashMap::new();
     let mut notes = Vec::new();
     let mut buf = vec![Complex::new(0.0f32, 0.0f32); fft_size];
     let mut mags = vec![0.0f32; half];
@@ -509,7 +762,7 @@ pub fn transcribe_clean_stem(
         let mut frame_set = Vec::with_capacity(kept.len());
         for (m, v) in kept {
             frame_set.push(m);
-            let vel = (v / (thresh * 2.8)).clamp(0.32, 1.0);
+            let vel = (v / (thresh * 2.8)).clamp(0.32, 0.95);
             active
                 .entry(m)
                 .and_modify(|e| {
@@ -529,7 +782,7 @@ pub fn transcribe_clean_stem(
                         notes.push(NoteEvent {
                             midi: m,
                             time: info.0,
-                            duration: dur.min(3.5),
+                            duration: dur.min(4.0),
                             velocity: info.1,
                         });
                     }
@@ -542,7 +795,6 @@ pub fn transcribe_clean_stem(
         }
     }
 
-    // Flush remaining active notes at end of track
     let end_t = last_t + (hop as f32 / sr);
     for (m, (start_t, vel, _)) in active {
         let dur = end_t - start_t;
@@ -550,7 +802,7 @@ pub fn transcribe_clean_stem(
             notes.push(NoteEvent {
                 midi: m,
                 time: start_t,
-                duration: dur.min(3.5),
+                duration: dur.min(4.0),
                 velocity: vel,
             });
         }
@@ -560,203 +812,53 @@ pub fn transcribe_clean_stem(
     notes
 }
 
-/// Timbral sub-classifier that splits the `other` stem into 4 distinct musical roles:
-/// - Strings (legato/warm sustained harmonics)
-/// - Brass (bright harmonic-rich mid-high punch, strong 2f/3f/4f overtones)
-/// - Woodwind / Flute (high-register pure fundamental-dominant tones)
-/// - Synth (electronic brilliance, strong odd/high-order partials or sharp arpeggios)
-pub fn split_other_stem_into_4_instruments(other_mono_44100: &[f32]) -> OtherStemSplit {
-    let sr = 44100.0f32;
-    let fft_size = 8192usize;
-    let hop = 2048usize;
-    if other_mono_44100.len() < fft_size {
-        return OtherStemSplit {
-            strings: Vec::new(),
-            brass: Vec::new(),
-            woodwind: Vec::new(),
-            synth: Vec::new(),
-        };
+/// Computes Spectral Flatness Measure (geometric_mean / arithmetic_mean of power spectrum) in [b_lo..=b_hi]
+#[inline]
+fn spectral_flatness(mags: &[f32], b_lo: usize, b_hi: usize) -> f32 {
+    if b_lo > b_hi || b_hi >= mags.len() {
+        return 0.0;
     }
-
-    let mut planner = FftPlanner::<f32>::new();
-    let fft = planner.plan_fft_forward(fft_size);
-    let hann: Vec<f32> = (0..fft_size)
-        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (fft_size - 1) as f32).cos()))
-        .collect();
-
-    let bin_hz = sr / fft_size as f32;
-    let half = fft_size / 2;
-    let min_bin = ((110.0 / bin_hz).floor() as usize).max(2);
-    let max_bin = ((3600.0 / bin_hz).ceil() as usize).min(half - 2);
-
-    let mut buf = vec![Complex::new(0.0f32, 0.0f32); fft_size];
-    let mut mags = vec![0.0f32; half];
-    let mut prev_mags = vec![0.0f32; half];
-
-    // bucket 0: strings, 1: brass, 2: woodwind, 3: synth
-    let mut active: [HashMap<u8, (f32, f32, u8)>; 4] = [
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-        HashMap::new(),
-    ];
-    let mut out: [Vec<NoteEvent>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-    let mut last_t = 0.0f32;
-
-    let sample_harmonic = |mags: &[f32], freq: f32| -> f32 {
-        let bin = (freq / bin_hz).round() as usize;
-        if bin < 1 || bin + 1 >= mags.len() {
-            return 0.0;
-        }
-        mags[bin - 1].max(mags[bin]).max(mags[bin + 1])
-    };
-
-    for (fi, offset) in (0..=(other_mono_44100.len() - fft_size))
-        .step_by(hop)
-        .enumerate()
-    {
-        let t = (fi * hop) as f32 / sr;
-        last_t = t;
-
-        for i in 0..fft_size {
-            buf[i] = Complex::new(other_mono_44100[offset + i] * hann[i], 0.0);
-        }
-        fft.process(&mut buf);
-
-        let mut sum_e = 0.0f32;
-        let mut count_e = 0usize;
-        for b in 0..half {
-            let m = buf[b].norm();
-            mags[b] = m;
-            if b >= min_bin && b <= max_bin {
-                sum_e += m;
-                count_e += 1;
-            }
-        }
-
-        let avg = sum_e / count_e.max(1) as f32;
-        let thresh = (avg * 3.8).max(7.0);
-
-        let mut cands: Vec<(u8, f32, usize)> = Vec::new();
-        for b in min_bin..=max_bin {
-            let v = mags[b];
-            if v > thresh && v >= mags[b - 1] && v >= mags[b + 1] {
-                let freq = peak_freq_interpolated(&mags, b, bin_hz);
-                let midi = (69.0 + 12.0 * (freq / 440.0).log2()).round() as i32;
-                if (45..=96).contains(&midi) {
-                    cands.push((midi as u8, v, b));
-                }
-            }
-        }
-        cands.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-        let mut frame_sets: [Vec<u8>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        let mut used_midi = Vec::new();
-
-        for (midi, v, bin) in cands {
-            if used_midi.contains(&midi) {
-                continue;
-            }
-            if used_midi.len() >= 6 {
-                break;
-            }
-            used_midi.push(midi);
-
-            let f0 = peak_freq_interpolated(&mags, bin, bin_hz);
-            let h2 = sample_harmonic(&mags, f0 * 2.0);
-            let h3 = sample_harmonic(&mags, f0 * 3.0);
-            let h4 = sample_harmonic(&mags, f0 * 4.0);
-            let h5 = sample_harmonic(&mags, f0 * 5.0);
-
-            let harm_richness = (h2 + h3 + h4) / (v + 1e-5);
-            let odd_ratio = (h3 + h5) / (h2 + h4 + 1e-5);
-            let flux = ((v - prev_mags[bin]).max(0.0)) / (v + 1e-5);
-
-            // Timbral routing heuristics across Strings / Brass / Woodwind / Synth
-            let bucket = if midi >= 64 && harm_richness < 0.42 {
-                2 // Woodwind / Flute: pure narrowband upper-register fundamental
-            } else if (50..=82).contains(&midi) && harm_richness >= 0.72 && (flux > 0.35 || h2 + h3 > v * 0.55) {
-                1 // Brass: bright punchy 2nd/3rd/4th harmonic stack
-            } else if (odd_ratio > 1.25 && harm_richness >= 0.45) || (midi >= 74 && flux > 0.48) {
-                3 // Synth: square/saw odd-harmonic richness or crisp high arp
-            } else if flux < 0.32 && (45..=86).contains(&midi) {
-                0 // Strings: smooth sustained legato warmth
-            } else if midi >= 68 {
-                3 // Fallback upper melodic -> Synth
-            } else {
-                0 // Fallback mid harmonic -> Strings
-            };
-
-            let vel = (v / (thresh * 2.8)).clamp(0.32, 1.0);
-            frame_sets[bucket].push(midi);
-            active[bucket]
-                .entry(midi)
-                .and_modify(|e| {
-                    e.1 = e.1.max(vel);
-                    e.2 = 0;
-                })
-                .or_insert((t, vel, 0));
-        }
-
-        for b_idx in 0..4 {
-            let mut to_remove = Vec::new();
-            for (&m, info) in active[b_idx].iter_mut() {
-                if !frame_sets[b_idx].contains(&m) {
-                    info.2 += 1;
-                    if info.2 > 1 {
-                        let dur = t - info.0;
-                        if dur >= 0.08 {
-                            out[b_idx].push(NoteEvent {
-                                midi: m,
-                                time: info.0,
-                                duration: dur.min(3.4),
-                                velocity: info.1,
-                            });
-                        }
-                        to_remove.push(m);
-                    }
-                }
-            }
-            for m in to_remove {
-                active[b_idx].remove(&m);
-            }
-        }
-
-        prev_mags.copy_from_slice(&mags);
+    let count = (b_hi - b_lo + 1) as f64;
+    let mut sum_p = 0.0f64;
+    let mut sum_log_p = 0.0f64;
+    for &m in &mags[b_lo..=b_hi] {
+        let p = (m as f64) * (m as f64) + 1e-12;
+        sum_p += p;
+        sum_log_p += p.ln();
     }
-
-    let end_t = last_t + (hop as f32 / sr);
-    for b_idx in 0..4 {
-        for (m, (start_t, vel, _)) in active[b_idx].drain() {
-            let dur = end_t - start_t;
-            if dur >= 0.08 {
-                out[b_idx].push(NoteEvent {
-                    midi: m,
-                    time: start_t,
-                    duration: dur.min(3.4),
-                    velocity: vel,
-                });
-            }
-        }
-        out[b_idx].sort_by(|a, b| a.time.total_cmp(&b.time));
+    let arith = sum_p / count;
+    if arith <= 1e-11 {
+        return 0.0;
     }
-
-    let [strings, brass, woodwind, synth] = out;
-    OtherStemSplit {
-        strings,
-        brass,
-        woodwind,
-        synth,
-    }
+    let geom = (sum_log_p / count).exp();
+    (geom / arith).clamp(0.0, 1.0) as f32
 }
 
-/// Extracts 7 drum kit voices (Kick, Low Tom, Snare, High Tom, Hi-Hat, Ride, Crash)
-/// using Hann-windowed STFT spectral flux from the isolated drums stem.
+fn percentile_sorted(sorted: &[f32], q: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f32 * q.clamp(0.0, 1.0)).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Fix 2: Anti-spam, Spectral-Flatness-filtered, Locally-Adaptive Drum Extractor with
+/// True Dynamic Quantile Velocity Mapping (MIDI 52–116, accents up to 120; never locked at 127).
+/// - Minimum cooldowns: Kick >= 140ms, Snare >= 140ms, Hi-Hat >= 100ms, Tom/Ride >= 200ms, Crash >= 350ms
+/// - Sliding local adaptive threshold: `local_mean + 1.8 * local_std`
+/// - Spectral Flatness filtering on snare/hi-hat/toms to reject distorted guitar spikes & EDM noise sweeps
+/// - 30ms concurrency cap: at most 3 simultaneous drum voices per 30ms window
+/// - Musical density target: 2–6 hits/sec on full songs
 pub fn extract_drum_events(drums_mono_44100: &[f32]) -> Vec<DrumEvent> {
     let sr = 44100.0f32;
     let fft_size = 2048usize;
-    let hop = 1024usize;
+    let hop = 512usize; // ~11.6ms frame step for tight onset timing & 30ms concurrency enforcement
     if drums_mono_44100.len() < fft_size {
+        return Vec::new();
+    }
+
+    let rms = compute_rms(drums_mono_44100);
+    if rms < 2e-4 {
         return Vec::new();
     }
 
@@ -766,195 +868,452 @@ pub fn extract_drum_events(drums_mono_44100: &[f32]) -> Vec<DrumEvent> {
         .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / (fft_size - 1) as f32).cos()))
         .collect();
 
+    let half = fft_size / 2;
     let bin_hz = sr / fft_size as f32;
-    let kick_max = (125.0 / bin_hz) as usize;
-    let low_tom_min = (126.0 / bin_hz) as usize;
-    let low_tom_max = (210.0 / bin_hz) as usize;
-    let snare_min = (211.0 / bin_hz) as usize;
-    let snare_max = (950.0 / bin_hz) as usize;
-    let crack_min = (1800.0 / bin_hz) as usize;
-    let crack_max = (4200.0 / bin_hz) as usize;
-    let ride_min = (3400.0 / bin_hz) as usize;
-    let ride_max = (6400.0 / bin_hz) as usize;
-    let hat_min = (6500.0 / bin_hz) as usize;
+    let hz_to_bin = |hz: f32| -> usize { ((hz / bin_hz).round() as usize).clamp(1, half - 1) };
+
+    let kick_lo = hz_to_bin(35.0);
+    let kick_hi = hz_to_bin(125.0);
+    let ltom_lo = hz_to_bin(125.0);
+    let ltom_hi = hz_to_bin(220.0);
+    let snare_b_lo = hz_to_bin(180.0);
+    let snare_b_hi = hz_to_bin(850.0);
+    let htom_lo = hz_to_bin(220.0);
+    let htom_hi = hz_to_bin(480.0);
+    let crack_lo = hz_to_bin(1800.0);
+    let crack_hi = hz_to_bin(5500.0);
+    let ride_lo = hz_to_bin(3400.0);
+    let ride_hi = hz_to_bin(6500.0);
+    let hat_lo = hz_to_bin(6800.0);
+    let hat_hi = hz_to_bin(16000.0);
+
+    let num_frames = (drums_mono_44100.len() - fft_size) / hop + 1;
+    if num_frames < 5 {
+        return Vec::new();
+    }
+
+    // 7 feature channels: 0=kick, 1=tom_low, 2=snare, 3=tom_high, 4=hihat, 5=ride, 6=crash
+    let mut flux = vec![[0.0f32; 7]; num_frames];
+    let mut band_energy = vec![[0.0f32; 7]; num_frames];
+    let mut sfm_snare = vec![0.0f32; num_frames];
+    let mut sfm_hat = vec![0.0f32; num_frames];
+    let mut sfm_tom = vec![0.0f32; num_frames];
 
     let mut buf = vec![Complex::new(0.0f32, 0.0f32); fft_size];
-    let mut prev = [0.0f32; 6]; // kick, low_tom, snare, crack, ride, hat
-    let mut last_t = [-1.0f32; 6];
-    let mut events = Vec::new();
+    let mut mags = vec![0.0f32; half];
+    let mut prev_mags = vec![0.0f32; half];
 
-    for (fi, offset) in (0..=(drums_mono_44100.len() - fft_size))
-        .step_by(hop)
-        .enumerate()
-    {
-        let t = (fi * hop) as f32 / sr;
+    // Pass 1: Extract half-wave rectified spectral flux + band energies + Spectral Flatness Measures
+    for fi in 0..num_frames {
+        let offset = fi * hop;
         for i in 0..fft_size {
             buf[i] = Complex::new(drums_mono_44100[offset + i] * hann[i], 0.0);
         }
         fft.process(&mut buf);
+        for b in 0..half {
+            mags[b] = buf[b].norm();
+        }
 
-        let mut e = [0.0f32; 6];
-        for b in 1..(fft_size / 2) {
-            let m = buf[b].norm();
-            if b <= kick_max {
-                e[0] += m;
-            } else if b >= low_tom_min && b <= low_tom_max {
-                e[1] += m;
-            } else if b >= snare_min && b <= snare_max {
-                e[2] += m;
+        let band_flux_and_e = |lo: usize, hi: usize| -> (f32, f32) {
+            let mut f = 0.0f32;
+            let mut e = 0.0f32;
+            for b in lo..=hi {
+                let m = mags[b];
+                e += m;
+                let d = m - prev_mags[b];
+                if d > 0.0 {
+                    f += d;
+                }
             }
-            if b >= crack_min && b <= crack_max {
-                e[3] += m;
-            }
-            if b >= ride_min && b <= ride_max {
-                e[4] += m;
-            }
-            if b >= hat_min {
-                e[5] += m;
+            (f, e)
+        };
+
+        let (kf, ke) = band_flux_and_e(kick_lo, kick_hi);
+        let (ltf, lte) = band_flux_and_e(ltom_lo, ltom_hi);
+        let (sbf, sbe) = band_flux_and_e(snare_b_lo, snare_b_hi);
+        let (htf, hte) = band_flux_and_e(htom_lo, htom_hi);
+        let (crf, cre) = band_flux_and_e(crack_lo, crack_hi);
+        let (rf, re) = band_flux_and_e(ride_lo, ride_hi);
+        let (hf, he) = band_flux_and_e(hat_lo, hat_hi);
+
+        if fi > 0 {
+            flux[fi][0] = kf;
+            flux[fi][1] = ltf;
+            // Snare requires both body punch AND genuine high-mid snare-wire crack (rejects guitar body bleed)
+            flux[fi][2] = if crf > 2.2 && sbf > 2.0 && crf >= sbf * 0.20 {
+                sbf * 0.45 + crf * 0.70
+            } else {
+                0.0
+            };
+            flux[fi][3] = htf;
+            flux[fi][4] = hf;
+            flux[fi][5] = rf;
+            // Crash requires wide broadband splash across BOTH ride and hihat ranges
+            flux[fi][6] = if rf > 6.5 && hf > 6.5 { rf + hf } else { 0.0 };
+        }
+
+        band_energy[fi] = [ke, lte, sbe + cre, hte, he, re, re + he];
+        sfm_snare[fi] = spectral_flatness(&mags, crack_lo, crack_hi);
+        sfm_hat[fi] = spectral_flatness(&mags, hat_lo, hat_hi);
+        sfm_tom[fi] = spectral_flatness(&mags, ltom_lo, htom_hi);
+
+        prev_mags.copy_from_slice(&mags);
+    }
+
+    // Compute per-channel global floors (robust to quiet songs & loud mastered tracks alike)
+    let mut global_floor = [0.0f32; 7];
+    let mut p95_flux = [1.0f32; 7];
+    for c in 0..7 {
+        let mut vals: Vec<f32> = flux.iter().map(|f| f[c]).filter(|&v| v > 0.0).collect();
+        if vals.is_empty() {
+            global_floor[c] = f32::INFINITY;
+            continue;
+        }
+        vals.sort_by(|a, b| a.total_cmp(b));
+        let p75 = percentile_sorted(&vals, 0.75);
+        let p95 = percentile_sorted(&vals, 0.95).max(1e-3);
+        p95_flux[c] = p95;
+        // Minimum global floor prevents triggers during quiet breaths / reverb tails
+        let (min_abs, p95_ratio) = match c {
+            0 => (4.5, 0.30),  // kick
+            2 => (8.0, 0.42),  // snare (strict against distorted guitar chugs)
+            4 => (4.2, 0.28),  // hihat
+            6 => (20.0, 0.64), // crash (genuine big cymbal accents only)
+            _ => (6.5, 0.38),  // toms / ride
+        };
+        global_floor[c] = (p75 * 1.55).max(p95 * p95_ratio).max(min_abs);
+    }
+
+    // Pass 2: Sliding local adaptive threshold (`local_mean + k * local_std`) + SFM filtering + Cooldowns
+    const WIN_HALF: usize = 35; // +/- 0.40s local window
+    let cooldowns = [0.150f32, 0.220, 0.165, 0.220, 0.115, 0.220, 0.850];
+    let std_mult = [2.05f32, 2.35, 2.40, 2.35, 2.05, 2.35, 2.65];
+    let mut last_t = [-10.0f32; 7];
+
+    #[derive(Clone)]
+    struct RawHit {
+        kind: &'static str,
+        midi: u8,
+        time: f32,
+        duration: f32,
+        strength: f32,
+        norm_priority: f32,
+        is_core: bool,
+    }
+
+    let mut raw_hits: Vec<RawHit> = Vec::new();
+    let frame_sec = hop as f32 / sr;
+
+    // Precompute prefix sums of flux & flux^2 per channel for O(1) sliding mean/std!
+    let mut pref_sum = vec![vec![0.0f64; num_frames + 1]; 7];
+    let mut pref_sq = vec![vec![0.0f64; num_frames + 1]; 7];
+    for c in 0..7 {
+        for fi in 0..num_frames {
+            let v = flux[fi][c] as f64;
+            pref_sum[c][fi + 1] = pref_sum[c][fi] + v;
+            pref_sq[c][fi + 1] = pref_sq[c][fi] + v * v;
+        }
+    }
+
+    let local_thresh = |c: usize, fi: usize| -> f32 {
+        let lo = fi.saturating_sub(WIN_HALF);
+        let hi = (fi + WIN_HALF + 1).min(num_frames);
+        let cnt = (hi - lo).max(1) as f64;
+        let mean = (pref_sum[c][hi] - pref_sum[c][lo]) / cnt;
+        let mean_sq = (pref_sq[c][hi] - pref_sq[c][lo]) / cnt;
+        let var = (mean_sq - mean * mean).max(0.0);
+        let std = var.sqrt();
+        ((mean + std_mult[c] as f64 * std) as f32).max(global_floor[c])
+    };
+
+    for fi in 1..(num_frames - 1) {
+        let t = fi as f32 * frame_sec;
+
+        let is_peak = |c: usize| -> bool {
+            let v = flux[fi][c];
+            v > 0.0 && v >= flux[fi - 1][c] && v >= flux[fi + 1][c]
+        };
+
+        let mut kicked_here = false;
+        let mut snared_here = false;
+        let mut crashed_here = false;
+
+        // 0. Kick (cooldown >= 145ms)
+        if is_peak(0) && t - last_t[0] >= cooldowns[0] {
+            let v = flux[fi][0];
+            let th = local_thresh(0, fi);
+            let crest = v / (band_energy[fi][0] + 1e-4);
+            if v > th && crest >= 0.20 {
+                raw_hits.push(RawHit {
+                    kind: "kick",
+                    midi: 36,
+                    time: t,
+                    duration: 0.18,
+                    strength: v / p95_flux[0],
+                    norm_priority: (v / th) * 1.32,
+                    is_core: true,
+                });
+                last_t[0] = t;
+                kicked_here = true;
             }
         }
 
-        let mut flux = [0.0f32; 6];
-        for k in 0..6 {
-            flux[k] = (e[k] - prev[k]).max(0.0);
-            prev[k] = prev[k] * 0.65 + e[k] * 0.35;
-        }
-
-        // Kick
-        if flux[0] > 18.0 && t - last_t[0] > 0.14 {
-            events.push(DrumEvent {
-                kind: "kick".into(),
-                midi: 36,
-                time: t,
-                duration: 0.18,
-                velocity: (flux[0] / 65.0).clamp(0.4, 1.0),
-            });
-            last_t[0] = t;
-        }
-
-        // Low Tom (strong 126-210Hz punch without simultaneous kick dominance)
-        if flux[1] > 14.0 && flux[1] > flux[0] * 0.72 && t - last_t[1] > 0.17 {
-            events.push(DrumEvent {
-                kind: "tom_low".into(),
-                midi: 43,
-                time: t,
-                duration: 0.22,
-                velocity: (flux[1] / 52.0).clamp(0.4, 1.0),
-            });
-            last_t[1] = t;
-        }
-
-        // Snare vs High Tom (Snare has strong high-mid crack 1.8-4.2kHz; High Tom is warmer)
-        if flux[2] > 18.0 && t - last_t[2] > 0.14 {
-            if flux[3] > 10.0 {
-                events.push(DrumEvent {
-                    kind: "snare".into(),
+        // 2. Snare (cooldown >= 160ms + Spectral Flatness >= 0.22 rejects tonal distorted guitar spikes)
+        if is_peak(2) && t - last_t[2] >= cooldowns[2] {
+            let v = flux[fi][2];
+            let th = local_thresh(2, fi);
+            let sfm = sfm_snare[fi];
+            let crest = v / (band_energy[fi][2] + 1e-4);
+            if v > th && (0.22..=0.82).contains(&sfm) && crest >= 0.26 {
+                raw_hits.push(RawHit {
+                    kind: "snare",
                     midi: 38,
                     time: t,
                     duration: 0.16,
-                    velocity: ((flux[2] + flux[3] * 0.5) / 72.0).clamp(0.4, 1.0),
+                    strength: v / p95_flux[2],
+                    norm_priority: (v / th) * 1.25,
+                    is_core: true,
                 });
-            } else {
-                events.push(DrumEvent {
-                    kind: "tom_high".into(),
-                    midi: 48,
-                    time: t,
-                    duration: 0.20,
-                    velocity: (flux[2] / 60.0).clamp(0.4, 1.0),
-                });
+                last_t[2] = t;
+                snared_here = true;
             }
-            last_t[2] = t;
         }
 
-        // Crash / Hi-Hat / Ride
-        let cymbal_flux = flux[4] + flux[5];
-        if flux[5] > 14.0 && cymbal_flux > 38.0 && t - last_t[5] > 0.30 {
-            events.push(DrumEvent {
-                kind: "crash".into(),
-                midi: 49,
-                time: t,
-                duration: 0.36,
-                velocity: (cymbal_flux / 85.0).clamp(0.5, 1.0),
-            });
-            last_t[5] = t;
-            last_t[4] = t;
-        } else if flux[5] > 12.0 && t - last_t[5] > 0.10 {
-            events.push(DrumEvent {
-                kind: "hihat".into(),
-                midi: 42,
-                time: t,
-                duration: 0.10,
-                velocity: (flux[5] / 46.0).clamp(0.35, 1.0),
-            });
-            last_t[5] = t;
-        } else if flux[4] > 15.0 && flux[4] > flux[5] * 1.15 && t - last_t[4] > 0.14 {
-            events.push(DrumEvent {
-                kind: "ride".into(),
-                midi: 51,
-                time: t,
-                duration: 0.24,
-                velocity: (flux[4] / 52.0).clamp(0.38, 1.0),
-            });
-            last_t[4] = t;
+        // 1. Low Tom (cooldown >= 220ms, tonal membrane SFM <= 0.46, not masked by kick)
+        if !kicked_here && is_peak(1) && t - last_t[1] >= cooldowns[1] && t - last_t[0] >= 0.035 {
+            let v = flux[fi][1];
+            let th = local_thresh(1, fi);
+            let crest = v / (band_energy[fi][1] + 1e-4);
+            if v > th && v > flux[fi][0] * 1.15 && sfm_tom[fi] <= 0.46 && crest >= 0.30 {
+                raw_hits.push(RawHit {
+                    kind: "tom_low",
+                    midi: 43,
+                    time: t,
+                    duration: 0.20,
+                    strength: v / p95_flux[1],
+                    norm_priority: (v / th) * 0.90,
+                    is_core: false,
+                });
+                last_t[1] = t;
+            }
+        }
+
+        // 3. High Tom (cooldown >= 220ms, tonal membrane SFM <= 0.45, not masked by snare)
+        if !snared_here && is_peak(3) && t - last_t[3] >= cooldowns[3] && t - last_t[2] >= 0.035 {
+            let v = flux[fi][3];
+            let th = local_thresh(3, fi);
+            let crest = v / (band_energy[fi][3] + 1e-4);
+            if v > th && sfm_tom[fi] <= 0.45 && sfm_snare[fi] < 0.20 && crest >= 0.30 {
+                raw_hits.push(RawHit {
+                    kind: "tom_high",
+                    midi: 48,
+                    time: t,
+                    duration: 0.18,
+                    strength: v / p95_flux[3],
+                    norm_priority: (v / th) * 0.88,
+                    is_core: false,
+                });
+                last_t[3] = t;
+            }
+        }
+
+        // 6. Crash (cooldown >= 850ms, genuine high-energy cymbal crash only so hi-hats aren't stolen)
+        if is_peak(6) && t - last_t[6] >= cooldowns[6] {
+            let v = flux[fi][6];
+            let th = local_thresh(6, fi);
+            let crest = v / (band_energy[fi][6] + 1e-4);
+            if v > th * 1.50 && v > p95_flux[6] * 0.85 && sfm_hat[fi] >= 0.24 && crest >= 0.32 {
+                raw_hits.push(RawHit {
+                    kind: "crash",
+                    midi: 49,
+                    time: t,
+                    duration: 0.34,
+                    strength: v / p95_flux[6],
+                    norm_priority: (v / th) * 1.05,
+                    is_core: false,
+                });
+                last_t[6] = t;
+                last_t[4] = t;
+                last_t[5] = t;
+                crashed_here = true;
+            }
+        }
+
+        // 4. Hi-Hat (cooldown >= 110ms, SFM >= 0.18 + sharp crest rejects EDM white-noise risers)
+        if !crashed_here && is_peak(4) && t - last_t[4] >= cooldowns[4] {
+            let v = flux[fi][4];
+            let th = local_thresh(4, fi);
+            let crest = v / (band_energy[fi][4] + 1e-4);
+            if v > th && sfm_hat[fi] >= 0.18 && crest >= 0.24 {
+                raw_hits.push(RawHit {
+                    kind: "hihat",
+                    midi: 42,
+                    time: t,
+                    duration: 0.10,
+                    strength: v / p95_flux[4],
+                    norm_priority: (v / th) * 1.02,
+                    is_core: false,
+                });
+                last_t[4] = t;
+            }
+        }
+
+        // 5. Ride (cooldown >= 220ms, metallic mid-high ping distinct from hi-hat)
+        if !crashed_here && is_peak(5) && t - last_t[5] >= cooldowns[5] && t - last_t[4] >= 0.035 {
+            let v = flux[fi][5];
+            let th = local_thresh(5, fi);
+            let crest = v / (band_energy[fi][5] + 1e-4);
+            if v > th && v > flux[fi][4] * 1.30 && sfm_snare[fi] >= 0.18 && crest >= 0.25 {
+                raw_hits.push(RawHit {
+                    kind: "ride",
+                    midi: 51,
+                    time: t,
+                    duration: 0.22,
+                    strength: v / p95_flux[5],
+                    norm_priority: (v / th) * 0.88,
+                    is_core: false,
+                });
+                last_t[5] = t;
+            }
         }
     }
+
+    if raw_hits.is_empty() {
+        return Vec::new();
+    }
+
+    // Pass 3: Enforce 30ms concurrency cap (at most 3 simultaneous drum voices within any 30ms window)
+    raw_hits.sort_by(|a, b| b.norm_priority.total_cmp(&a.norm_priority));
+    let mut kept: Vec<RawHit> = Vec::with_capacity(raw_hits.len());
+    for hit in raw_hits {
+        let concurrent = kept
+            .iter()
+            .filter(|other| (other.time - hit.time).abs() <= 0.030)
+            .count();
+        if concurrent < 3 {
+            kept.push(hit);
+        }
+    }
+
+    // Pass 4: Density ceiling guard (keeps dense industrial/EDM tracks cleanly within <= 6.0 hits/sec)
+    let track_dur = (drums_mono_44100.len() as f32 / sr).max(1.0);
+    let max_hits = ((track_dur * 5.8).ceil() as usize).max(12);
+    if kept.len() > max_hits {
+        let (mut core, mut secondary): (Vec<RawHit>, Vec<RawHit>) =
+            kept.into_iter().partition(|h| h.is_core);
+        let budget_sec = max_hits.saturating_sub(core.len());
+        secondary.sort_by(|a, b| b.norm_priority.total_cmp(&a.norm_priority));
+        secondary.truncate(budget_sec);
+        core.extend(secondary);
+        kept = core;
+    }
+
+    // Pass 5: True dynamic velocity mapping via 10%–95% quantiles -> MIDI 52–116 (accents up to 120)
+    let mut strengths: Vec<f32> = kept.iter().map(|h| h.strength).collect();
+    strengths.sort_by(|a, b| a.total_cmp(b));
+    let q10 = percentile_sorted(&strengths, 0.10);
+    let q95 = percentile_sorted(&strengths, 0.95).max(q10 + 1e-4);
+    let q995 = percentile_sorted(&strengths, 0.995).max(q95 + 1e-4);
+
+    let mut events: Vec<DrumEvent> = kept
+        .into_iter()
+        .map(|h| {
+            let midi_vel = if h.strength <= q95 {
+                let t = ((h.strength - q10) / (q95 - q10)).clamp(0.0, 1.0);
+                52.0 + t * (116.0 - 52.0)
+            } else {
+                let t = ((h.strength - q95) / (q995 - q95)).clamp(0.0, 1.0);
+                116.0 + t * (120.0 - 116.0)
+            };
+            let vel_norm = (midi_vel.clamp(48.0, 120.0)) / 127.0;
+            DrumEvent {
+                kind: h.kind.into(),
+                midi: h.midi,
+                time: h.time,
+                duration: h.duration,
+                velocity: vel_norm,
+            }
+        })
+        .collect();
 
     events.sort_by(|a, b| a.time.total_cmp(&b.time));
     events
 }
 
-/// Estimates song BPM (65-185 BPM) via onset envelope autocorrelation
+/// Estimates song BPM (65-185 BPM) via same-piece & kick/snare inter-onset interval histogram
 pub fn estimate_bpm(drums: &[DrumEvent], fallback_audio: &[f32]) -> f32 {
-    let mut onsets: Vec<f32> = drums
+    let kicks: Vec<f32> = drums
+        .iter()
+        .filter(|d| d.kind == "kick")
+        .map(|d| d.time)
+        .collect();
+    let snares: Vec<f32> = drums
+        .iter()
+        .filter(|d| d.kind == "snare")
+        .map(|d| d.time)
+        .collect();
+    let mut combined: Vec<f32> = drums
         .iter()
         .filter(|d| d.kind == "kick" || d.kind == "snare")
         .map(|d| d.time)
         .collect();
 
-    if onsets.len() < 8 && fallback_audio.len() > 44100 * 4 {
-        // Fallback: simple RMS onset envelope on mono audio
+    if combined.len() < 8 && fallback_audio.len() > 44100 * 4 {
         let hop = 1024usize;
         let mut prev_rms = 0.0f32;
         for (i, chunk) in fallback_audio.chunks(hop).enumerate() {
             let rms = (chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len() as f32).sqrt();
             if rms > prev_rms * 1.45 && rms > 0.06 {
-                onsets.push((i * hop) as f32 / 44100.0);
+                combined.push((i * hop) as f32 / 44100.0);
             }
             prev_rms = prev_rms * 0.75 + rms * 0.25;
         }
     }
 
-    if onsets.len() < 6 {
+    if combined.len() < 6 {
         return 120.0;
     }
 
-    // Build inter-onset interval histogram folded into [65, 185] BPM
     let mut scores = [0.0f32; 121]; // idx = bpm - 65
-    for i in 0..onsets.len() {
-        for j in (i + 1)..onsets.len().min(i + 12) {
-            let dt = onsets[j] - onsets[i];
-            if dt < 0.25 || dt > 1.5 {
-                continue;
-            }
-            let mut bpm = 60.0 / dt;
-            while bpm < 65.0 {
-                bpm *= 2.0;
-            }
-            while bpm > 185.0 {
-                bpm *= 0.5;
-            }
-            let center = bpm.round() as i32 - 65;
-            for delta in -2..=2 {
-                let idx = center + delta;
-                if (0..121).contains(&idx) {
-                    let weight = match delta.abs() {
-                        0 => 1.0,
-                        1 => 0.6,
-                        _ => 0.25,
-                    };
-                    scores[idx as usize] += weight;
+    let mut vote_series = |series: &[f32], scale: f32, max_ahead: usize| {
+        for i in 0..series.len() {
+            for j in (i + 1)..series.len().min(i + max_ahead) {
+                let dt = series[j] - series[i];
+                if dt < 0.24 || dt > 1.60 {
+                    continue;
+                }
+                let mut bpm = 60.0 / dt;
+                while bpm < 70.0 {
+                    bpm *= 2.0;
+                }
+                while bpm > 180.0 {
+                    bpm *= 0.5;
+                }
+                let center = bpm.round() as i32 - 65;
+                for delta in -2..=2 {
+                    let idx = center + delta;
+                    if (0..121).contains(&idx) {
+                        let w = match delta.abs() {
+                            0 => 1.0,
+                            1 => 0.55,
+                            _ => 0.20,
+                        };
+                        scores[idx as usize] += w * scale;
+                    }
                 }
             }
+        }
+    };
+
+    vote_series(&kicks, 1.45, 5);
+    vote_series(&snares, 1.30, 4);
+    vote_series(&combined, 0.75, 6);
+
+    // Gentle tempo-octave prior (prevents 2/3-subharmonic ~78-82 BPM artifacts from beating true 115-165 BPM groove)
+    for (idx, sc) in scores.iter_mut().enumerate() {
+        let bpm = (idx + 65) as f32;
+        if (92.0..=168.0).contains(&bpm) {
+            *sc *= 1.14;
         }
     }
 
@@ -980,7 +1339,6 @@ mod tests {
 
     #[test]
     fn detects_low_bass_e1_pitch_accurately() {
-        // E1 = 41.203 Hz = MIDI 28 (previously missed by 4096-pt FFT empty bins!)
         let wave = sine_wave(41.203, 0.8, 0.85);
         let notes = transcribe_clean_stem(&wave, 28, 60, 2, false, false);
         assert!(
@@ -990,18 +1348,84 @@ mod tests {
     }
 
     #[test]
-    fn splits_pure_high_flute_tone_into_woodwind() {
-        // Pure fundamental C6 (1046.5 Hz, MIDI 84) with zero overtones -> woodwind
-        let wave = sine_wave(1046.5, 0.7, 0.8);
-        let split = split_other_stem_into_4_instruments(&wave);
-        assert!(
-            split.woodwind.iter().any(|n| n.midi == 84),
-            "expected MIDI 84 in woodwind, got woodwind={:?}, strings={:?}, brass={:?}, synth={:?}",
-            split.woodwind,
-            split.strings,
-            split.brass,
-            split.synth
+    fn routes_other_stem_to_synth_and_sustained_strings_only() {
+        let notes = vec![
+            NoteEvent { midi: 72, time: 0.1, duration: 0.22, velocity: 0.8 },
+            NoteEvent { midi: 60, time: 0.5, duration: 0.75, velocity: 0.7 },
+        ];
+        let split = route_other_stem_notes(notes);
+        assert_eq!(split.synth.len(), 1);
+        assert_eq!(split.strings.len(), 1);
+        assert!(split.brass.is_empty());
+        assert!(split.woodwind.is_empty());
+    }
+
+    #[test]
+    fn legato_merge_combines_short_gap_same_pitch() {
+        let notes = vec![
+            NoteEvent { midi: 64, time: 1.0, duration: 0.18, velocity: 0.65 },
+            NoteEvent { midi: 64, time: 1.25, duration: 0.20, velocity: 0.85 }, // gap 70ms <= 100ms
+            NoteEvent { midi: 64, time: 1.70, duration: 0.18, velocity: 0.70 }, // gap 250ms > 100ms
+        ];
+        let merged = merge_legato_notes(notes, 0.100);
+        assert_eq!(merged.len(), 2);
+        assert!((merged[0].duration - 0.45).abs() < 0.01);
+        assert!((merged[0].velocity - 0.85).abs() < 0.01);
+    }
+
+    #[test]
+    fn cross_track_dedup_keeps_strongest_physical_stem() {
+        let mut piano = vec![NoteEvent { midi: 69, time: 0.50, duration: 0.3, velocity: 0.85 }];
+        let mut guitar = vec![NoteEvent { midi: 69, time: 0.52, duration: 0.3, velocity: 0.80 }];
+        let mut synth = vec![NoteEvent { midi: 69, time: 0.49, duration: 0.3, velocity: 0.75 }];
+        let mut strings = Vec::new();
+        let piano_stem = vec![0.02f32; 44100]; // quiet bleed
+        let guitar_stem = vec![0.45f32; 44100]; // dominant guitar!
+        let other_stem = vec![0.05f32; 44100];
+
+        deduplicate_cross_track_notes(
+            &mut piano,
+            &mut guitar,
+            &mut synth,
+            &mut strings,
+            &piano_stem,
+            &guitar_stem,
+            &other_stem,
         );
+        assert_eq!(guitar.len(), 1);
+        assert!(piano.is_empty());
+        assert!(synth.is_empty());
+    }
+
+    #[test]
+    fn rms_gate_silences_below_minus_26db_bleed() {
+        let quiet_vocals = sine_wave(440.0, 0.5, 0.01); // RMS ~0.007 vs mix 0.25 -> -31 dB
+        let gated = prepare_gated_stem(&quiet_vocals, 0.25, -26.0);
+        assert!(gated.is_silent, "expected -31dB bleed to be silenced, rel_db={}", gated.rel_db);
+    }
+
+    #[test]
+    fn drum_extractor_maps_dynamic_velocities_and_never_locks_127() {
+        let sr = 44100usize;
+        let mut audio = vec![0.0f32; sr * 4]; // 4s
+        // Inject 8 kicks at 120 BPM with varying amplitudes
+        let amps = [0.25f32, 0.40, 0.55, 0.70, 0.35, 0.85, 0.45, 0.95];
+        for (i, &amp) in amps.iter().enumerate() {
+            let start = i * (sr / 2) + 2000;
+            for j in 0..2200 {
+                if start + j < audio.len() {
+                    let t = j as f32 / sr as f32;
+                    let env = (-t * 24.0).exp();
+                    audio[start + j] += amp * env * (2.0 * std::f32::consts::PI * 70.0 * t).sin();
+                }
+            }
+        }
+        let events = extract_drum_events(&audio);
+        assert!(events.len() >= 4 && events.len() <= 24, "unexpected count: {}", events.len());
+        let max_midi = events.iter().map(|e| (e.velocity * 127.0).round() as u8).max().unwrap();
+        let min_midi = events.iter().map(|e| (e.velocity * 127.0).round() as u8).min().unwrap();
+        assert!(max_midi <= 120, "velocity must not lock at 127, got {max_midi}");
+        assert!(max_midi > min_midi + 15, "expected dynamic velocity range, got {min_midi}..{max_midi}");
     }
 
     #[test]

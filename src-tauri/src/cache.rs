@@ -2,10 +2,10 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 2;
+pub const CACHE_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NoteEvent {
@@ -130,11 +130,33 @@ pub fn load_cached_result(base_cache: &Path, cache_key: &str) -> Option<Analysis
     Some(parsed)
 }
 
+/// Atomically writes bytes to `dest` by writing a sibling `.tmp` file, flushing to disk, and renaming.
+/// Prevents half-written / corrupted stems or JSON if the phone app is interrupted mid-transfer.
+pub fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        "{}.tmp",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cache_file")
+    );
+    let tmp_path = dest.with_file_name(tmp_name);
+    {
+        let mut f = File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp_path, dest)?;
+    Ok(())
+}
+
 pub fn save_cached_result(base_cache: &Path, result: &AnalysisResult) -> Result<()> {
     let dir = song_cache_dir(base_cache, &result.song_hash);
     fs::create_dir_all(&dir)?;
-    let raw = serde_json::to_string(result)?;
-    fs::write(dir.join("analysis.json"), raw)?;
+    let raw = serde_json::to_vec(result)?;
+    write_bytes_atomic(&dir.join("analysis.json"), &raw)?;
     Ok(())
 }
 
@@ -202,4 +224,70 @@ pub fn clear_song_cache(base_cache: &Path) -> Result<u64> {
     let freed = dir_size_bytes(&root);
     fs::remove_dir_all(&root)?;
     Ok(freed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_persists_stems_and_analysis_without_leaving_tmp() {
+        let base = std::env::temp_dir().join(format!(
+            "aerostage_atomic_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let hash = "test1234567890_gpu";
+        let dir = song_cache_dir(&base, hash);
+
+        let mut stem_paths = Vec::new();
+        for name in ["drums", "bass", "guitar", "piano", "vocals", "other"] {
+            let p = dir.join(format!("{name}.mp3"));
+            write_bytes_atomic(&p, b"FAKE_MP3_BYTES").expect("atomic stem write");
+            assert!(p.exists());
+            assert!(!dir.join(format!("{name}.mp3.tmp")).exists());
+            stem_paths.push(p.to_string_lossy().to_string());
+        }
+
+        let res = AnalysisResult {
+            schema_version: CACHE_SCHEMA_VERSION,
+            song_hash: hash.to_string(),
+            title: "RTX 4060 Studio Test".to_string(),
+            duration: 120.0,
+            bpm: 124.0,
+            mode: "remote_gpu_bs_roformer".to_string(),
+            accelerator: "RTX 4060 8GB (FP16)".to_string(),
+            stems: StemPaths {
+                drums: stem_paths[0].clone(),
+                bass: stem_paths[1].clone(),
+                guitar: stem_paths[2].clone(),
+                piano: stem_paths[3].clone(),
+                vocals: stem_paths[4].clone(),
+                other: stem_paths[5].clone(),
+            },
+            piano: vec![],
+            guitar: vec![NoteEvent {
+                midi: 64,
+                time: 1.0,
+                duration: 0.5,
+                velocity: 0.85,
+            }],
+            bass: vec![],
+            vocals: vec![],
+            strings: vec![],
+            brass: vec![],
+            woodwind: vec![],
+            synth: vec![],
+            drums: vec![],
+        };
+
+        save_cached_result(&base, &res).expect("atomic analysis save");
+        assert!(!dir.join("analysis.json.tmp").exists());
+
+        let loaded = load_cached_result(&base, hash).expect("load cached result");
+        assert_eq!(loaded.title, "RTX 4060 Studio Test");
+        assert_eq!(loaded.guitar.len(), 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

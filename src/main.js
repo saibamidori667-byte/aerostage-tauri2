@@ -17,6 +17,27 @@ import { Daw2DView } from './daw2d.js';
 // =============================================================================
 // 1. APPLICATION STATE
 // =============================================================================
+const ENGINE_STORAGE_KEY = 'aerostage_engine_config_v1';
+
+function loadSavedEngineConfig() {
+  try {
+    const raw = localStorage.getItem(ENGINE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+const savedEngineCfg = loadSavedEngineConfig();
+
+const DEMO_SONGS = [
+  { id: 'cyber_rock', label: '演示1：霓虹赛博摇滚 (9乐器)' },
+  { id: 'moonlight_fusion', label: '演示2：月光交响电音 (9乐器)' },
+  { id: 'brass_jazz_symphony', label: '演示3：爵士铜管大乐队 (9乐器)' }
+];
+
 const state = {
   viewMode: '3d', // '3d' | '2d'
   playing: false,
@@ -24,6 +45,9 @@ const state = {
   duration: 28,
   bpm: 124,
   title: '霓虹赛博摇滚',
+  activeSongKey: 'demo:cyber_rock',
+  cachedSongs: [],  // persisted Tauri AppCache songs
+  sessionSongs: [], // in-memory MIDI / browser-imported songs for dropdown switching
   fallSpeed: 6.5,
   playbackRate: 1.0,
   loopA: null,
@@ -31,8 +55,12 @@ const state = {
   ecoMode: false,
   sourceMode: 'synth', // 'synth' | 'tauriStems' | 'audioBuffer' | 'videoStream'
   mixMode: 'stems',    // 'stems' | 'synth' | 'hybrid' (when tauriStems active)
-  engineMode: 'auto',  // 'auto' | 'ai' | 'fast_dsp'
-  thermalMode: 'balanced',
+  computeMode: savedEngineCfg.computeMode === 'remote_gpu' ? 'remote_gpu' : 'local',
+  engineMode: savedEngineCfg.engineMode || 'auto',  // 'auto' | 'ai' | 'fast_dsp'
+  thermalMode: savedEngineCfg.thermalMode || 'balanced',
+  remoteUrl: savedEngineCfg.remoteUrl || 'http://192.168.1.100:8765',
+  remoteToken: savedEngineCfg.remoteToken || '',
+  remoteStemFormat: savedEngineCfg.remoteStemFormat === 'ogg' ? 'ogg' : 'mp3',
   mute: Object.fromEntries(INSTRUMENTS.map((i) => [i.id, false])),
   volumes: Object.fromEntries(INSTRUMENTS.map((i) => [i.id, 1.0])),
   solo: null,
@@ -47,6 +75,19 @@ const state = {
   fpsFrames: 0,
   lastChordUpdate: 0
 };
+
+function saveEngineConfig() {
+  try {
+    localStorage.setItem(ENGINE_STORAGE_KEY, JSON.stringify({
+      computeMode: state.computeMode,
+      engineMode: state.engineMode,
+      thermalMode: state.thermalMode,
+      remoteUrl: state.remoteUrl,
+      remoteToken: state.remoteToken,
+      remoteStemFormat: state.remoteStemFormat
+    }));
+  } catch (_) {}
+}
 
 function isTrackAudible(id) {
   if (state.solo) return state.solo === id;
@@ -103,9 +144,25 @@ const els = {
   hudHideBtn: $('hud-hide-btn'),
   hudRestoreBtn: $('hud-restore-btn'),
   settingsBtn: $('settings-btn'),
+  engineStatusDot: $('engine-status-dot'),
+  engineBtnLabel: $('engine-btn-label'),
   settingsModal: $('settings-modal'),
   settingsCloseBtn: $('settings-close-btn'),
   runtimeSummary: $('runtime-summary'),
+  computeModeLocalBtn: $('compute-mode-local'),
+  computeModeRemoteBtn: $('compute-mode-remote'),
+  remoteGpuPanel: $('remote-gpu-panel'),
+  localEnginePanel: $('local-engine-panel'),
+  remoteUrlInput: $('remote-url-input'),
+  remoteTokenInput: $('remote-token-input'),
+  remoteFormatSelect: $('remote-format-select'),
+  testRemoteBtn: $('test-remote-btn'),
+  remoteHealthBox: $('remote-health-box'),
+  remoteErrorModal: $('remote-error-modal'),
+  remoteErrorReason: $('remote-error-reason'),
+  remoteFallbackLocalBtn: $('remote-fallback-local-btn'),
+  remoteOpenSettingsBtn: $('remote-open-settings-btn'),
+  remoteErrorCancelBtn: $('remote-error-cancel-btn'),
   engineSelect: $('engine-select'),
   thermalSelect: $('thermal-select'),
   importOnnxBtn: $('import-onnx-btn'),
@@ -362,6 +419,82 @@ function applyLoadedSong({ notes, duration, bpm, title, sourceMode, badgeText })
   updatePlayButtonUI();
 }
 
+function rebuildSongSelectDropdown() {
+  const sel = els.songSelect;
+  if (!sel) return;
+  sel.innerHTML = '';
+
+  const cachedHashes = new Set((state.cachedSongs || []).map((s) => s.song_hash));
+  const hasUserSongs = (state.cachedSongs && state.cachedSongs.length > 0)
+    || (state.sessionSongs && state.sessionSongs.length > 0);
+
+  if (hasUserSongs) {
+    const grpUser = document.createElement('optgroup');
+    grpUser.label = '已导入 / 离线缓存曲目';
+
+    for (const s of state.cachedSongs || []) {
+      const opt = document.createElement('option');
+      opt.value = `cache:${s.song_hash}`;
+      const isGpu = (s.mode || '').startsWith('remote');
+      const tag = isGpu ? '4060 GPU' : (s.mode === 'htdemucs_6s' ? 'AI 6轨' : 'DSP 6轨');
+      opt.textContent = `${isGpu ? '⚡' : '♪'} ${s.title} (${tag})`;
+      grpUser.appendChild(opt);
+    }
+
+    for (const item of state.sessionSongs || []) {
+      if (item.songHash && cachedHashes.has(item.songHash)) continue;
+      const opt = document.createElement('option');
+      opt.value = `session:${item.id}`;
+      opt.textContent = `♫ ${item.title} (${item.shortTag || '已导入'})`;
+      grpUser.appendChild(opt);
+    }
+
+    if (grpUser.children.length > 0) {
+      sel.appendChild(grpUser);
+    }
+  }
+
+  const grpDemo = document.createElement('optgroup');
+  grpDemo.label = '内置演示曲目 (9乐器)';
+  for (const d of DEMO_SONGS) {
+    const opt = document.createElement('option');
+    opt.value = `demo:${d.id}`;
+    opt.textContent = d.label;
+    grpDemo.appendChild(opt);
+  }
+  sel.appendChild(grpDemo);
+
+  if (state.activeSongKey && Array.from(sel.options).some((o) => o.value === state.activeSongKey)) {
+    sel.value = state.activeSongKey;
+  }
+}
+
+function registerSessionSong({ title, shortTag, notes, duration, bpm, sourceMode, badgeText, audioBuffer = null, stemBuffers = null }) {
+  const id = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  // Clone note arrays so re-selecting later resets cleanly
+  const clonedNotes = {};
+  for (const inst of INSTRUMENTS) {
+    clonedNotes[inst.id] = (notes[inst.id] || []).map((n) => ({ ...n, played: false }));
+  }
+  // Deduplicate by title + shortTag to keep dropdown clean
+  state.sessionSongs = state.sessionSongs.filter((s) => !(s.title === title && s.shortTag === shortTag));
+  state.sessionSongs.unshift({
+    id,
+    title,
+    shortTag,
+    notes: clonedNotes,
+    duration,
+    bpm,
+    sourceMode,
+    badgeText,
+    audioBuffer,
+    stemBuffers
+  });
+  if (state.sessionSongs.length > 20) state.sessionSongs.length = 20;
+  state.activeSongKey = `session:${id}`;
+  rebuildSongSelectDropdown();
+}
+
 function loadDemo(id) {
   audio.audioBuffer = null;
   audio.stemBuffers = null;
@@ -371,6 +504,7 @@ function loadDemo(id) {
     moonlight_fusion: '月光交响电音',
     brass_jazz_symphony: '爵士铜管大乐队'
   };
+  state.activeSongKey = `demo:${id}`;
   applyLoadedSong({
     notes: song,
     duration: song.duration,
@@ -379,6 +513,7 @@ function loadDemo(id) {
     sourceMode: 'synth',
     badgeText: '内置 9 轨合成'
   });
+  rebuildSongSelectDropdown();
 }
 
 // =============================================================================
@@ -446,9 +581,28 @@ async function applyTauriAnalysisResult(res) {
   audio.audioBuffer = null;
   state.mixMode = 'stems';
 
-  const modeLabel = res.mode === 'htdemucs_6s'
-    ? `AI 6轨·${res.accelerator || 'ONNX'}`
-    : 'Rust 极速DSP 6轨';
+  const modeLabel = (res.mode || '').startsWith('remote')
+    ? `4060 GPU · ${res.accelerator || '云端高精'}`
+    : (res.mode === 'htdemucs_6s'
+      ? `AI 6轨·${res.accelerator || 'ONNX'}`
+      : 'Rust 极速DSP 6轨');
+
+  state.activeSongKey = `cache:${res.song_hash}`;
+  if (res.song_hash) {
+    const noteCount = INSTRUMENTS.reduce((acc, inst) => acc + (notes[inst.id] ? notes[inst.id].length : 0), 0);
+    state.cachedSongs = [
+      {
+        song_hash: res.song_hash,
+        title: res.title,
+        duration: res.duration,
+        bpm: res.bpm,
+        mode: res.mode,
+        accelerator: res.accelerator,
+        note_count: noteCount
+      },
+      ...(state.cachedSongs || []).filter((s) => s.song_hash !== res.song_hash)
+    ];
+  }
 
   applyLoadedSong({
     notes,
@@ -458,9 +612,56 @@ async function applyTauriAnalysisResult(res) {
     sourceMode: 'tauriStems',
     badgeText: modeLabel
   });
+  rebuildSongSelectDropdown();
 
   refreshRuntimeAndCacheUI();
   togglePlay();
+}
+
+async function loadCachedSongByHash(songHash, fallbackTitle = '缓存曲目') {
+  try {
+    els.settingsModal.classList.add('hidden');
+    els.settingsModal.classList.remove('flex');
+    showAnalyzeOverlay(`正在加载缓存：${fallbackTitle}`, '直接读取本地 6 轨音频与 9 乐器乐谱...', 65);
+    const full = await window.__TAURI__.core.invoke('load_cached_song', { songHash });
+    await applyTauriAnalysisResult(full);
+    hideAnalyzeOverlay();
+    showToast(`缓存秒开：${full.title || fallbackTitle}`);
+  } catch (err) {
+    hideAnalyzeOverlay();
+    showToast(`缓存加载失败：${err}`);
+    rebuildSongSelectDropdown();
+  }
+}
+
+async function importModelPackFromPath(selectedPath) {
+  if (!isTauriApp) {
+    showToast('请在桌面或手机客户端导入 .zip 模型压缩包 / .onnx 模型');
+    return;
+  }
+  const baseName = selectedPath.split(/[\\/]/).pop() || selectedPath;
+  const isZip = selectedPath.toLowerCase().endsWith('.zip');
+  try {
+    els.settingsModal.classList.add('hidden');
+    els.settingsModal.classList.remove('flex');
+    showAnalyzeOverlay(
+      isZip ? `正在解压导入模型包：${baseName}` : `正在导入 AI 模型：${baseName}`,
+      isZip ? '自动提取 htdemucs_6s.onnx / basic_pitch_nmp.onnx 至本地缓存...' : '正在写入本地模型缓存...',
+      45
+    );
+    const report = await window.__TAURI__.core.invoke('import_model_file', { sourcePath: selectedPath });
+    els.analyzeBar.style.width = '100%';
+    hideAnalyzeOverlay();
+    await refreshRuntimeAndCacheUI();
+    const listStr = (report && report.imported_files && report.imported_files.length)
+      ? report.imported_files.join('、')
+      : baseName;
+    const mbStr = report && report.total_mb ? `（共 ${Number(report.total_mb).toFixed(1)} MB）` : '';
+    showToast(`模型一键导入成功：${listStr}${mbStr}！下次解析自动启用 AI 6轨`, 5200);
+  } catch (err) {
+    hideAnalyzeOverlay();
+    showToast(`模型导入失败：${err}`, 5200);
+  }
 }
 
 async function maybeExtractBundledMobileModel() {
@@ -531,23 +732,404 @@ async function maybeExtractBundledMobileModel() {
   }
 }
 
+// =============================================================================
+// 6B. REMOTE RTX 4060 GPU HIGH-PRECISION ENGINE + ATOMIC OFFLINE CACHE SYNC
+// =============================================================================
+let pendingRemoteFallbackAction = null;
+
+function normalizeRemoteUrl(raw) {
+  let u = (raw || '').trim().replace(/\/+$/, '');
+  if (!u) return '';
+  if (!/^https?:\/\//i.test(u)) u = `http://${u}`;
+  return u;
+}
+
+function buildRemoteHeaders(extra = {}) {
+  const headers = { ...extra };
+  const token = (state.remoteToken || '').trim();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+    headers['X-API-Token'] = token;
+  }
+  return headers;
+}
+
+async function fetchWithTimeout(url, options = {}, timeoutMs = 10000) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: ctrl.signal });
+  } catch (err) {
+    if (err && err.name === 'AbortError') {
+      throw new Error(`请求超时（超过 ${Math.round(timeoutMs / 1000)} 秒无响应）`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function syncEngineModeUI() {
+  const isRemote = state.computeMode === 'remote_gpu';
+  els.engineStatusDot.className = isRemote
+    ? 'w-2 h-2 rounded-full bg-fuchsia-400 shadow-[0_0_8px_#e879f9] shrink-0'
+    : 'w-2 h-2 rounded-full bg-cyan-400 shrink-0';
+  els.engineBtnLabel.textContent = isRemote ? '4060 GPU' : '引擎设置';
+
+  els.computeModeLocalBtn.className = !isRemote
+    ? 'text-left p-2.5 rounded-xl border border-cyan-400/70 bg-cyan-500/15 transition cursor-pointer'
+    : 'text-left p-2.5 rounded-xl border border-slate-700 bg-slate-900/75 hover:border-cyan-400/50 transition cursor-pointer';
+  els.computeModeRemoteBtn.className = isRemote
+    ? 'text-left p-2.5 rounded-xl border border-fuchsia-400/70 bg-fuchsia-500/15 transition cursor-pointer'
+    : 'text-left p-2.5 rounded-xl border border-slate-700 bg-slate-900/75 hover:border-fuchsia-400/50 transition cursor-pointer';
+
+  els.remoteGpuPanel.classList.toggle('hidden', !isRemote);
+  els.localEnginePanel.classList.toggle('hidden', isRemote);
+
+  els.remoteUrlInput.value = state.remoteUrl;
+  els.remoteTokenInput.value = state.remoteToken;
+  els.remoteFormatSelect.value = state.remoteStemFormat;
+  els.engineSelect.value = state.engineMode;
+  els.thermalSelect.value = state.thermalMode;
+}
+
+async function testRemoteGpuConnection() {
+  const baseUrl = normalizeRemoteUrl(els.remoteUrlInput.value);
+  if (!baseUrl) {
+    els.remoteHealthBox.className = 'rounded-lg bg-rose-950/50 border border-rose-500/40 px-2.5 py-2 text-[11px] text-rose-200';
+    els.remoteHealthBox.textContent = '请先填写远程 GPU 服务地址，例如 http://192.168.1.100:8765';
+    return;
+  }
+  state.remoteUrl = baseUrl;
+  state.remoteToken = els.remoteTokenInput.value.trim();
+  saveEngineConfig();
+
+  els.testRemoteBtn.disabled = true;
+  els.testRemoteBtn.textContent = '检测中...';
+  els.remoteHealthBox.className = 'rounded-lg bg-slate-950/75 border border-slate-700 px-2.5 py-2 text-[11px] text-slate-300';
+  els.remoteHealthBox.textContent = `正在连接 ${baseUrl}/health ...`;
+
+  const t0 = performance.now();
+  try {
+    const resp = await fetchWithTimeout(`${baseUrl}/health`, {
+      method: 'GET',
+      headers: buildRemoteHeaders()
+    }, 6000);
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} ${resp.statusText || ''}`.trim());
+    }
+    const info = await resp.json();
+    const rtt = Math.round(performance.now() - t0);
+    const gpuName = info.gpu_name || (info.cuda_available ? 'CUDA GPU' : 'CPU 模式');
+    const vramStr = info.vram_total_gb ? `${Number(info.vram_total_gb).toFixed(1)} GB 显存` : '';
+    const sepModel = info.separator_model || 'BS-RoFormer-SW';
+    const trModel = info.transcriber_model || 'Basic Pitch';
+    const busyStr = info.busy ? '处理任务中（队列锁定）' : '空闲就绪';
+    els.remoteHealthBox.className = 'rounded-lg bg-emerald-950/45 border border-emerald-500/45 px-2.5 py-2 text-[11px] text-emerald-200 leading-relaxed';
+    els.remoteHealthBox.innerHTML = `
+      <div class="font-semibold">连接成功（${rtt}ms）· ${busyStr}</div>
+      <div class="text-emerald-300/90 mt-0.5">显卡：${gpuName}${vramStr ? ` (${vramStr})` : ''} · FP16 ${info.fp16 ? '已开启' : '关闭'}</div>
+      <div class="text-slate-300 mt-0.5">分离：${sepModel} · 扒谱：${trModel}</div>
+    `;
+    showToast(`远程 GPU 就绪：${gpuName}`);
+  } catch (err) {
+    els.remoteHealthBox.className = 'rounded-lg bg-rose-950/50 border border-rose-500/45 px-2.5 py-2 text-[11px] text-rose-200 leading-relaxed';
+    els.remoteHealthBox.textContent = `连接失败：${err.message || err}。请确认 4060 电脑已运行 gpu-server、手机与电脑在同一局域网且防火墙已放行端口。`;
+  } finally {
+    els.testRemoteBtn.disabled = false;
+    els.testRemoteBtn.textContent = '测试连接';
+  }
+}
+
+function showRemoteErrorModal(reason, fallbackFn) {
+  pendingRemoteFallbackAction = fallbackFn;
+  els.remoteErrorReason.textContent = reason;
+  els.remoteErrorModal.classList.remove('hidden');
+  els.remoteErrorModal.classList.add('flex');
+}
+
+function hideRemoteErrorModal() {
+  els.remoteErrorModal.classList.add('hidden');
+  els.remoteErrorModal.classList.remove('flex');
+}
+
+async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }) {
+  const baseUrl = normalizeRemoteUrl(state.remoteUrl);
+  if (!baseUrl) {
+    throw new Error('未配置远程 GPU 服务地址，请先在「引擎设置」填写 4060 电脑的局域网 IP');
+  }
+
+  let songHash = null;
+  // 1. Offline-first AppCache check: if 4060 already computed this song before, play in 0s even offline!
+  if (isTauriApp && targetPath) {
+    try {
+      const check = await window.__TAURI__.core.invoke('prepare_remote_cache_check', { filePath: targetPath });
+      songHash = check.song_hash;
+      if (check.cached) {
+        els.analyzeBar.style.width = '100%';
+        els.analyzeDesc.textContent = '命中本地 4060 高精离线缓存，0 秒直接开播！';
+        await applyTauriAnalysisResult(check.cached);
+        hideAnalyzeOverlay();
+        showToast(`离线缓存秒播（RTX 4060 高精版）：${check.cached.title}`);
+        return;
+      }
+    } catch (_) {}
+  }
+
+  // 2. Upload media file to POST /api/analyze
+  els.analyzeTitle.textContent = `远程 RTX 4060 高精解析：${baseName}`;
+  els.analyzeDesc.textContent = `正在上传音视频至 ${baseUrl} ...`;
+  els.analyzeBar.style.width = '8%';
+
+  let uploadBlob;
+  if (browserFile) {
+    uploadBlob = browserFile;
+  } else {
+    const rawBuf = await window.__TAURI__.core.invoke('read_media_binary', { filePath: targetPath });
+    uploadBlob = new Blob([rawBuf], { type: 'application/octet-stream' });
+  }
+
+  const form = new FormData();
+  form.append('file', uploadBlob, baseName);
+  form.append('title', title);
+  form.append('stem_format', state.remoteStemFormat || 'mp3');
+
+  const submitResp = await fetchWithTimeout(`${baseUrl}/api/analyze`, {
+    method: 'POST',
+    headers: buildRemoteHeaders(),
+    body: form
+  }, 60000);
+
+  if (!submitResp.ok) {
+    let detail = `HTTP ${submitResp.status}`;
+    try {
+      const j = await submitResp.json();
+      if (j && j.detail) detail = `${detail}: ${j.detail}`;
+    } catch (_) {}
+    throw new Error(`提交远程解析任务失败（${detail}）`);
+  }
+
+  const { job_id: jobId } = await submitResp.json();
+  if (!jobId) throw new Error('远程服务未返回有效的 job_id');
+
+  // 3. Poll GET /api/jobs/{job_id}
+  let jobResult = null;
+  let stemExt = state.remoteStemFormat || 'mp3';
+  const pollStart = Date.now();
+  let lastProgressTs = Date.now();
+  let lastPct = -1;
+
+  while (true) {
+    await new Promise((r) => setTimeout(r, 850));
+    const pollResp = await fetchWithTimeout(`${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`, {
+      method: 'GET',
+      headers: buildRemoteHeaders()
+    }, 15000);
+    if (!pollResp.ok) {
+      throw new Error(`查询远程任务进度失败（HTTP ${pollResp.status}）`);
+    }
+    const job = await pollResp.json();
+    const pct = Math.max(0, Math.min(1, Number(job.progress || 0)));
+    if (pct !== lastPct) {
+      lastPct = pct;
+      lastProgressTs = Date.now();
+    }
+    els.analyzeBar.style.width = `${Math.round(12 + pct * 68)}%`;
+    if (job.message) els.analyzeDesc.textContent = job.message;
+
+    if (job.status === 'completed' && job.result) {
+      jobResult = job.result;
+      if (job.stem_format) stemExt = job.stem_format;
+      break;
+    }
+    if (job.status === 'failed') {
+      throw new Error(job.error || job.message || '远程 GPU 解析失败');
+    }
+    if (Date.now() - lastProgressTs > 150000 || Date.now() - pollStart > 480000) {
+      throw new Error('远程 GPU 解析超时（服务器长时间无进度更新）');
+    }
+  }
+
+  // 4. Download 6 compressed stems (MP3/OGG) & atomically persist to AppCache (.tmp -> rename)
+  const stemNames = ['drums', 'bass', 'guitar', 'piano', 'vocals', 'other'];
+  const finalHash = songHash || jobResult.song_hash || `gpu_${jobId}`;
+
+  if (isTauriApp) {
+    const savedPaths = {};
+    for (let i = 0; i < stemNames.length; i++) {
+      const sName = stemNames[i];
+      els.analyzeDesc.textContent = `正在回传并原子缓存第 ${i + 1}/6 条高精分轨（${sName}.${stemExt}）...`;
+      els.analyzeBar.style.width = `${Math.round(80 + ((i + 1) / stemNames.length) * 16)}%`;
+
+      const stemResp = await fetchWithTimeout(
+        `${baseUrl}/api/files/${encodeURIComponent(jobId)}/${encodeURIComponent(sName)}`,
+        { method: 'GET', headers: buildRemoteHeaders() },
+        45000
+      );
+      if (!stemResp.ok) {
+        throw new Error(`下载分轨 ${sName} 失败（HTTP ${stemResp.status}）`);
+      }
+      const ct = (stemResp.headers.get('content-type') || '').toLowerCase();
+      const actualExt = ct.includes('ogg') ? 'ogg' : ct.includes('wav') ? 'wav' : stemExt;
+      const buf = await stemResp.arrayBuffer();
+      const localPath = await window.__TAURI__.core.invoke(
+        'save_remote_stem_atomic',
+        new Uint8Array(buf),
+        {
+          headers: {
+            'x-song-hash': finalHash,
+            'x-stem-name': sName,
+            'x-stem-ext': actualExt
+          }
+        }
+      );
+      savedPaths[sName] = localPath;
+    }
+
+    els.analyzeDesc.textContent = '正在原子写入多轨乐谱至手机离线缓存...';
+    els.analyzeBar.style.width = '98%';
+
+    const payload = {
+      schema_version: 3,
+      song_hash: finalHash,
+      title: jobResult.title || title,
+      duration: Number(jobResult.duration || 30),
+      bpm: Number(jobResult.bpm || 120),
+      mode: jobResult.mode || 'remote_gpu_bs_roformer',
+      accelerator: jobResult.accelerator || 'RTX 4060 GPU (FP16)',
+      stems: savedPaths,
+      piano: jobResult.piano || [],
+      guitar: jobResult.guitar || [],
+      bass: jobResult.bass || [],
+      vocals: jobResult.vocals || [],
+      strings: jobResult.strings || [],
+      brass: jobResult.brass || [],
+      woodwind: jobResult.woodwind || [],
+      synth: jobResult.synth || [],
+      drums: jobResult.drums || []
+    };
+
+    const committed = await window.__TAURI__.core.invoke('commit_remote_analysis_atomic', { result: payload });
+    await applyTauriAnalysisResult(committed);
+    hideAnalyzeOverlay();
+    showToast(`RTX 4060 高精解析完成并已离线缓存：${committed.title}（断网也可 0 秒秒播）`, 4200);
+  } else {
+    // Browser Web mode: decode downloaded 6 compressed stems directly in WebAudio!
+    const ctx = audio.ensureCtx();
+    const stemBuffers = {};
+    for (let i = 0; i < stemNames.length; i++) {
+      const sName = stemNames[i];
+      els.analyzeDesc.textContent = `正在下载并解码第 ${i + 1}/6 条远程分轨（${sName}）...`;
+      els.analyzeBar.style.width = `${Math.round(80 + ((i + 1) / stemNames.length) * 18)}%`;
+      const stemResp = await fetchWithTimeout(
+        `${baseUrl}/api/files/${encodeURIComponent(jobId)}/${encodeURIComponent(sName)}`,
+        { method: 'GET', headers: buildRemoteHeaders() },
+        45000
+      );
+      if (!stemResp.ok) throw new Error(`下载分轨 ${sName} 失败（HTTP ${stemResp.status}）`);
+      stemBuffers[sName] = await ctx.decodeAudioData(await stemResp.arrayBuffer());
+    }
+
+    audio.stemBuffers = stemBuffers;
+    audio.audioBuffer = null;
+    state.mixMode = 'stems';
+
+    const notes = {
+      piano: (jobResult.piano || []).map((n) => ({ ...n, played: false })),
+      guitar: (jobResult.guitar || []).map((n) => ({ ...n, ...assignFret(n.midi, GUITAR_OPEN_STRINGS), played: false })),
+      bass: (jobResult.bass || []).map((n) => ({ ...n, ...assignFret(n.midi, BASS_OPEN_STRINGS), played: false })),
+      vocals: (jobResult.vocals || []).map((n) => ({ ...n, played: false })),
+      strings: (jobResult.strings || []).map((n) => ({ ...n, played: false })),
+      brass: (jobResult.brass || []).map((n) => ({ ...n, played: false })),
+      woodwind: (jobResult.woodwind || []).map((n) => ({ ...n, played: false })),
+      synth: (jobResult.synth || []).map((n) => ({ ...n, played: false })),
+      drums: (jobResult.drums || []).map((d) => ({ ...d, played: false }))
+    };
+
+    registerSessionSong({
+      title: jobResult.title || title,
+      shortTag: '4060 GPU',
+      notes,
+      duration: Number(jobResult.duration || 30),
+      bpm: Number(jobResult.bpm || 120),
+      sourceMode: 'tauriStems',
+      badgeText: `4060 GPU · ${jobResult.accelerator || '高精6轨'}`,
+      stemBuffers
+    });
+
+    applyLoadedSong({
+      notes,
+      duration: Number(jobResult.duration || 30),
+      bpm: Number(jobResult.bpm || 120),
+      title: jobResult.title || title,
+      sourceMode: 'tauriStems',
+      badgeText: `4060 GPU · ${jobResult.accelerator || '高精6轨'}`
+    });
+    hideAnalyzeOverlay();
+    togglePlay();
+    showToast(`远程 GPU 解析完成：${jobResult.title || title}`);
+  }
+}
+
+async function runLocalTauriAnalysis(targetPath, baseName, title) {
+  showAnalyzeOverlay(`正在本地解析：${baseName}`, '准备本地解封装与 9 乐器分轨引擎...', 6);
+  if (state.engineMode !== 'fast_dsp') {
+    await maybeExtractBundledMobileModel();
+  }
+  const res = await window.__TAURI__.core.invoke('analyze_media_file', {
+    filePath: targetPath,
+    engineMode: state.engineMode,
+    thermalMode: state.thermalMode,
+    displayTitle: title
+  });
+  await applyTauriAnalysisResult(res);
+  hideAnalyzeOverlay();
+  showToast(`本地解析完成：${res.title}（${res.mode === 'htdemucs_6s' ? 'AI 6轨精分' : '极速 DSP 6轨'} · 9乐器）`);
+}
+
 async function processTauriSelectedPath(selected) {
   if (!selected || typeof selected !== 'string') return;
   const lower = selected.toLowerCase();
   const baseName = selected.split(/[\\/]/).pop() || '本地曲目';
+  const title = baseName.replace(/\.[^.]+$/, '');
 
   try {
+    // 0. One-click AI model / model-pack (.zip / .onnx) import via Drag & Drop or Import button!
+    if (lower.endsWith('.onnx') || lower.endsWith('.zip')) {
+      let modelTarget = selected;
+      if (selected.startsWith('content://')) {
+        showAnalyzeOverlay(`正在读取模型包：${baseName}`, '复制到应用临时缓存以便解压...', 20);
+        const bytes = await window.__TAURI__.fs.readFile(selected);
+        const BaseDir = (window.__TAURI__.fs && window.__TAURI__.fs.BaseDirectory)
+          || (window.__TAURI__.path && window.__TAURI__.path.BaseDirectory);
+        const tmpName = lower.endsWith('.zip') ? 'import_model_tmp.zip' : 'import_model_tmp.onnx';
+        await window.__TAURI__.fs.writeFile(tmpName, bytes, { baseDir: BaseDir.AppCache });
+        modelTarget = `__APPCACHE__/${tmpName}`;
+      }
+      await importModelPackFromPath(modelTarget);
+      return;
+    }
+
     // 1. Direct MIDI (.mid / .midi / .kar) handling inside Tauri (never send MIDI to Symphonia audio decoder!)
     if (lower.endsWith('.mid') || lower.endsWith('.midi') || lower.endsWith('.kar')) {
       const bytes = await window.__TAURI__.fs.readFile(selected);
       const parsed = parseMidiFile(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
       audio.audioBuffer = null;
       audio.stemBuffers = null;
+      registerSessionSong({
+        title,
+        shortTag: 'MIDI',
+        notes: parsed,
+        duration: parsed.duration,
+        bpm: parsed.bpm,
+        sourceMode: 'synth',
+        badgeText: '本地 MIDI 9轨'
+      });
       applyLoadedSong({
         notes: parsed,
         duration: parsed.duration,
         bpm: parsed.bpm,
-        title: baseName.replace(/\.[^.]+$/, ''),
+        title,
         sourceMode: 'synth',
         badgeText: '本地 MIDI 9轨'
       });
@@ -556,7 +1138,7 @@ async function processTauriSelectedPath(selected) {
       return;
     }
 
-    showAnalyzeOverlay(`正在解析：${baseName}`, '准备本地解封装与 9 乐器分轨引擎...', 6);
+    showAnalyzeOverlay(`正在准备：${baseName}`, '读取音视频文件...', 4);
 
     let targetPath = selected;
     if (selected.startsWith('content://')) {
@@ -570,20 +1152,28 @@ async function processTauriSelectedPath(selected) {
       targetPath = '__APPCACHE__/import_tmp.media';
     }
 
-    if (state.engineMode !== 'fast_dsp') {
-      await maybeExtractBundledMobileModel();
+    // 2. Route to Remote RTX 4060 GPU Engine or Local Offline Engine
+    if (state.computeMode === 'remote_gpu') {
+      try {
+        await runRemoteGpuAnalysis({ targetPath, browserFile: null, baseName, title });
+      } catch (remoteErr) {
+        hideAnalyzeOverlay();
+        showRemoteErrorModal(
+          `${remoteErr.message || remoteErr}（目标：${normalizeRemoteUrl(state.remoteUrl) || '未填写'}）`,
+          async () => {
+            try {
+              await runLocalTauriAnalysis(targetPath, baseName, title);
+            } catch (localErr) {
+              hideAnalyzeOverlay();
+              showToast(`本地离线解析失败：${localErr}`, 4800);
+            }
+          }
+        );
+      }
+      return;
     }
 
-    const res = await window.__TAURI__.core.invoke('analyze_media_file', {
-      filePath: targetPath,
-      engineMode: state.engineMode,
-      thermalMode: state.thermalMode,
-      displayTitle: baseName.replace(/\.[^.]+$/, '')
-    });
-
-    await applyTauriAnalysisResult(res);
-    hideAnalyzeOverlay();
-    showToast(`解析完成：${res.title}（${res.mode === 'htdemucs_6s' ? 'AI 6轨精分' : '极速 DSP 6轨'} · 9乐器）`);
+    await runLocalTauriAnalysis(targetPath, baseName, title);
   } catch (err) {
     hideAnalyzeOverlay();
     showToast(`原生解析失败：${err}`, 4800);
@@ -594,14 +1184,20 @@ async function openTauriNativeImport() {
   try {
     const selected = await window.__TAURI__.dialog.open({
       multiple: false,
-      filters: [{
-        name: '音视频 / MIDI',
-        extensions: [
-          'mp3', 'wav', 'flac', 'ogg', 'oga', 'opus', 'm4a', 'm4b', 'aac', 'alac', 'aiff', 'aif', 'caf',
-          'mp4', 'm4v', 'mov', 'mkv', 'mka', 'webm', '3gp', 'avi', 'wmv', 'flv', 'ts', 'wma', 'amr', 'ac3',
-          'mid', 'midi', 'kar'
-        ]
-      }]
+      filters: [
+        {
+          name: '音视频 / MIDI / AI模型包',
+          extensions: [
+            'mp3', 'wav', 'flac', 'ogg', 'oga', 'opus', 'm4a', 'm4b', 'aac', 'alac', 'aiff', 'aif', 'caf',
+            'mp4', 'm4v', 'mov', 'mkv', 'mka', 'webm', '3gp', 'avi', 'wmv', 'flv', 'ts', 'wma', 'amr', 'ac3',
+            'mid', 'midi', 'kar', 'zip', 'onnx'
+          ]
+        },
+        {
+          name: 'AI 模型包 (.zip / .onnx)',
+          extensions: ['zip', 'onnx']
+        }
+      ]
     });
     if (selected) await processTauriSelectedPath(selected);
   } catch (err) {
@@ -623,6 +1219,15 @@ async function handleBrowserImportedFile(file) {
       const parsed = parseMidiFile(buf);
       audio.audioBuffer = null;
       audio.stemBuffers = null;
+      registerSessionSong({
+        title,
+        shortTag: 'MIDI',
+        notes: parsed,
+        duration: parsed.duration,
+        bpm: parsed.bpm,
+        sourceMode: 'synth',
+        badgeText: '本地 MIDI 9轨'
+      });
       applyLoadedSong({
         notes: parsed,
         duration: parsed.duration,
@@ -633,6 +1238,22 @@ async function handleBrowserImportedFile(file) {
       });
       showToast(`已载入 MIDI：${file.name}`);
       togglePlay();
+      return;
+    }
+
+    if (state.computeMode === 'remote_gpu') {
+      try {
+        showAnalyzeOverlay(`远程 RTX 4060 解析：${file.name}`, '准备上传音视频至远程 GPU 服务...', 6);
+        await runRemoteGpuAnalysis({ targetPath: null, browserFile: file, baseName: file.name, title });
+      } catch (remoteErr) {
+        hideAnalyzeOverlay();
+        showRemoteErrorModal(
+          `${remoteErr.message || remoteErr}（目标：${normalizeRemoteUrl(state.remoteUrl) || '未填写'}）`,
+          async () => {
+            await handleBrowserImportedFile(file);
+          }
+        );
+      }
       return;
     }
 
@@ -652,6 +1273,16 @@ async function handleBrowserImportedFile(file) {
       });
       audio.audioBuffer = decoded;
       audio.stemBuffers = null;
+      registerSessionSong({
+        title,
+        shortTag: '本地音频',
+        notes: analyzed,
+        duration: analyzed.duration,
+        bpm: analyzed.bpm,
+        sourceMode: 'audioBuffer',
+        badgeText: '本地音频+9轨扒谱',
+        audioBuffer: decoded
+      });
       applyLoadedSong({
         notes: analyzed,
         duration: analyzed.duration,
@@ -696,8 +1327,13 @@ async function handleBrowserImportedFile(file) {
 // =============================================================================
 async function exportCurrentSongToMidi() {
   try {
+    const activeCount = INSTRUMENTS.filter((i) => (state.notes[i.id] || []).length > 0).length;
+    if (activeCount === 0) {
+      showToast('当前没有可导出的音符轨道');
+      return;
+    }
     const bytes = exportSongToMidiBytes(state.notes, state.bpm, state.title);
-    const safeName = `${(state.title || 'aerostage_export').replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_9tracks.mid`;
+    const safeName = `${(state.title || 'aerostage_export').replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_${activeCount}tracks.mid`;
 
     if (isTauriApp && window.__TAURI__.dialog && window.__TAURI__.dialog.save) {
       const savePath = await window.__TAURI__.dialog.save({
@@ -706,7 +1342,7 @@ async function exportCurrentSongToMidi() {
       });
       if (!savePath) return;
       await window.__TAURI__.fs.writeFile(savePath, bytes);
-      showToast(`已导出 9 轨 MIDI 至：${savePath}`);
+      showToast(`已导出 ${activeCount} 条有效轨道 MIDI 至：${savePath}`);
     } else {
       const blob = new Blob([bytes], { type: 'audio/midi' });
       const url = URL.createObjectURL(blob);
@@ -715,7 +1351,7 @@ async function exportCurrentSongToMidi() {
       a.download = safeName;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showToast(`已导出 9 轨 MIDI：${safeName}`);
+      showToast(`已导出 ${activeCount} 条有效轨道 MIDI（已自动跳过空轨）：${safeName}`);
     }
   } catch (err) {
     showToast(`导出 MIDI 失败：${err}`);
@@ -740,8 +1376,11 @@ async function refreshRuntimeAndCacheUI() {
     els.runtimeSummary.textContent = `${st.platform} · ${modelTag} · ${bpTag} · ${ortTag} · ${ffTag}`;
 
     const songs = await window.__TAURI__.core.invoke('get_cached_songs');
+    state.cachedSongs = songs || [];
+    rebuildSongSelectDropdown();
+
     if (!songs || songs.length === 0) {
-      els.cachedSongsList.innerHTML = '<div class="text-slate-500 text-[11px]">暂无本地缓存曲目，导入任意音视频后将自动缓存</div>';
+      els.cachedSongsList.innerHTML = '<div class="text-slate-500 text-[11px]">暂无本地缓存曲目，导入任意音视频后将自动缓存并同步到顶部下拉列表</div>';
       return;
     }
 
@@ -750,27 +1389,18 @@ async function refreshRuntimeAndCacheUI() {
       const item = document.createElement('button');
       item.type = 'button';
       item.className = 'w-full text-left px-3 py-2 rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-slate-800 flex items-center justify-between gap-2 cursor-pointer transition';
+      const isGpuCached = (s.mode || '').startsWith('remote');
+      const modeTag = isGpuCached
+        ? `4060 GPU · ${s.accelerator || '高精6轨'}`
+        : (s.mode === 'htdemucs_6s' ? 'AI 6轨' : 'DSP 6轨');
       item.innerHTML = `
         <div class="min-w-0">
           <div class="text-xs font-medium text-slate-100 truncate">${s.title}</div>
-          <div class="text-[10px] text-slate-400">${formatTime(s.duration)} · ${Math.round(s.bpm)} BPM · ${s.mode === 'htdemucs_6s' ? 'AI 6轨' : 'DSP 6轨'} · ${s.note_count} 音符</div>
+          <div class="text-[10px] text-slate-400">${formatTime(s.duration)} · ${Math.round(s.bpm)} BPM · ${modeTag} · ${s.note_count} 音符</div>
         </div>
-        <span class="text-[10px] px-2 py-0.5 rounded-lg bg-cyan-500/20 text-cyan-300 shrink-0">0秒秒开</span>
+        <span class="text-[10px] px-2 py-0.5 rounded-lg ${isGpuCached ? 'bg-fuchsia-500/20 text-fuchsia-200' : 'bg-cyan-500/20 text-cyan-300'} shrink-0">0秒秒开</span>
       `;
-      item.addEventListener('click', async () => {
-        try {
-          els.settingsModal.classList.add('hidden');
-          els.settingsModal.classList.remove('flex');
-          showAnalyzeOverlay(`正在加载缓存：${s.title}`, '直接读取本地 6 轨音频与 9 乐器乐谱...', 65);
-          const full = await window.__TAURI__.core.invoke('load_cached_song', { songHash: s.song_hash });
-          await applyTauriAnalysisResult(full);
-          hideAnalyzeOverlay();
-          showToast(`缓存秒开：${s.title}`);
-        } catch (err) {
-          hideAnalyzeOverlay();
-          showToast(`缓存加载失败：${err}`);
-        }
-      });
+      item.addEventListener('click', () => loadCachedSongByHash(s.song_hash, s.title));
       els.cachedSongsList.appendChild(item);
     }
   } catch (err) {
@@ -911,8 +1541,40 @@ els.restartBtn.addEventListener('click', () => { seekTo(0); if (!state.playing) 
 els.seekSlider.addEventListener('input', (e) => seekTo(parseFloat(e.target.value)));
 els.speedSlider.addEventListener('input', (e) => { state.fallSpeed = parseFloat(e.target.value); });
 
-els.songSelect.addEventListener('change', (e) => {
-  loadDemo(e.target.value);
+els.songSelect.addEventListener('change', async (e) => {
+  const val = e.target.value || '';
+  if (val.startsWith('cache:')) {
+    const hash = val.slice(6);
+    const meta = (state.cachedSongs || []).find((s) => s.song_hash === hash);
+    await loadCachedSongByHash(hash, meta ? meta.title : '缓存曲目');
+    return;
+  }
+  if (val.startsWith('session:')) {
+    const sid = val.slice(8);
+    const item = (state.sessionSongs || []).find((s) => s.id === sid);
+    if (item) {
+      audio.audioBuffer = item.audioBuffer || null;
+      audio.stemBuffers = item.stemBuffers || null;
+      state.activeSongKey = val;
+      const cloned = {};
+      for (const inst of INSTRUMENTS) {
+        cloned[inst.id] = (item.notes[inst.id] || []).map((n) => ({ ...n, played: false }));
+      }
+      applyLoadedSong({
+        notes: cloned,
+        duration: item.duration,
+        bpm: item.bpm,
+        title: item.title,
+        sourceMode: item.sourceMode,
+        badgeText: item.badgeText
+      });
+      showToast(`已切换：${item.title}`);
+      togglePlay();
+    }
+    return;
+  }
+  const demoId = val.startsWith('demo:') ? val.slice(5) : val;
+  loadDemo(demoId);
   showToast(`已切换：${els.songSelect.options[els.songSelect.selectedIndex].text}`);
 });
 
@@ -1024,6 +1686,7 @@ els.ecoToggle.addEventListener('click', () => {
 
 // Settings Modal
 els.settingsBtn.addEventListener('click', () => {
+  syncEngineModeUI();
   els.settingsModal.classList.remove('hidden');
   els.settingsModal.classList.add('flex');
   refreshRuntimeAndCacheUI();
@@ -1039,12 +1702,66 @@ els.settingsModal.addEventListener('click', (e) => {
   }
 });
 
+// Dual-Engine Switcher & Remote GPU Settings Persistence
+els.computeModeLocalBtn.addEventListener('click', () => {
+  state.computeMode = 'local';
+  saveEngineConfig();
+  syncEngineModeUI();
+  showToast('已切换为「手机本地离线引擎」（断网可用）');
+});
+els.computeModeRemoteBtn.addEventListener('click', () => {
+  state.computeMode = 'remote_gpu';
+  saveEngineConfig();
+  syncEngineModeUI();
+  showToast('已切换为「远程 GPU 高精引擎（RTX 4060 / 云端）」');
+});
+els.remoteUrlInput.addEventListener('change', (e) => {
+  state.remoteUrl = normalizeRemoteUrl(e.target.value);
+  e.target.value = state.remoteUrl;
+  saveEngineConfig();
+});
+els.remoteTokenInput.addEventListener('change', (e) => {
+  state.remoteToken = e.target.value.trim();
+  saveEngineConfig();
+});
+els.remoteFormatSelect.addEventListener('change', (e) => {
+  state.remoteStemFormat = e.target.value === 'ogg' ? 'ogg' : 'mp3';
+  saveEngineConfig();
+});
+els.testRemoteBtn.addEventListener('click', testRemoteGpuConnection);
+
+// Remote Failure / Timeout Modal Actions
+els.remoteFallbackLocalBtn.addEventListener('click', async () => {
+  hideRemoteErrorModal();
+  state.computeMode = 'local';
+  saveEngineConfig();
+  syncEngineModeUI();
+  showToast('已一键切回手机本地离线引擎，正在继续解析...');
+  const fn = pendingRemoteFallbackAction;
+  pendingRemoteFallbackAction = null;
+  if (fn) await fn();
+});
+els.remoteOpenSettingsBtn.addEventListener('click', () => {
+  hideRemoteErrorModal();
+  pendingRemoteFallbackAction = null;
+  syncEngineModeUI();
+  els.settingsModal.classList.remove('hidden');
+  els.settingsModal.classList.add('flex');
+  refreshRuntimeAndCacheUI();
+});
+els.remoteErrorCancelBtn.addEventListener('click', () => {
+  hideRemoteErrorModal();
+  pendingRemoteFallbackAction = null;
+});
+
 els.engineSelect.addEventListener('change', (e) => {
   state.engineMode = e.target.value;
-  showToast(`已切换解析引擎：${els.engineSelect.options[els.engineSelect.selectedIndex].text}`);
+  saveEngineConfig();
+  showToast(`已切换本地分离引擎：${els.engineSelect.options[els.engineSelect.selectedIndex].text}`);
 });
 els.thermalSelect.addEventListener('change', (e) => {
   state.thermalMode = e.target.value;
+  saveEngineConfig();
   showToast(`已切换温控策略：${els.thermalSelect.options[els.thermalSelect.selectedIndex].text}`);
 });
 
@@ -1061,18 +1778,14 @@ els.resetMixBtn.addEventListener('click', () => {
 });
 
 els.importOnnxBtn.addEventListener('click', async () => {
-  if (!isTauriApp) { showToast('请在 Tauri 桌面或手机客户端导入 .onnx 模型'); return; }
+  if (!isTauriApp) { showToast('请在 Tauri 桌面或手机客户端导入 .zip 模型包或 .onnx 模型'); return; }
   try {
     const selected = await window.__TAURI__.dialog.open({
       multiple: false,
-      filters: [{ name: 'ONNX Model', extensions: ['onnx'] }]
+      filters: [{ name: 'AI 模型包 (.zip / .onnx)', extensions: ['zip', 'onnx'] }]
     });
     if (!selected) return;
-    showAnalyzeOverlay('正在导入 AI 分轨模型', '正在复制 htdemucs_6s.onnx 至本地缓存...', 40);
-    await window.__TAURI__.core.invoke('import_model_file', { sourcePath: selected });
-    hideAnalyzeOverlay();
-    refreshRuntimeAndCacheUI();
-    showToast('AI 分轨模型已导入！下次解析将自动启用 htdemucs_6s');
+    await importModelPackFromPath(selected);
   } catch (err) {
     hideAnalyzeOverlay();
     showToast(`模型导入失败：${err}`);
@@ -1145,6 +1858,7 @@ window.addEventListener('keydown', (e) => {
     document.body.classList.remove('hud-hidden');
     els.settingsModal.classList.add('hidden');
     els.settingsModal.classList.remove('flex');
+    hideRemoteErrorModal();
     return;
   }
   const m = kbMap[e.key.toLowerCase()];
@@ -1232,8 +1946,12 @@ function animate(now) {
 // 11. BOOT
 // =============================================================================
 buildInstrumentMixerUI();
+syncEngineModeUI();
 loadDemo('cyber_rock');
 syncTrackButtonsUI();
 syncDynamicLayoutMetrics();
 stage3d.applyCamera(1);
+if (isTauriApp) {
+  refreshRuntimeAndCacheUI();
+}
 requestAnimationFrame(animate);

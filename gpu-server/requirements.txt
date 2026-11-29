@@ -1,0 +1,21 @@
+# AeroStage 3D — RTX 4060 8GB Remote GPU Server Dependencies
+# 注意：PyTorch CUDA 版本请按 README.md 命令优先单独安装（cu121 / cu124）
+
+fastapi>=0.115.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9
+numpy>=1.26.0,<2.3.0
+scipy>=1.13.0
+soundfile>=0.12.1
+
+# 6 轨 SOTA 分离引擎（BS-RoFormer-SW，含 CUDA FP16 autocast）
+audio-separator[gpu]>=0.30.0
+
+# 可选回退分离引擎（HTDemucs 6s）
+demucs>=4.0.1
+
+# 高精多轨扒谱（轻量 Basic Pitch ONNX 推理，支持 CUDA）
+onnxruntime-gpu>=1.20.0
+
+# 可选：字节跳动高精钢琴扒谱模型（若需钢琴录音室级细节，取消下行注释）
+# piano-transcription-inference>=0.0.6

@@ -19,24 +19,37 @@ pub struct ThermalProfile {
 
 impl ThermalProfile {
     pub fn from_name(name: &str) -> Self {
-        let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        let cores = thread::available_parallelism().map(|n| n.get()).unwrap_or(6);
         let is_mobile = cfg!(any(target_os = "android", target_os = "ios"));
         match name {
             "eco" => Self {
-                max_threads: (cores / 3).clamp(1, 2),
-                chunk_cooldown_ms: if is_mobile { 85 } else { 18 },
-                overlap_ratio: 0.12,
+                max_threads: if is_mobile {
+                    (cores / 2).clamp(3, 4)
+                } else {
+                    (cores / 3).clamp(2, 4)
+                },
+                chunk_cooldown_ms: if is_mobile { 10 } else { 0 },
+                overlap_ratio: 0.05,
             },
             "performance" => Self {
-                max_threads: cores.clamp(2, 8),
+                max_threads: if is_mobile {
+                    cores.clamp(4, 6)
+                } else {
+                    cores.clamp(4, 8)
+                },
                 chunk_cooldown_ms: 0,
-                overlap_ratio: 0.18,
+                overlap_ratio: 0.05,
             },
             _ => Self {
-                // "balanced" (default medium load mobile thermal control)
-                max_threads: (cores / 2).clamp(2, 4),
-                chunk_cooldown_ms: if is_mobile { 45 } else { 0 },
-                overlap_ratio: 0.15,
+                // "balanced": mobile medium-high load (4–6 threads, 5% overlap, 0–5ms cooldown)
+                // targeting 1–2 min full-song offline separation on ARM64 XNNPACK
+                max_threads: if is_mobile {
+                    ((cores * 3) / 4).clamp(4, 6)
+                } else {
+                    (cores / 2).clamp(4, 6)
+                },
+                chunk_cooldown_ms: if is_mobile { 5 } else { 0 },
+                overlap_ratio: 0.05,
             },
         }
     }
@@ -67,7 +80,7 @@ pub fn preferred_accelerator_name() -> &'static str {
     }
     #[cfg(target_os = "android")]
     {
-        "NNAPI (Android NPU)"
+        "XNNPACK (ARM NEON)"
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -177,10 +190,32 @@ pub fn ensure_ort_initialized(search_dirs: &[PathBuf]) -> Result<String> {
     res.clone().map_err(|e| anyhow!("{e}"))
 }
 
+pub fn build_ort_session_cpu(
+    model_path: &Path,
+    profile: ThermalProfile,
+) -> Result<(Session, String)> {
+    use ort::execution_providers::CPUExecutionProvider;
+    let session = Session::builder()
+        .map_err(|e| anyhow!("{e}"))?
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .map_err(|e| anyhow!("{e}"))?
+        .with_intra_threads(profile.max_threads)
+        .map_err(|e| anyhow!("{e}"))?
+        .with_execution_providers([CPUExecutionProvider::default().build()])
+        .map_err(|e| anyhow!("{e}"))?
+        .commit_from_file(model_path)
+        .map_err(|e| anyhow!("ONNX CPU 模型加载失败: {e}"))?;
+    Ok((session, "CPU".to_string()))
+}
+
 pub fn build_ort_session(
     model_path: &Path,
     profile: ThermalProfile,
 ) -> Result<(Session, String)> {
+    if std::env::var("AEROSTAGE_ORT_CPU").as_deref() == Ok("1") {
+        return build_ort_session_cpu(model_path, profile);
+    }
+
     let mut accelerator = "CPU".to_string();
 
     let builder = Session::builder()
@@ -193,10 +228,15 @@ pub fn build_ort_session(
     #[cfg(target_os = "windows")]
     let builder = {
         use ort::execution_providers::{CPUExecutionProvider, DirectMLExecutionProvider};
-        match builder.with_execution_providers([
-            DirectMLExecutionProvider::default().build(),
-            CPUExecutionProvider::default().build(),
-        ]) {
+        match builder
+            .with_memory_pattern(false)
+            .and_then(|b| b.with_parallel_execution(false))
+            .and_then(|b| {
+                b.with_execution_providers([
+                    DirectMLExecutionProvider::default().build(),
+                    CPUExecutionProvider::default().build(),
+                ])
+            }) {
             Ok(b) => {
                 accelerator = "DirectML / CPU".to_string();
                 b
@@ -232,21 +272,64 @@ pub fn build_ort_session(
 
     #[cfg(target_os = "android")]
     let builder = {
-        use ort::execution_providers::{CPUExecutionProvider, NNAPIExecutionProvider};
-        match builder.with_execution_providers([
-            NNAPIExecutionProvider::default().with_fp16(true).build(),
-            CPUExecutionProvider::default().build(),
-        ]) {
-            Ok(b) => {
-                accelerator = "NNAPI / CPU".to_string();
-                b
+        use ort::execution_providers::{
+            CPUExecutionProvider, NNAPIExecutionProvider, XNNPACKExecutionProvider,
+        };
+        use std::num::NonZeroUsize;
+
+        let xnn_threads = NonZeroUsize::new(profile.max_threads.clamp(1, 8))
+            .unwrap_or_else(|| NonZeroUsize::new(4).unwrap());
+        let use_nnapi = std::env::var("AEROSTAGE_ANDROID_NNAPI").as_deref() == Ok("1");
+
+        if use_nnapi {
+            // Optional NNAPI mode: explicitly set NNAPI_FLAG_CPU_DISABLED (`with_disable_cpu(true)`)
+            // so unsupported Demucs ops never silently fall back to slow `nnapi-reference`.
+            match builder.with_execution_providers([
+                NNAPIExecutionProvider::default()
+                    .with_fp16(true)
+                    .with_disable_cpu(true)
+                    .build(),
+                XNNPACKExecutionProvider::default()
+                    .with_intra_op_num_threads(xnn_threads)
+                    .build(),
+                CPUExecutionProvider::default().build(),
+            ]) {
+                Ok(b) => {
+                    accelerator = "NNAPI(NPU) + XNNPACK".to_string();
+                    b
+                }
+                Err(_) => Session::builder()
+                    .map_err(|e| anyhow!("{e}"))?
+                    .with_optimization_level(GraphOptimizationLevel::Level3)
+                    .map_err(|e| anyhow!("{e}"))?
+                    .with_intra_threads(profile.max_threads)
+                    .map_err(|e| anyhow!("{e}"))?,
             }
-            Err(_) => Session::builder()
-                .map_err(|e| anyhow!("{e}"))?
-                .with_optimization_level(GraphOptimizationLevel::Level3)
-                .map_err(|e| anyhow!("{e}"))?
-                .with_intra_threads(profile.max_threads)
-                .map_err(|e| anyhow!("{e}"))?,
+        } else {
+            // Default Android fast path: XNNPACK (ARM NEON) with dedicated threadpool,
+            // disabling ORT intra-op spinning & setting session intra threads=1 to avoid thread contention.
+            match builder
+                .with_intra_op_spinning(false)
+                .and_then(|b| b.with_intra_threads(1))
+                .and_then(|b| {
+                    b.with_execution_providers([
+                        XNNPACKExecutionProvider::default()
+                            .with_intra_op_num_threads(xnn_threads)
+                            .build(),
+                        CPUExecutionProvider::default().build(),
+                    ])
+                }) {
+                Ok(b) => {
+                    accelerator = format!("XNNPACK (ARM NEON · {}T)", xnn_threads.get());
+                    b
+                }
+                Err(_) => Session::builder()
+                    .map_err(|e| anyhow!("{e}"))?
+                    .with_optimization_level(GraphOptimizationLevel::Level3)
+                    .map_err(|e| anyhow!("{e}"))?
+                    .with_intra_threads(profile.max_threads)
+                    .map_err(|e| anyhow!("{e}"))?,
+            }
         }
     };
 
@@ -277,7 +360,7 @@ where
     );
 
     ensure_ort_initialized(search_dirs)?;
-    let (mut session, accelerator) = build_ort_session(model_path, profile)?;
+    let (mut session, mut accelerator) = build_ort_session(model_path, profile)?;
 
     let total = audio.left.len();
     let seg_len: usize = 343_980;
@@ -300,49 +383,81 @@ where
         let is_first = ci == 0;
         let is_last = ci + 1 == starts.len() || end >= total;
 
-        let mut input_vec = vec![0.0f32; 2 * seg_len];
-        for i in 0..len {
-            input_vec[i] = audio.left[start + i];
-            input_vec[seg_len + i] = audio.right[start + i];
+        let build_input_vec = || {
+            let mut input_vec = vec![0.0f32; 2 * seg_len];
+            for i in 0..len {
+                input_vec[i] = audio.left[start + i];
+                input_vec[seg_len + i] = audio.right[start + i];
+            }
+            input_vec
+        };
+
+        let mut accumulate_flat = |flat: &[f32]| -> Result<()> {
+            if flat.len() < 12 * seg_len {
+                return Err(anyhow!(
+                    "ONNX 模型输出维度不匹配（预期 6x2x{seg_len}，实际 {}）",
+                    flat.len()
+                ));
+            }
+            // Raised-cosine crossfade window with flat 1.0 boundaries at start/end of track
+            for i in 0..len {
+                let mut w = 1.0f32;
+                if !is_first && i < overlap {
+                    let phase = (i as f32 + 0.5) / overlap as f32;
+                    w = 0.5 - 0.5 * (std::f32::consts::PI * phase).cos();
+                }
+                if !is_last && i >= seg_len.saturating_sub(overlap) {
+                    let rem = seg_len - 1 - i;
+                    let phase = (rem as f32 + 0.5) / overlap as f32;
+                    w = w.min(0.5 - 0.5 * (std::f32::consts::PI * phase).cos());
+                }
+                let w = w.max(1e-4);
+
+                for stem_idx in 0..6 {
+                    let base_l = (stem_idx * 2) * seg_len;
+                    let base_r = (stem_idx * 2 + 1) * seg_len;
+                    out_l[stem_idx][start + i] += flat[base_l + i] * w;
+                    out_r[stem_idx][start + i] += flat[base_r + i] * w;
+                }
+                weight[start + i] += w;
+            }
+            Ok(())
+        };
+
+        let mut need_cpu_fallback = false;
+        {
+            let input_tensor = Tensor::from_array(([1usize, 2, seg_len], build_input_vec()))
+                .map_err(|e| anyhow!("{e}"))?;
+            match session.run(ort::inputs![input_tensor]) {
+                Ok(outputs) => {
+                    let (_shape, flat) = outputs[0]
+                        .try_extract_tensor::<f32>()
+                        .map_err(|e| anyhow!("{e}"))?;
+                    accumulate_flat(flat)?;
+                }
+                Err(_) if accelerator != "CPU" => {
+                    need_cpu_fallback = true;
+                }
+                Err(e) => return Err(anyhow!("{e}")),
+            }
         }
-
-        let input_tensor = Tensor::from_array(([1usize, 2, seg_len], input_vec))
-            .map_err(|e| anyhow!("{e}"))?;
-        let outputs = session
-            .run(ort::inputs![input_tensor])
-            .map_err(|e| anyhow!("{e}"))?;
-        let (_shape, flat) = outputs[0]
-            .try_extract_tensor::<f32>()
-            .map_err(|e| anyhow!("{e}"))?;
-
-        if flat.len() < 12 * seg_len {
-            return Err(anyhow!(
-                "ONNX 模型输出维度不匹配（预期 6x2x{seg_len}，实际 {}）",
-                flat.len()
-            ));
-        }
-
-        // Raised-cosine crossfade window with flat 1.0 boundaries at start/end of track
-        for i in 0..len {
-            let mut w = 1.0f32;
-            if !is_first && i < overlap {
-                let phase = (i as f32 + 0.5) / overlap as f32;
-                w = 0.5 - 0.5 * (std::f32::consts::PI * phase).cos();
-            }
-            if !is_last && i >= seg_len.saturating_sub(overlap) {
-                let rem = seg_len - 1 - i;
-                let phase = (rem as f32 + 0.5) / overlap as f32;
-                w = w.min(0.5 - 0.5 * (std::f32::consts::PI * phase).cos());
-            }
-            let w = w.max(1e-4);
-
-            for stem_idx in 0..6 {
-                let base_l = (stem_idx * 2) * seg_len;
-                let base_r = (stem_idx * 2 + 1) * seg_len;
-                out_l[stem_idx][start + i] += flat[base_l + i] * w;
-                out_r[stem_idx][start + i] += flat[base_r + i] * w;
-            }
-            weight[start + i] += w;
+        if need_cpu_fallback {
+            on_progress(
+                0.12,
+                "硬件 GPU/NPU 推理异常，已自动切换 ONNX CPU 多线程模式继续 AI 6 轨精分...",
+            );
+            let (cpu_sess, cpu_acc) = build_ort_session_cpu(model_path, profile)?;
+            session = cpu_sess;
+            accelerator = cpu_acc;
+            let retry_tensor = Tensor::from_array(([1usize, 2, seg_len], build_input_vec()))
+                .map_err(|e| anyhow!("{e}"))?;
+            let outputs = session
+                .run(ort::inputs![retry_tensor])
+                .map_err(|e| anyhow!("{e}"))?;
+            let (_shape, flat) = outputs[0]
+                .try_extract_tensor::<f32>()
+                .map_err(|e| anyhow!("{e}"))?;
+            accumulate_flat(flat)?;
         }
 
         let pct = 0.14 + 0.66 * ((ci + 1) as f32 / num_chunks as f32);
@@ -370,7 +485,255 @@ where
         }
     }
 
+    // Post-separation Fix 1: Recover distorted guitar palm-mute/chord harmonics leaked into drums
+    // via lightweight pure-Rust STFT HPSS in [120 Hz, 4500 Hz] with exact L/R energy conservation.
+    on_progress(0.80, "正在执行鼓轨→电吉他谐波 HPSS 回流（能量守恒）...");
+    {
+        // out_l / out_r indices: 0 = drums, 4 = guitar
+        let (drums_slice_l, rest_l) = out_l.split_at_mut(1);
+        let (drums_slice_r, rest_r) = out_r.split_at_mut(1);
+        reflow_drums_harmonics_to_guitar(
+            &mut drums_slice_l[0],
+            &mut drums_slice_r[0],
+            &mut rest_l[3], // index 4 in original out_l
+            &mut rest_r[3], // index 4 in original out_r
+            44100,
+        );
+    }
+
     write_and_pack_stems(out_dir, &out_l, &out_r, "htdemucs_6s", &accelerator)
+}
+
+#[inline]
+fn median_f32(vals: &mut [f32]) -> f32 {
+    let n = vals.len();
+    if n == 0 {
+        return 0.0;
+    }
+    let mid = n / 2;
+    vals.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    vals[mid]
+}
+
+/// Pure-Rust lightweight STFT Harmonic-Percussive Source Separation (HPSS) on the drums stem:
+/// Extracts sustained harmonic energy in 120 Hz – 4500 Hz (e.g. heavy distorted guitar palm-mutes/chords
+/// misrouted into drums by htdemucs_6s), subtracts it from `drums`, and adds it identically to `guitar`.
+/// Guarantees strict stereo sample-by-sample energy conservation:
+///   drums_new[i] + guitar_new[i] == drums_old[i] + guitar_old[i]  (for both L and R).
+pub fn reflow_drums_harmonics_to_guitar(
+    drums_l: &mut [f32],
+    drums_r: &mut [f32],
+    guitar_l: &mut [f32],
+    guitar_r: &mut [f32],
+    sample_rate: u32,
+) {
+    let total = drums_l
+        .len()
+        .min(drums_r.len())
+        .min(guitar_l.len())
+        .min(guitar_r.len());
+    const FFT_SIZE: usize = 2048;
+    const HOP: usize = 512; // 75% overlap (~11.6ms/frame), exact Hann^2 COLA
+    const BINS: usize = FFT_SIZE / 2 + 1;
+    const TIME_WIN: usize = 13; // ~151ms temporal median: captures 8th/16th guitar chugs while staying 4x longer than drum attacks
+    const TIME_HALF: usize = TIME_WIN / 2;
+    const FREQ_HALF: usize = 10; // 21 bins (~452 Hz) frequency median for clean broadband percussive estimate
+    const BETA: f32 = 1.10; // Balanced margin: recovers distorted guitar harmonics without dulling crisp drum attacks
+
+    if total < FFT_SIZE {
+        return;
+    }
+
+    let sr = sample_rate.max(8000) as f32;
+    let bin_hz = sr / FFT_SIZE as f32;
+
+    // Smooth raised-cosine bandpass weights covering 120 Hz – 4500 Hz (0 outside 100 Hz – 4800 Hz)
+    let mut band_w = vec![0.0f32; BINS];
+    let mut active_min_bin = BINS;
+    let mut active_max_bin = 0usize;
+    for b in 0..BINS {
+        let f = b as f32 * bin_hz;
+        let w = if f <= 100.0 || f >= 4800.0 {
+            0.0
+        } else if f < 135.0 {
+            let t = (f - 100.0) / 35.0;
+            0.5 - 0.5 * (std::f32::consts::PI * t).cos()
+        } else if f > 4200.0 {
+            let t = (4800.0 - f) / 600.0;
+            0.5 - 0.5 * (std::f32::consts::PI * t).cos()
+        } else {
+            1.0
+        };
+        band_w[b] = w;
+        if w > 0.0 {
+            active_min_bin = active_min_bin.min(b);
+            active_max_bin = active_max_bin.max(b);
+        }
+    }
+    if active_min_bin > active_max_bin {
+        return;
+    }
+
+    let mut planner = FftPlanner::<f32>::new();
+    let fft_fwd = planner.plan_fft_forward(FFT_SIZE);
+    let fft_inv = planner.plan_fft_inverse(FFT_SIZE);
+    let inv_scale = 1.0f32 / FFT_SIZE as f32;
+
+    let hann: Vec<f32> = (0..FFT_SIZE)
+        .map(|i| 0.5 * (1.0 - (2.0 * std::f32::consts::PI * i as f32 / FFT_SIZE as f32).cos()))
+        .collect();
+
+    let num_frames = total.div_ceil(HOP);
+    // Sliding ring buffer holding only TIME_WIN frames (~350 KB total RAM!)
+    let mut ring_l: Vec<Vec<Complex<f32>>> = vec![vec![Complex::new(0.0, 0.0); BINS]; TIME_WIN];
+    let mut ring_r: Vec<Vec<Complex<f32>>> = vec![vec![Complex::new(0.0, 0.0); BINS]; TIME_WIN];
+    let mut ring_mag: Vec<Vec<f32>> = vec![vec![0.0f32; BINS]; TIME_WIN];
+    let mut ring_frame_idx: Vec<usize> = vec![usize::MAX; TIME_WIN];
+
+    let mut fft_l = vec![Complex::new(0.0f32, 0.0f32); FFT_SIZE];
+    let mut fft_r = vec![Complex::new(0.0f32, 0.0f32); FFT_SIZE];
+    let mut harm_l = vec![0.0f32; total];
+    let mut harm_r = vec![0.0f32; total];
+    let mut norm_w = vec![0.0f32; total];
+
+    let mut t_scratch = [0.0f32; TIME_WIN];
+    let mut f_scratch = [0.0f32; 2 * FREQ_HALF + 1];
+
+    let compute_frame = |fi: usize,
+                         slot: usize,
+                         ring_l: &mut [Vec<Complex<f32>>],
+                         ring_r: &mut [Vec<Complex<f32>>],
+                         ring_mag: &mut [Vec<f32>],
+                         ring_frame_idx: &mut [usize],
+                         fft_l: &mut [Complex<f32>],
+                         fft_r: &mut [Complex<f32>]| {
+        let start = fi * HOP;
+        for i in 0..FFT_SIZE {
+            let idx = start + i;
+            let w = hann[i];
+            if idx < total {
+                fft_l[i] = Complex::new(drums_l[idx] * w, 0.0);
+                fft_r[i] = Complex::new(drums_r[idx] * w, 0.0);
+            } else {
+                fft_l[i] = Complex::new(0.0, 0.0);
+                fft_r[i] = Complex::new(0.0, 0.0);
+            }
+        }
+        fft_fwd.process(fft_l);
+        fft_fwd.process(fft_r);
+        for b in 0..BINS {
+            ring_l[slot][b] = fft_l[b];
+            ring_r[slot][b] = fft_r[b];
+            ring_mag[slot][b] = 0.5 * (fft_l[b].norm() + fft_r[b].norm());
+        }
+        ring_frame_idx[slot] = fi;
+    };
+
+    // Pre-fill initial lookahead frames
+    let init_fill = (TIME_HALF + 1).min(num_frames);
+    for fi in 0..init_fill {
+        let slot = fi % TIME_WIN;
+        compute_frame(
+            fi,
+            slot,
+            &mut ring_l,
+            &mut ring_r,
+            &mut ring_mag,
+            &mut ring_frame_idx,
+            &mut fft_l,
+            &mut fft_r,
+        );
+    }
+
+    for center_fi in 0..num_frames {
+        // Compute newly entering lookahead frame if in range
+        let ahead_fi = center_fi + TIME_HALF;
+        if ahead_fi < num_frames && ring_frame_idx[ahead_fi % TIME_WIN] != ahead_fi {
+            compute_frame(
+                ahead_fi,
+                ahead_fi % TIME_WIN,
+                &mut ring_l,
+                &mut ring_r,
+                &mut ring_mag,
+                &mut ring_frame_idx,
+                &mut fft_l,
+                &mut fft_r,
+            );
+        }
+
+        let c_slot = center_fi % TIME_WIN;
+        let t_lo = center_fi.saturating_sub(TIME_HALF);
+        let t_hi = (center_fi + TIME_HALF).min(num_frames - 1);
+
+        for c in fft_l.iter_mut() {
+            *c = Complex::new(0.0, 0.0);
+        }
+        for c in fft_r.iter_mut() {
+            *c = Complex::new(0.0, 0.0);
+        }
+
+        for b in active_min_bin..=active_max_bin {
+            let bw = band_w[b];
+            if bw <= 0.0 {
+                continue;
+            }
+            // Temporal median -> sustained harmonic component
+            let mut tc = 0usize;
+            for tf in t_lo..=t_hi {
+                t_scratch[tc] = ring_mag[tf % TIME_WIN][b];
+                tc += 1;
+            }
+            let h = median_f32(&mut t_scratch[..tc]);
+
+            // Frequency median -> broadband percussive component
+            let b_lo = b.saturating_sub(FREQ_HALF);
+            let b_hi = (b + FREQ_HALF).min(BINS - 1);
+            let mut fc = 0usize;
+            for bf in b_lo..=b_hi {
+                f_scratch[fc] = ring_mag[c_slot][bf];
+                fc += 1;
+            }
+            let p = median_f32(&mut f_scratch[..fc]);
+
+            let h2 = h * h;
+            let bp2 = (BETA * p) * (BETA * p);
+            let mask = bw * (h2 / (h2 + bp2 + 1e-12));
+
+            let cl = ring_l[c_slot][b] * mask;
+            let cr = ring_r[c_slot][b] * mask;
+            fft_l[b] = cl;
+            fft_r[b] = cr;
+            if b > 0 && b < FFT_SIZE / 2 {
+                let mirror = FFT_SIZE - b;
+                fft_l[mirror] = cl.conj();
+                fft_r[mirror] = cr.conj();
+            }
+        }
+
+        fft_inv.process(&mut fft_l);
+        fft_inv.process(&mut fft_r);
+
+        let start = center_fi * HOP;
+        let end = (start + FFT_SIZE).min(total);
+        for i in 0..(end - start) {
+            let w = hann[i];
+            let s = w * inv_scale;
+            harm_l[start + i] += fft_l[i].re * s;
+            harm_r[start + i] += fft_r[i].re * s;
+            norm_w[start + i] += w * w;
+        }
+    }
+
+    // Strictly energy-conserving stereo reflow: drums -= harm, guitar += harm
+    for i in 0..total {
+        let w = norm_w[i].max(1e-6);
+        let hl = harm_l[i] / w;
+        let hr = harm_r[i] / w;
+        drums_l[i] -= hl;
+        drums_r[i] -= hr;
+        guitar_l[i] += hl;
+        guitar_r[i] += hr;
+    }
 }
 
 /// Pure-Rust zero-model Fast Multi-Band + Mid/Side + HPSS Stem Separator.
@@ -575,4 +938,65 @@ fn write_and_pack_stems(
         mode: mode.to_string(),
         accelerator: accelerator.to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hpss_reflow_preserves_stereo_energy_and_recovers_guitar_harmonics() {
+        let sr = 44100usize;
+        let len = sr; // 1.0s
+        let mut drums_l = vec![0.0f32; len];
+        let mut drums_r = vec![0.0f32; len];
+        let mut guitar_l = vec![0.0f32; len];
+        let mut guitar_r = vec![0.0f32; len];
+
+        // Inject a sustained 330Hz + 660Hz distorted guitar harmonic into drums + a sharp broadband click at 0.5s
+        for i in 0..len {
+            let t = i as f32 / sr as f32;
+            let harmonic = 0.4 * (2.0 * std::f32::consts::PI * 330.0 * t).sin()
+                + 0.25 * (2.0 * std::f32::consts::PI * 660.0 * t).sin();
+            drums_l[i] = harmonic;
+            drums_r[i] = harmonic * 0.8;
+            guitar_l[i] = 0.1 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+            guitar_r[i] = -0.1 * (2.0 * std::f32::consts::PI * 220.0 * t).sin();
+        }
+        // Sharp percussive transient click at 0.5s
+        for i in 0..24 {
+            let v = if i % 2 == 0 { 0.9 } else { -0.9 };
+            drums_l[sr / 2 + i] += v;
+            drums_r[sr / 2 + i] += v;
+        }
+
+        let sum_l_before: Vec<f32> = drums_l.iter().zip(&guitar_l).map(|(a, b)| a + b).collect();
+        let sum_r_before: Vec<f32> = drums_r.iter().zip(&guitar_r).map(|(a, b)| a + b).collect();
+        let guitar_rms_before =
+            (guitar_l.iter().map(|x| x * x).sum::<f32>() / len as f32).sqrt();
+
+        reflow_drums_harmonics_to_guitar(
+            &mut drums_l,
+            &mut drums_r,
+            &mut guitar_l,
+            &mut guitar_r,
+            sr as u32,
+        );
+
+        // 1. Exact L/R sample-by-sample energy conservation
+        for i in 0..len {
+            let diff_l = ((drums_l[i] + guitar_l[i]) - sum_l_before[i]).abs();
+            let diff_r = ((drums_r[i] + guitar_r[i]) - sum_r_before[i]).abs();
+            assert!(diff_l < 1e-5, "L conservation violated at {i}: {diff_l}");
+            assert!(diff_r < 1e-5, "R conservation violated at {i}: {diff_r}");
+        }
+
+        // 2. Guitar gained substantial harmonic energy from drums
+        let guitar_rms_after =
+            (guitar_l.iter().map(|x| x * x).sum::<f32>() / len as f32).sqrt();
+        assert!(
+            guitar_rms_after > guitar_rms_before * 2.0,
+            "expected guitar RMS to increase substantially: before={guitar_rms_before}, after={guitar_rms_after}"
+        );
+    }
 }

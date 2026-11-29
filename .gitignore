@@ -9,5 +9,9 @@ src-tauri/resources/ort/*.so
 src-tauri/resources/ort/*.dylib
 src-tauri/resources/ort/*.zip
 *.part
+*.tmp
+gpu-server/.venv/
+__pycache__/
+*.pyc
 .DS_Store
 Thumbs.db

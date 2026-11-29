@@ -1,16 +1,18 @@
 mod audio_decode;
 mod cache;
+mod model_pack;
 mod separator;
 mod synth;
 mod transcriber;
 
 use cache::{
     clear_song_cache, compute_fast_file_hash, list_cached_songs, load_cached_result,
-    save_cached_result, song_cache_dir, AnalysisResult, CachedSongSummary, CACHE_SCHEMA_VERSION,
+    save_cached_result, song_cache_dir, write_bytes_atomic, AnalysisResult, CachedSongSummary,
+    DrumEvent, NoteEvent, CACHE_SCHEMA_VERSION,
 };
 use separator::{
     find_ort_dylib, preferred_accelerator_name, separate_with_fast_dsp, separate_with_htdemucs_6s,
-    ThermalProfile,
+    SeparatedStems, ThermalProfile,
 };
 use serde::Serialize;
 use std::path::PathBuf;
@@ -33,6 +35,177 @@ struct RuntimeStatus {
     platform: String,
     preferred_accelerator: String,
     cached_songs_count: usize,
+}
+
+struct TranscribedTracks {
+    piano: Vec<NoteEvent>,
+    guitar: Vec<NoteEvent>,
+    bass: Vec<NoteEvent>,
+    vocals: Vec<NoteEvent>,
+    strings: Vec<NoteEvent>,
+    brass: Vec<NoteEvent>,
+    woodwind: Vec<NoteEvent>,
+    synth: Vec<NoteEvent>,
+    drums: Vec<DrumEvent>,
+    bpm: f32,
+    transcriber_tag: String,
+    stem_rel_dbs: [(&'static str, f32, bool); 6],
+}
+
+/// Shared transcription + gating + 6-stem routing + legato merge + cross-track dedup pipeline
+/// used identically by both Tauri IPC (`analyze_media_file`) and CLI verification (`analyze_cli`).
+fn run_transcription_pipeline<F>(
+    mix_rms: f32,
+    stems: &SeparatedStems,
+    mut bp_session: Option<&mut transcriber::BasicPitchSession>,
+    mut emit_p: F,
+) -> TranscribedTracks
+where
+    F: FnMut(f32, &str),
+{
+    // Fix 3: Whole-mix relative RMS gate (-26 dB hard cutoff; -22.5 dB for vocals to reject instrumental bleed)
+    // + borderline threshold boost + -35 dB frame silence gate
+    let g_piano = transcriber::prepare_gated_stem(&stems.piano, mix_rms, -26.0);
+    let g_guitar = transcriber::prepare_gated_stem(&stems.guitar, mix_rms, -26.0);
+    let g_bass = transcriber::prepare_gated_stem(&stems.bass, mix_rms, -26.0);
+    let g_vocals = transcriber::prepare_gated_stem(&stems.vocals, mix_rms, -22.5);
+    let g_other = transcriber::prepare_gated_stem(&stems.other, mix_rms, -26.0);
+    let g_drums = transcriber::prepare_gated_stem(&stems.drums, mix_rms, -26.0);
+
+    let stem_rel_dbs = [
+        ("drums", g_drums.rel_db, g_drums.is_silent),
+        ("bass", g_bass.rel_db, g_bass.is_silent),
+        ("guitar", g_guitar.rel_db, g_guitar.is_silent),
+        ("piano", g_piano.rel_db, g_piano.is_silent),
+        ("vocals", g_vocals.rel_db, g_vocals.is_silent),
+        ("other", g_other.rel_db, g_other.is_silent),
+    ];
+
+    let transcribe_one = |bp: &mut Option<&mut transcriber::BasicPitchSession>,
+                          gated: &transcriber::GatedStem,
+                          min_m: u8,
+                          max_m: u8,
+                          base_onset: f32,
+                          base_frame: f32,
+                          poly: usize,
+                          suppress_harm: bool,
+                          vibrato: bool|
+     -> Vec<NoteEvent> {
+        if gated.is_silent || gated.audio.len() < 4096 {
+            return Vec::new();
+        }
+        let onset = (base_onset + gated.thresh_boost).min(0.84);
+        let frame = (base_frame + gated.thresh_boost * 0.85).min(0.74);
+        if let Some(sess) = bp.as_deref_mut() {
+            sess.transcribe_stem(&gated.audio, min_m, max_m, onset, frame, poly)
+                .unwrap_or_else(|_| {
+                    transcriber::transcribe_clean_stem(
+                        &gated.audio,
+                        min_m,
+                        max_m,
+                        poly,
+                        suppress_harm,
+                        vibrato,
+                    )
+                })
+        } else {
+            transcriber::transcribe_clean_stem(
+                &gated.audio,
+                min_m,
+                max_m,
+                poly,
+                suppress_harm,
+                vibrato,
+            )
+        }
+    };
+
+    let transcriber_tag = if let Some(sess) = bp_session.as_deref() {
+        emit_p(
+            0.82,
+            &format!(
+                "正在使用 Basic Pitch 神经网络（{}）+ 能量门限提取主干音轨...",
+                sess.accelerator
+            ),
+        );
+        format!(" + BasicPitch ({})", sess.accelerator)
+    } else {
+        emit_p(0.82, "正在执行 8192点 FFT + 能量门限音轨扒谱...");
+        String::new()
+    };
+
+    // Transcribe the 5 harmonic/melodic physical stems.
+    // When guitar is a primary loud stem (rel_db >= -13 dB, e.g. rock/metal riffs with heavy distortion
+    // compressing attack transients), lower Basic Pitch onset/frame thresholds so power chords & chugs
+    // aren't missed; when guitar is quiet bleed (e.g. EDM), keep stricter thresholds so synth wins cleanly.
+    let (guitar_onset, guitar_frame) = if g_guitar.rel_db >= -13.0 {
+        (0.37, 0.26)
+    } else {
+        (0.49, 0.34)
+    };
+    let mut piano = transcribe_one(&mut bp_session, &g_piano, 36, 96, 0.48, 0.33, 6, false, false);
+    emit_p(0.86, "正在提取电吉他（含 HPSS 回流谐波）与贝斯音符...");
+    let mut guitar = transcribe_one(
+        &mut bp_session,
+        &g_guitar,
+        36,
+        86,
+        guitar_onset,
+        guitar_frame,
+        5,
+        true,
+        false,
+    );
+    let bass_raw = transcribe_one(&mut bp_session, &g_bass, 28, 60, 0.46, 0.32, 2, false, false);
+    emit_p(0.90, "正在提取人声与合成器/弦乐铺底音符...");
+    // Slightly stricter onset on vocals to reject instrumental bleed in rock/metal mixes
+    let vocals_raw = transcribe_one(&mut bp_session, &g_vocals, 48, 88, 0.52, 0.36, 2, false, true);
+    // Keep `other` responsive so EDM synth leads & pads stay rich and never lose to bleed tracks
+    let other_raw = transcribe_one(&mut bp_session, &g_other, 45, 96, 0.42, 0.30, 6, false, false);
+
+    // Fix 4A: Same-pitch short-gap Legato Merge
+    piano = transcriber::merge_legato_notes(piano, 0.100);
+    guitar = transcriber::merge_legato_notes(guitar, 0.100);
+    let bass = transcriber::merge_legato_notes(bass_raw, 0.130);
+    let vocals = transcriber::merge_legato_notes(vocals_raw, 0.130);
+
+    // Fix 3: Faithful 6-stem routing for `other` -> synth (<450ms) & strings (>=450ms); brass/woodwind empty!
+    let mut other_split = transcriber::route_other_stem_notes(other_raw);
+
+    // Fix 4B: Cross-Track Same-Pitch Deduplication (50ms window across piano/guitar/synth/strings)
+    emit_p(0.95, "正在执行连音合并、跨轨去重与自适应鼓点动态映射...");
+    transcriber::deduplicate_cross_track_notes(
+        &mut piano,
+        &mut guitar,
+        &mut other_split.synth,
+        &mut other_split.strings,
+        &g_piano.audio,
+        &g_guitar.audio,
+        &g_other.audio,
+    );
+
+    // Fix 2: Anti-spam, SFM-filtered, locally-adaptive drum extraction with 52–116 dynamic velocity mapping
+    let drums = if g_drums.is_silent {
+        Vec::new()
+    } else {
+        transcriber::extract_drum_events(&g_drums.audio)
+    };
+    let bpm = transcriber::estimate_bpm(&drums, &stems.drums);
+
+    TranscribedTracks {
+        piano,
+        guitar,
+        bass,
+        vocals,
+        strings: other_split.strings,
+        brass: other_split.brass,
+        woodwind: other_split.woodwind,
+        synth: other_split.synth,
+        drums,
+        bpm,
+        transcriber_tag,
+        stem_rel_dbs,
+    }
 }
 
 fn resolve_basic_pitch_path(app: &AppHandle) -> Option<PathBuf> {
@@ -131,13 +304,142 @@ fn clear_cache(app: AppHandle) -> Result<u64, String> {
     clear_song_cache(&cache_root).map_err(|e| e.to_string())
 }
 
+#[derive(Clone, Serialize)]
+struct RemoteCacheCheck {
+    song_hash: String,
+    cached: Option<AnalysisResult>,
+}
+
+fn sanitize_cache_token(raw: &str) -> Result<String, String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    if cleaned.is_empty() || cleaned.len() > 64 {
+        return Err("无效的缓存标识".to_string());
+    }
+    Ok(cleaned)
+}
+
 #[tauri::command]
-fn import_model_file(app: AppHandle, source_path: String) -> Result<String, String> {
+fn prepare_remote_cache_check(app: AppHandle, file_path: String) -> Result<RemoteCacheCheck, String> {
     let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
-    std::fs::create_dir_all(&cache_root).map_err(|e| e.to_string())?;
-    let dst = cache_root.join("htdemucs_6s.onnx");
-    std::fs::copy(&source_path, &dst).map_err(|e| format!("复制模型失败: {e}"))?;
-    Ok(dst.to_string_lossy().to_string())
+    let path = if let Some(rel) = file_path.strip_prefix("__APPCACHE__/") {
+        cache_root.join(rel)
+    } else {
+        PathBuf::from(&file_path)
+    };
+    let base_hash = compute_fast_file_hash(&path).map_err(|e| e.to_string())?;
+    let song_hash = format!("{base_hash}_gpu");
+    let cached = load_cached_result(&cache_root, &song_hash);
+    Ok(RemoteCacheCheck { song_hash, cached })
+}
+
+#[tauri::command]
+async fn read_media_binary(
+    app: AppHandle,
+    file_path: String,
+) -> Result<tauri::ipc::Response, String> {
+    let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let path = if let Some(rel) = file_path.strip_prefix("__APPCACHE__/") {
+        cache_root.join(rel)
+    } else {
+        PathBuf::from(&file_path)
+    };
+    let bytes = tauri::async_runtime::spawn_blocking(move || std::fs::read(&path))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("读取本地音视频失败: {e}"))?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+async fn save_remote_stem_atomic(
+    app: AppHandle,
+    req: tauri::ipc::Request<'_>,
+) -> Result<String, String> {
+    let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let headers = req.headers();
+    let raw_hash = headers
+        .get("x-song-hash")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "缺少 x-song-hash 请求头".to_string())?;
+    let stem_name = headers
+        .get("x-stem-name")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "缺少 x-stem-name 请求头".to_string())?;
+    let stem_ext = headers
+        .get("x-stem-ext")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("mp3");
+
+    let song_hash = sanitize_cache_token(raw_hash)?;
+    if !matches!(
+        stem_name,
+        "drums" | "bass" | "guitar" | "piano" | "vocals" | "other"
+    ) {
+        return Err(format!("非法分轨名称: {stem_name}"));
+    }
+    if !matches!(stem_ext, "mp3" | "ogg" | "wav" | "m4a" | "opus") {
+        return Err(format!("非法分轨扩展名: {stem_ext}"));
+    }
+
+    let bytes = match req.body() {
+        tauri::ipc::InvokeBody::Raw(data) => data.clone(),
+        _ => return Err("分轨二进制数据为空".to_string()),
+    };
+    if bytes.is_empty() {
+        return Err(format!("远程分轨 {stem_name} 内容为空"));
+    }
+
+    let dest = song_cache_dir(&cache_root, &song_hash).join(format!("{stem_name}.{stem_ext}"));
+    let dest_clone = dest.clone();
+    tauri::async_runtime::spawn_blocking(move || write_bytes_atomic(&dest_clone, &bytes))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("原子写入分轨缓存失败: {e}"))?;
+
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn commit_remote_analysis_atomic(
+    app: AppHandle,
+    mut result: AnalysisResult,
+) -> Result<AnalysisResult, String> {
+    let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    result.song_hash = sanitize_cache_token(&result.song_hash)?;
+    result.schema_version = CACHE_SCHEMA_VERSION;
+    if !result.stems.all_exist() {
+        return Err("远程分轨缓存文件不完整，无法提交原子缓存".to_string());
+    }
+    save_cached_result(&cache_root, &result).map_err(|e| format!("原子保存乐谱缓存失败: {e}"))?;
+    Ok(result)
+}
+
+#[tauri::command]
+async fn import_model_file(
+    app: AppHandle,
+    source_path: String,
+) -> Result<model_pack::ImportModelReport, String> {
+    let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let resolved = if let Some(rel) = source_path.strip_prefix("__APPCACHE__/") {
+        cache_root.join(rel)
+    } else {
+        PathBuf::from(&source_path)
+    };
+    let is_tmp = source_path.starts_with("__APPCACHE__/import_model_tmp.");
+    let report = tauri::async_runtime::spawn_blocking(move || {
+        let res = model_pack::import_model_or_zip(&resolved, &cache_root);
+        if is_tmp {
+            let _ = std::fs::remove_file(&resolved);
+        }
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("导入模型失败: {e}"))?;
+    Ok(report)
 }
 
 #[tauri::command]
@@ -151,8 +453,8 @@ async fn render_midi_with_sf2(
         let out_dir = cache_root.join("sf2_renders");
         std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
         let out_wav = out_dir.join("rendered_band.wav");
-        let mut synth =
-            OfflineSf2Synth::load(std::path::Path::new(&sf2_path), 44100).map_err(|e| e.to_string())?;
+        let mut synth = OfflineSf2Synth::load(std::path::Path::new(&sf2_path), 44100)
+            .map_err(|e| e.to_string())?;
         synth.setup_9_instrument_band();
         synth
             .render_song_to_wav(&song, &out_wav)
@@ -195,7 +497,6 @@ async fn analyze_media_file(
         if prefer_ai { "ai6s" } else { "dsp6s" }
     );
 
-    // 1. Instant 0-CPU playback if already analyzed before!
     if let Some(cached) = load_cached_result(&cache_root, &primary_key) {
         let _ = app.emit(
             "analysis-progress",
@@ -232,10 +533,10 @@ async fn analyze_media_file(
         let audio =
             audio_decode::decode_media_to_44100_stereo(&path).map_err(|e| e.to_string())?;
         let duration = audio.left.len() as f32 / audio.sample_rate as f32;
+        let mix_rms = transcriber::compute_mix_rms(&audio.left, &audio.right);
 
         let profile = ThermalProfile::from_name(&thermal);
 
-        // Try AI 6-stem first when requested/available; automatically fall back to Fast DSP in "auto" mode!
         let (stems, final_cache_key) = if prefer_ai {
             let ai_dir = song_cache_dir(&cache_root, &format!("{base_hash}_ai6s"));
             std::fs::create_dir_all(&ai_dir).map_err(|e| e.to_string())?;
@@ -289,179 +590,169 @@ async fn analyze_media_file(
             (s, dsp_key)
         };
 
-        // Prefer Spotify Basic Pitch (225KB neural CNN) for clean harmonic transcription; fall back to 8192-pt FFT if unavailable!
         let mut bp_session = bp_model_path.as_deref().and_then(|bp_path| {
             transcriber::BasicPitchSession::load(bp_path, &search_dirs, profile).ok()
         });
 
-        let (piano, guitar, bass, vocals, other_split, accel_suffix) = if let Some(bp) =
-            bp_session.as_mut()
-        {
-            emit_p(
-                0.82,
-                &format!("正在使用 Basic Pitch 神经网络（{}）高精度提取 9 乐器音符...", bp.accelerator),
-            );
-            let piano = bp
-                .transcribe_stem(&stems.piano, 36, 96, 0.50, 0.34, 6)
-                .unwrap_or_else(|_| transcriber::transcribe_clean_stem(&stems.piano, 36, 96, 6, false, false));
-            emit_p(0.86, "Basic Pitch 神经网络：正在提取电吉他与贝斯音符...");
-            let guitar = bp
-                .transcribe_stem(&stems.guitar, 40, 84, 0.52, 0.36, 4)
-                .unwrap_or_else(|_| transcriber::transcribe_clean_stem(&stems.guitar, 40, 84, 4, true, false));
-            let bass = bp
-                .transcribe_stem(&stems.bass, 28, 60, 0.48, 0.34, 2)
-                .unwrap_or_else(|_| transcriber::transcribe_clean_stem(&stems.bass, 28, 60, 2, false, false));
-            emit_p(0.91, "Basic Pitch 神经网络：正在提取人声、弦乐、铜管、木管与合成器...");
-            let vocals = bp
-                .transcribe_stem(&stems.vocals, 48, 88, 0.48, 0.34, 2)
-                .unwrap_or_else(|_| transcriber::transcribe_clean_stem(&stems.vocals, 48, 88, 2, false, true));
-            let other_notes = bp
-                .transcribe_stem(&stems.other, 45, 96, 0.50, 0.35, 6)
-                .unwrap_or_default();
-            let other_split = if !other_notes.is_empty() {
-                transcriber::classify_other_notes_by_timbre(&stems.other, other_notes)
-            } else {
-                transcriber::split_other_stem_into_4_instruments(&stems.other)
-            };
-            (piano, guitar, bass, vocals, other_split, " + BasicPitch")
-        } else {
-            emit_p(
-                0.82,
-                "正在高精度提取 9 大乐器音符（钢琴/吉他/贝斯/人声/弦乐/铜管/木管/合成器/7件套鼓）...",
-            );
-            let piano = transcriber::transcribe_clean_stem(&stems.piano, 36, 96, 6, false, false);
-            let guitar = transcriber::transcribe_clean_stem(&stems.guitar, 40, 84, 4, true, false);
-            let bass = transcriber::transcribe_clean_stem(&stems.bass, 28, 60, 2, false, false);
-            let vocals = transcriber::transcribe_clean_stem(&stems.vocals, 48, 88, 2, false, true);
-            let other_split = transcriber::split_other_stem_into_4_instruments(&stems.other);
-            (piano, guitar, bass, vocals, other_split, "")
-        };
-
-        let drums = transcriber::extract_drum_events(&stems.drums);
-        let bpm = transcriber::estimate_bpm(&drums, &stems.drums);
+        let tracks = run_transcription_pipeline(mix_rms, &stems, bp_session.as_mut(), emit_p);
 
         let result = AnalysisResult {
             schema_version: CACHE_SCHEMA_VERSION,
             song_hash: final_cache_key,
             title,
             duration,
-            bpm,
+            bpm: tracks.bpm,
             mode: stems.mode,
-            accelerator: format!("{}{}", stems.accelerator, accel_suffix),
+            accelerator: format!("{}{}", stems.accelerator, tracks.transcriber_tag),
             stems: stems.paths,
-            piano,
-            guitar,
-            bass,
-            vocals,
-            strings: other_split.strings,
-            brass: other_split.brass,
-            woodwind: other_split.woodwind,
-            synth: other_split.synth,
-            drums,
+            piano: tracks.piano,
+            guitar: tracks.guitar,
+            bass: tracks.bass,
+            vocals: tracks.vocals,
+            strings: tracks.strings,
+            brass: tracks.brass,
+            woodwind: tracks.woodwind,
+            synth: tracks.synth,
+            drums: tracks.drums,
         };
         save_cached_result(&cache_root, &result).map_err(|e| e.to_string())?;
-        emit_p(1.0, "9 乐器解析完成并已写入本地缓存！");
+        emit_p(1.0, "解析完成并已写入本地缓存！");
         Ok(result)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// CLI/integration helper to test decode -> 6-stem separation -> 9-instrument transcription on any local file
+/// CLI/integration helper to test decode -> 6-stem separation (AI or DSP) -> full transcription pipeline
 pub fn debug_decode_and_analyze(
     input_path: &std::path::Path,
     out_dir: &std::path::Path,
+    use_ai: bool,
 ) -> Result<String, String> {
     use std::time::Instant;
     let t0 = Instant::now();
     let audio = audio_decode::decode_media_to_44100_stereo(input_path).map_err(|e| e.to_string())?;
     let decode_s = t0.elapsed().as_secs_f32();
     let duration = audio.left.len() as f32 / audio.sample_rate as f32;
+    let mix_rms = transcriber::compute_mix_rms(&audio.left, &audio.right);
     let peak_l = audio.left.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
     let peak_r = audio.right.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
 
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
 
-    let t1 = Instant::now();
-    let stems = separator::separate_with_fast_dsp(&audio, out_dir, |_p, _m| {})
-        .map_err(|e| e.to_string())?;
-    let sep_s = t1.elapsed().as_secs_f32();
-
-    let t2 = Instant::now();
     let search_dirs = vec![
         PathBuf::from("src-tauri/resources/ort"),
         PathBuf::from("resources/ort"),
     ];
+    let demucs_path = PathBuf::from("src-tauri/resources/models/htdemucs_6s.onnx");
+    let profile = ThermalProfile::from_name("balanced");
+
+    let t1 = Instant::now();
+    let stems = if use_ai && demucs_path.exists() {
+        separate_with_htdemucs_6s(&demucs_path, &search_dirs, &audio, out_dir, profile, |_p, _m| {})
+            .map_err(|e| e.to_string())?
+    } else {
+        separate_with_fast_dsp(&audio, out_dir, |_p, _m| {}).map_err(|e| e.to_string())?
+    };
+    let sep_s = t1.elapsed().as_secs_f32();
+
+    let t2 = Instant::now();
     let bp_path = PathBuf::from("src-tauri/resources/models/basic_pitch_nmp.onnx");
     let mut bp_session = if bp_path.exists() {
-        transcriber::BasicPitchSession::load(&bp_path, &search_dirs, ThermalProfile::from_name("balanced")).ok()
+        transcriber::BasicPitchSession::load(&bp_path, &search_dirs, profile).ok()
     } else {
         None
     };
 
-    let (transcriber_name, piano, guitar, bass, vocals, other_split) = if let Some(bp) = bp_session.as_mut() {
-        let piano = bp.transcribe_stem(&stems.piano, 36, 96, 0.50, 0.34, 6).map_err(|e| e.to_string())?;
-        let guitar = bp.transcribe_stem(&stems.guitar, 40, 84, 0.52, 0.36, 4).map_err(|e| e.to_string())?;
-        let bass = bp.transcribe_stem(&stems.bass, 28, 60, 0.48, 0.34, 2).map_err(|e| e.to_string())?;
-        let vocals = bp.transcribe_stem(&stems.vocals, 48, 88, 0.48, 0.34, 2).map_err(|e| e.to_string())?;
-        let other_notes = bp.transcribe_stem(&stems.other, 45, 96, 0.50, 0.35, 6).map_err(|e| e.to_string())?;
-        let other_split = transcriber::classify_other_notes_by_timbre(&stems.other, other_notes);
-        (format!("Spotify Basic Pitch ONNX ({})", bp.accelerator), piano, guitar, bass, vocals, other_split)
-    } else {
-        let piano = transcriber::transcribe_clean_stem(&stems.piano, 36, 96, 6, false, false);
-        let guitar = transcriber::transcribe_clean_stem(&stems.guitar, 40, 84, 4, true, false);
-        let bass = transcriber::transcribe_clean_stem(&stems.bass, 28, 60, 2, false, false);
-        let vocals = transcriber::transcribe_clean_stem(&stems.vocals, 48, 88, 2, false, true);
-        let other_split = transcriber::split_other_stem_into_4_instruments(&stems.other);
-        ("8192-pt FFT Fallback".to_string(), piano, guitar, bass, vocals, other_split)
-    };
-    let drums = transcriber::extract_drum_events(&stems.drums);
-    let bpm = transcriber::estimate_bpm(&drums, &stems.drums);
+    let tracks = run_transcription_pipeline(mix_rms, &stems, bp_session.as_mut(), |_p, _m| {});
     let tr_s = t2.elapsed().as_secs_f32();
 
+    let fmt_track = |name: &str, list: &[NoteEvent]| -> String {
+        if list.is_empty() {
+            return format!("  - {:<9} cnt:    0 (empty)", name);
+        }
+        let mut durs: Vec<f32> = list.iter().map(|n| n.duration * 1000.0).collect();
+        durs.sort_by(|a, b| a.total_cmp(b));
+        let med_dur = durs[durs.len() / 2];
+        let mut vels: Vec<u8> = list
+            .iter()
+            .map(|n| (n.velocity * 127.0).round().clamp(1.0, 127.0) as u8)
+            .collect();
+        vels.sort();
+        format!(
+            "  - {:<9} cnt: {:>4} | medDur: {:>3.0}ms | vel min/med/max: {}/{}/{}",
+            name,
+            list.len(),
+            med_dur,
+            vels[0],
+            vels[vels.len() / 2],
+            vels[vels.len() - 1]
+        )
+    };
+
     let mut drum_breakdown = std::collections::BTreeMap::<&str, usize>::new();
-    for d in &drums {
+    let mut drum_vels: Vec<u8> = Vec::with_capacity(tracks.drums.len());
+    for d in &tracks.drums {
         *drum_breakdown.entry(d.kind.as_str()).or_insert(0) += 1;
+        drum_vels.push((d.velocity * 127.0).round().clamp(1.0, 127.0) as u8);
     }
+    drum_vels.sort();
+    let drum_vel_str = if drum_vels.is_empty() {
+        "n/a".to_string()
+    } else {
+        format!(
+            "{}/{}/{}",
+            drum_vels[0],
+            drum_vels[drum_vels.len() / 2],
+            drum_vels[drum_vels.len() - 1]
+        )
+    };
+    let drum_density = tracks.drums.len() as f32 / duration.max(1.0);
+
+    let rms_summary: Vec<String> = tracks
+        .stem_rel_dbs
+        .iter()
+        .map(|(n, db, sil)| format!("{n}:{db:.1}dB{}", if *sil { "(GATED)" } else { "" }))
+        .collect();
 
     Ok(format!(
         "=== Decode & Analysis Report ===\n\
          Input: {}\n\
-         Duration: {:.2}s ({} stereo samples @ {}Hz, peak L={:.3}, R={:.3})\n\
-         Transcriber: {}\n\
-         Timings: decode={:.2}s | fast_dsp_6stems={:.2}s | transcribe_9inst={:.2}s\n\
+         Duration: {:.2}s ({} stereo samples @ {}Hz, mix_rms={:.4}, peak L={:.3}, R={:.3})\n\
+         Engine: {} ({}{})\n\
+         Stem rel RMS: {}\n\
+         Timings: decode={:.2}s | separate={:.2}s | transcribe={:.2}s\n\
          Estimated BPM: {:.0}\n\
-         Note counts (9 instruments):\n\
-           - Piano:    {}\n\
-           - Guitar:   {}\n\
-           - Bass:     {}\n\
-           - Vocals:   {}\n\
-           - Strings:  {}\n\
-           - Brass:    {}\n\
-           - Woodwind: {}\n\
-           - Synth:    {}\n\
-           - Drums:    {} ({:?})\n\
+         Tracks:\n\
+         {}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n\
+           - drums     cnt: {:>4} ({:.2} hits/s) | vel min/med/max: {} | {:?}\n\
          Stems saved to: {}",
         input_path.display(),
         duration,
         audio.left.len(),
         audio.sample_rate,
+        mix_rms,
         peak_l,
         peak_r,
-        transcriber_name,
+        stems.mode,
+        stems.accelerator,
+        tracks.transcriber_tag,
+        rms_summary.join(" | "),
         decode_s,
         sep_s,
         tr_s,
-        bpm,
-        piano.len(),
-        guitar.len(),
-        bass.len(),
-        vocals.len(),
-        other_split.strings.len(),
-        other_split.brass.len(),
-        other_split.woodwind.len(),
-        other_split.synth.len(),
-        drums.len(),
+        tracks.bpm,
+        fmt_track("piano", &tracks.piano),
+        fmt_track("guitar", &tracks.guitar),
+        fmt_track("bass", &tracks.bass),
+        fmt_track("vocals", &tracks.vocals),
+        fmt_track("strings", &tracks.strings),
+        fmt_track("brass", &tracks.brass),
+        fmt_track("woodwind", &tracks.woodwind),
+        fmt_track("synth", &tracks.synth),
+        tracks.drums.len(),
+        drum_density,
+        drum_vel_str,
         drum_breakdown,
         out_dir.display()
     ))
@@ -496,6 +787,10 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
             analyze_media_file,
+            prepare_remote_cache_check,
+            read_media_binary,
+            save_remote_stem_atomic,
+            commit_remote_analysis_atomic,
             get_runtime_status,
             get_cached_songs,
             load_cached_song,

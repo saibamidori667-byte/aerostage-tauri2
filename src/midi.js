@@ -269,6 +269,7 @@ export function exportSongToMidiBytes(notesByInst, bpm = 120, title = 'AeroStage
 
   for (const inst of INSTRUMENTS) {
     const arr = notesByInst[inst.id] || [];
+    // Skip empty tracks so exported MIDI stays clean without zero-note waste tracks
     if (arr.length === 0) continue;
     const ch = channelMap[inst.id];
     const nameBytes = Array.from(encoder.encode(inst.id));
@@ -280,7 +281,7 @@ export function exportSongToMidiBytes(notesByInst, bpm = 120, title = 'AeroStage
     }
     for (const n of arr) {
       const midi = Math.max(0, Math.min(127, Math.round(n.midi || 60)));
-      const vel = Math.max(20, Math.min(127, Math.round((n.velocity || 0.75) * 127)));
+      const vel = Math.max(16, Math.min(127, Math.round((n.velocity ?? 0.72) * 127)));
       const tOn = secToTick(n.time || 0);
       const tOff = Math.max(tOn + 24, secToTick((n.time || 0) + (n.duration || 0.16)));
       events.push({ tick: tOn, order: 2, bytes: [0x90 | ch, midi, vel] });
