@@ -74,9 +74,10 @@ jobs:
           if [ ! -d "src-tauri/gen/android" ]; then
             npx tauri android init --ci
           fi
-          mkdir -p src-tauri/gen/android/app/src/main/assets
-          cp -v src-tauri/resources/models/htdemucs_6s.onnx src-tauri/gen/android/app/src/main/assets/htdemucs_6s.onnx
-          ls -lh src-tauri/gen/android/app/src/main/assets/htdemucs_6s.onnx
+          
+          mkdir -p public/models
+          mv src-tauri/resources/models/htdemucs_6s.onnx public/models/htdemucs_6s.onnx
+          ls -lh public/models/htdemucs_6s.onnx
           
           npx tauri android build --apk --target aarch64
           curl -fSL "https://repo1.maven.org/maven2/com/microsoft/onnxruntime/onnxruntime-android/1.20.0/onnxruntime-android-1.20.0.aar" -o /tmp/ort-android.aar
