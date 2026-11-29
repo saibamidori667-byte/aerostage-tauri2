@@ -1190,6 +1190,29 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
   const stemNames = ['drums', 'bass', 'guitar', 'piano', 'vocals', 'other'];
   const finalHash = songHash || jobResult.song_hash || `gpu_${jobId}`;
 
+  // Chunked Base64 encoder (32KB slices) — avoids Android WebView IPC dropping raw binary POST bodies!
+  const arrayBufferToBase64 = (arrayBuf) => {
+    const bytes = new Uint8Array(arrayBuf);
+    const CHUNK = 0x8000;
+    const parts = [];
+    for (let off = 0; off < bytes.length; off += CHUNK) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(off, off + CHUNK)));
+    }
+    return btoa(parts.join(''));
+  };
+
+  const saveStemAtomicUniversal = async (sName, actualExt, arrayBuf) => {
+    if (!arrayBuf || arrayBuf.byteLength === 0) {
+      throw new Error(`远程分轨 ${sName} 下载内容为空`);
+    }
+    return await window.__TAURI__.core.invoke('save_remote_stem_atomic', {
+      songHash: finalHash,
+      stemName: sName,
+      stemExt: actualExt,
+      dataBase64: arrayBufferToBase64(arrayBuf)
+    });
+  };
+
   if (isTauriApp) {
     const savedPaths = {};
     for (let i = 0; i < stemNames.length; i++) {
@@ -1208,18 +1231,7 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
       const ct = (stemResp.headers.get('content-type') || '').toLowerCase();
       const actualExt = ct.includes('ogg') ? 'ogg' : ct.includes('wav') ? 'wav' : stemExt;
       const buf = await stemResp.arrayBuffer();
-      const localPath = await window.__TAURI__.core.invoke(
-        'save_remote_stem_atomic',
-        new Uint8Array(buf),
-        {
-          headers: {
-            'x-song-hash': finalHash,
-            'x-stem-name': sName,
-            'x-stem-ext': actualExt
-          }
-        }
-      );
-      savedPaths[sName] = localPath;
+      savedPaths[sName] = await saveStemAtomicUniversal(sName, actualExt, buf);
     }
 
     // Also download & atomically cache DrumSep physical kit sub-stems (kick/snare/hihat/drums_other) if present
@@ -1241,17 +1253,7 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
             const ct = (dResp.headers.get('content-type') || '').toLowerCase();
             const actualExt = ct.includes('ogg') ? 'ogg' : ct.includes('wav') ? 'wav' : stemExt;
             const buf = await dResp.arrayBuffer();
-            savedDrumPaths[kName] = await window.__TAURI__.core.invoke(
-              'save_remote_stem_atomic',
-              new Uint8Array(buf),
-              {
-                headers: {
-                  'x-song-hash': finalHash,
-                  'x-stem-name': kName,
-                  'x-stem-ext': actualExt
-                }
-              }
-            );
+            savedDrumPaths[kName] = await saveStemAtomicUniversal(kName, actualExt, buf);
           } catch (_) {
             savedDrumPaths = null;
             break;

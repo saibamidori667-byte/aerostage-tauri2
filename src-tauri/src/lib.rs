@@ -388,34 +388,115 @@ async fn save_remote_stem_atomic(
 ) -> Result<String, String> {
     let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
     let headers = req.headers();
-    let raw_hash = headers
-        .get("x-song-hash")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| "缺少 x-song-hash 请求头".to_string())?;
-    let stem_name = headers
-        .get("x-stem-name")
-        .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| "缺少 x-stem-name 请求头".to_string())?;
-    let stem_ext = headers
-        .get("x-stem-ext")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("mp3");
 
-    let song_hash = sanitize_cache_token(raw_hash)?;
+    // Android WebView IPC falls back to JSON `postMessage` instead of raw binary HTTP POST bodies,
+    // so support BOTH JSON `{ songHash, stemName, stemExt, dataBase64 }` (Android + Desktop universal)
+    // AND legacy raw `InvokeBody::Raw` / JSON byte-array payloads with custom headers.
+    let (raw_hash, stem_name, stem_ext, bytes): (String, String, String, Vec<u8>) = match req.body()
+    {
+        tauri::ipc::InvokeBody::Raw(data) => {
+            let h = headers
+                .get("x-song-hash")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "缺少 x-song-hash 请求头".to_string())?
+                .to_string();
+            let s = headers
+                .get("x-stem-name")
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| "缺少 x-stem-name 请求头".to_string())?
+                .to_string();
+            let e = headers
+                .get("x-stem-ext")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("mp3")
+                .to_string();
+            (h, s, e, data.clone())
+        }
+        tauri::ipc::InvokeBody::Json(val) => {
+            if let Some(obj) = val.as_object() {
+                let h = obj
+                    .get("songHash")
+                    .or_else(|| obj.get("song_hash"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| headers.get("x-song-hash").and_then(|v| v.to_str().ok()))
+                    .ok_or_else(|| "缺少 songHash 参数".to_string())?
+                    .to_string();
+                let s = obj
+                    .get("stemName")
+                    .or_else(|| obj.get("stem_name"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| headers.get("x-stem-name").and_then(|v| v.to_str().ok()))
+                    .ok_or_else(|| "缺少 stemName 参数".to_string())?
+                    .to_string();
+                let e = obj
+                    .get("stemExt")
+                    .or_else(|| obj.get("stem_ext"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| headers.get("x-stem-ext").and_then(|v| v.to_str().ok()))
+                    .unwrap_or("mp3")
+                    .to_string();
+                let data = if let Some(b64) = obj
+                    .get("dataBase64")
+                    .or_else(|| obj.get("data_base64"))
+                    .and_then(|v| v.as_str())
+                {
+                    cache::decode_base64(b64)
+                        .map_err(|err| format!("Base64 解码分轨失败: {err}"))?
+                } else if let Some(arr) = obj.get("bytes").and_then(|v| v.as_array()) {
+                    arr.iter()
+                        .filter_map(|x| x.as_u64().map(|n| n as u8))
+                        .collect()
+                } else {
+                    return Err("分轨二进制数据为空（缺少 dataBase64）".to_string());
+                };
+                (h, s, e, data)
+            } else if let Some(arr) = val.as_array() {
+                // Fallback for Android WebView serializing Uint8Array directly as JSON array
+                let h = headers
+                    .get("x-song-hash")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| "缺少 x-song-hash 请求头".to_string())?
+                    .to_string();
+                let s = headers
+                    .get("x-stem-name")
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| "缺少 x-stem-name 请求头".to_string())?
+                    .to_string();
+                let e = headers
+                    .get("x-stem-ext")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("mp3")
+                    .to_string();
+                let data: Vec<u8> = arr
+                    .iter()
+                    .filter_map(|x| x.as_u64().map(|n| n as u8))
+                    .collect();
+                (h, s, e, data)
+            } else {
+                return Err("分轨二进制数据为空".to_string());
+            }
+        }
+    };
+
+    let song_hash = sanitize_cache_token(&raw_hash)?;
     if !matches!(
-        stem_name,
-        "drums" | "bass" | "guitar" | "piano" | "vocals" | "other"
+        stem_name.as_str(),
+        "drums"
+            | "bass"
+            | "guitar"
+            | "piano"
+            | "vocals"
+            | "other"
+            | "kick"
+            | "snare"
+            | "hihat"
+            | "drums_other"
     ) {
         return Err(format!("非法分轨名称: {stem_name}"));
     }
-    if !matches!(stem_ext, "mp3" | "ogg" | "wav" | "m4a" | "opus") {
+    if !matches!(stem_ext.as_str(), "mp3" | "ogg" | "wav" | "m4a" | "opus") {
         return Err(format!("非法分轨扩展名: {stem_ext}"));
     }
-
-    let bytes = match req.body() {
-        tauri::ipc::InvokeBody::Raw(data) => data.clone(),
-        _ => return Err("分轨二进制数据为空".to_string()),
-    };
     if bytes.is_empty() {
         return Err(format!("远程分轨 {stem_name} 内容为空"));
     }

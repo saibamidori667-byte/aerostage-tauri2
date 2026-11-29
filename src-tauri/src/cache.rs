@@ -161,6 +161,54 @@ pub fn load_cached_result(base_cache: &Path, cache_key: &str) -> Option<Analysis
     Some(parsed)
 }
 
+/// Fast zero-dependency RFC 4648 Base64 decoder for Android/Desktop cross-WebView binary IPC.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    const TABLE: [i8; 256] = {
+        let mut t = [-1i8; 256];
+        let mut i = 0u8;
+        while i < 26 {
+            t[(b'A' + i) as usize] = i as i8;
+            t[(b'a' + i) as usize] = (i + 26) as i8;
+            i += 1;
+        }
+        let mut d = 0u8;
+        while d < 10 {
+            t[(b'0' + d) as usize] = (d + 52) as i8;
+            d += 1;
+        }
+        t[b'+' as usize] = 62;
+        t[b'/' as usize] = 63;
+        t[b'-' as usize] = 62; // URL-safe tolerance
+        t[b'_' as usize] = 63;
+        t
+    };
+
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let mut acc = 0u32;
+    let mut bits = 0u8;
+
+    for &b in bytes {
+        if b == b'=' {
+            break;
+        }
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        let v = TABLE[b as usize];
+        if v < 0 {
+            anyhow::bail!("Base64 数据包含非法字符");
+        }
+        acc = (acc << 6) | (v as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
 /// Atomically writes bytes to `dest` by writing a sibling `.tmp` file, flushing to disk, and renaming.
 /// Prevents half-written / corrupted stems or JSON if the phone app is interrupted mid-transfer.
 pub fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
@@ -323,5 +371,13 @@ mod tests {
         assert_eq!(loaded.guitar.len(), 1);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn base64_decoder_roundtrips_binary_payloads() {
+        assert_eq!(decode_base64("SGVsbG8h").unwrap(), b"Hello!");
+        assert_eq!(decode_base64("AAEC/f7/").unwrap(), vec![0, 1, 2, 253, 254, 255]);
+        assert_eq!(decode_base64("TWE=").unwrap(), b"Ma");
+        assert_eq!(decode_base64("TQ==").unwrap(), b"M");
     }
 }
