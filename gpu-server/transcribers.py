@@ -428,9 +428,12 @@ def _read_midi_file_notes(midi_path: Path, min_midi: int, max_midi: int) -> List
 
 def suppress_bass_overtone_ghosts(notes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Removes false-positive 2nd/3rd/4th harmonic overtone ghosts (+12, +19, +24 semitones)
-    triggered on rich/distorted bass stems (e.g. D3=50 & A3=57 firing alongside D2=38),
-    BEFORE polyphony capping so overtones can NEVER steal slots and kill the real low fundamental!
+    Removes false-positive harmonic overtone ghosts on rich/distorted bass stems BEFORE
+    polyphony capping so overtones can NEVER steal slots and kill the real low fundamental:
+      - Tier A: Direct 2nd/3rd/4th/5th harmonics (+12, +19, +24, +28 semitones)
+      - Tier B: Folded 5th harmonic (+16 semitones, e.g. D2 -> F#3) when clearly softer than root
+      - Tier C: Brief weak high-register bleed (diff >= 7 on low fundamental <= 48, dur <= 0.28s,
+                vel <= 0.62 and <= 78% of root velocity) — preserves loud bass chords/double-stops!
     """
     if len(notes) <= 1:
         return notes
@@ -447,7 +450,7 @@ def suppress_bass_overtone_ghosts(notes: List[Dict[str, Any]]) -> List[Dict[str,
                 continue
             lo_m = int(lo["midi"])
             diff = hi_m - lo_m
-            if lo_m > 52 or diff not in (12, 19, 24):
+            if lo_m > 52 or diff <= 0:
                 continue
             lo_t = float(lo["time"])
             lo_d = float(lo["duration"])
@@ -456,11 +459,24 @@ def suppress_bass_overtone_ghosts(notes: List[Dict[str, Any]]) -> List[Dict[str,
             if hi_t < lo_t - 0.060 or hi_t > lo_t + lo_d + 0.030:
                 continue
             near_attack = abs(hi_t - lo_t) <= 0.060
-            shorter_or_similar = hi_d <= lo_d * 0.88 + 0.09
-            not_much_louder = hi_v <= lo_v + (0.12 if near_attack else 0.06)
-            if shorter_or_similar and not_much_louder:
-                is_ghost = True
-                break
+            if diff in (12, 19, 24, 28):
+                shorter_or_similar = hi_d <= lo_d * 0.88 + 0.09
+                not_much_louder = hi_v <= lo_v + (0.12 if near_attack else 0.06)
+                if shorter_or_similar and not_much_louder:
+                    is_ghost = True
+                    break
+            elif diff == 16:
+                # Folded 5th harmonic (major 10th, e.g. D2=38 -> F#3=54)
+                if hi_d <= lo_d * 0.95 + 0.08 and hi_v <= lo_v - 0.05:
+                    is_ghost = True
+                    break
+            elif lo_m <= 48 and diff >= 7:
+                # Weak brief bleed/overtone riding on a low fundamental (never touches loud bass chords)
+                if hi_d <= 0.28 and hi_v <= 0.62 and (
+                    hi_v <= lo_v * 0.78 or (hi_v <= 0.56 and hi_v <= lo_v * 0.88)
+                ):
+                    is_ghost = True
+                    break
         if not is_ghost:
             kept.append(hi)
     return kept
@@ -1398,7 +1414,7 @@ def run_stage2_transcription(
         mono["piano"], mix_rms, -26.0, normalize_peak=True, frame_gate_db=-42.0, allow_short_solo=True
     )
     g_guitar = prepare_gated_normalized_stem(
-        mono["guitar"], mix_rms, -26.0, normalize_peak=True, allow_short_solo=True
+        mono["guitar"], mix_rms, -26.0, normalize_peak=True, frame_gate_db=-34.0, allow_short_solo=True
     )
     g_bass = prepare_gated_normalized_stem(
         mono["bass"], mix_rms, -26.0, normalize_peak=True, allow_short_solo=True

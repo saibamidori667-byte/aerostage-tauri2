@@ -21,7 +21,8 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import numpy as np
 from scipy import signal
 
-from dsp_utils import compute_rms, release_gpu_memory
+from dsp_utils import compute_p95_window_rms, compute_rms, release_gpu_memory
+from transcribers import suppress_bass_overtone_ghosts
 
 logger = logging.getLogger("aerostage-gpu-server.musicology")
 
@@ -96,6 +97,104 @@ def _estimate_bpm_from_drums_fallback(drums: List[Dict[str, Any]]) -> float:
     return float(int(np.argmax(scores)) + 65)
 
 
+def refine_bpm_subframe(
+    onset_env: np.ndarray,
+    fps: float,
+    coarse_bpm: float,
+    search_pct: float = 0.055,
+) -> float:
+    """
+    Sub-frame continuous BPM refinement using unbiased multi-beat autocorrelation comb
+    (1x, 2x, 4x, 8x beat lags for 4/4 + 1x, 3x, 6x for 3/4) within +/- 5.5% of `coarse_bpm`.
+
+    Fixes librosa's integer frame-lag quantization trap: at 22050 Hz / hop 512, lag 21 is
+    123.05 BPM and lag 22 is 117.45 BPM, making exact 120.0 BPM mathematically impossible to
+    hit without multi-bar sub-frame interpolation!
+    """
+    if onset_env is None or onset_env.size < max(16, int(fps * 4.0)) or fps <= 1.0:
+        return round(float(np.clip(coarse_bpm, 60.0, 200.0)), 1)
+
+    x = np.asarray(onset_env, dtype=np.float64)
+    x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+    x = x - float(np.mean(x))
+    if float(np.std(x)) <= 1e-7:
+        return round(float(np.clip(coarse_bpm, 60.0, 200.0)), 1)
+
+    n = x.size
+    n_fft = 1 << (2 * n - 1).bit_length()
+    fx = np.fft.rfft(x, n=n_fft)
+    acf = np.fft.irfft(fx * np.conj(fx), n=n_fft)[:n]
+    counts = np.arange(n, 0, -1, dtype=np.float64)
+    acf = acf / np.maximum(1.0, counts)
+    if acf[0] <= 1e-12:
+        return round(float(np.clip(coarse_bpm, 60.0, 200.0)), 1)
+    acf = acf / acf[0]
+
+    max_lag = min(n // 2 - 2, int(fps * 12.0))
+    if max_lag < int(fps * 0.6):
+        return round(float(np.clip(coarse_bpm, 60.0, 200.0)), 1)
+
+    lag_axis = np.arange(max_lag + 1, dtype=np.float64)
+    acf_slice = acf[: max_lag + 1]
+
+    lo_bpm = max(58.0, float(coarse_bpm) * (1.0 - search_pct))
+    hi_bpm = min(204.0, float(coarse_bpm) * (1.0 + search_pct))
+    grid = np.arange(lo_bpm, hi_bpm + 1e-6, 0.05, dtype=np.float64)
+    if grid.size < 3:
+        return round(float(np.clip(coarse_bpm, 60.0, 200.0)), 1)
+
+    def _comb_scores(cand_bpms: np.ndarray, mult_weights: Tuple[Tuple[float, float], ...]) -> np.ndarray:
+        total = np.zeros_like(cand_bpms)
+        w_sum = np.zeros_like(cand_bpms)
+        for mult, w in mult_weights:
+            lags = (60.0 * fps * mult) / cand_bpms
+            valid = (lags >= 2.0) & (lags <= float(max_lag))
+            if np.any(valid):
+                vals = np.interp(lags[valid], lag_axis, acf_slice)
+                total[valid] += w * vals
+                w_sum[valid] += w
+        return np.where(w_sum > 1e-6, total / np.maximum(1e-6, w_sum), -1.0)
+
+    # Evaluate both duple/4-4 groove (1, 2, 4, 8 beats) and triple/3-4 waltz (1, 3, 6 beats)
+    s4 = _comb_scores(grid, ((1.0, 0.30), (2.0, 0.28), (4.0, 0.28), (8.0, 0.14)))
+    s3 = _comb_scores(grid, ((1.0, 0.38), (3.0, 0.38), (6.0, 0.24)))
+    scores = np.maximum(s4, s3)
+
+    best_idx = int(np.argmax(scores))
+    best_val = float(scores[best_idx])
+    best_bpm = float(grid[best_idx])
+    if best_val <= 0.03:
+        return round(float(np.clip(coarse_bpm, 60.0, 200.0)), 1)
+
+    # Studio/DAW tracks almost always use exact integer BPMs: if peak is within 0.22 BPM of an
+    # integer AND that integer scores >= 96% of the peak, lock crisply to the integer tempo.
+    nearest_int = round(best_bpm)
+    if abs(best_bpm - nearest_int) <= 0.22 and lo_bpm <= nearest_int <= hi_bpm:
+        int_arr = np.array([float(nearest_int)], dtype=np.float64)
+        int_score = float(
+            max(
+                _comb_scores(int_arr, ((1.0, 0.30), (2.0, 0.28), (4.0, 0.28), (8.0, 0.14)))[0],
+                _comb_scores(int_arr, ((1.0, 0.38), (3.0, 0.38), (6.0, 0.24)))[0],
+            )
+        )
+        if int_score >= best_val * 0.96:
+            best_bpm = float(nearest_int)
+
+    return round(float(np.clip(best_bpm, 60.0, 200.0)), 1)
+
+
+def _compute_scipy_onset_env(mono_44100: np.ndarray, sr: int = 44100, hop_len: int = 512) -> Tuple[np.ndarray, float]:
+    """Fast pure-SciPy spectral-flux onset envelope for subframe BPM refinement when librosa is absent."""
+    clean = np.nan_to_num(mono_44100, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    if clean.size < 2048:
+        return np.zeros(0, dtype=np.float64), float(sr) / float(hop_len)
+    _, _, z = signal.stft(clean, fs=sr, window="hann", nperseg=2048, noverlap=2048 - hop_len, boundary=None)
+    mags = np.log1p(10.0 * np.abs(z).astype(np.float64))
+    flux = np.sum(np.maximum(0.0, np.diff(mags, axis=1, prepend=mags[:, :1])), axis=0)
+    flux[0] = 0.0
+    return flux, float(sr) / float(hop_len)
+
+
 def track_beats_and_bpm(
     mix_mono_44100: np.ndarray,
     drums_mono_44100: np.ndarray,
@@ -106,7 +205,7 @@ def track_beats_and_bpm(
     """
     Accurately estimates song BPM & beat timestamps:
       1. `BeatNet` (if installed)
-      2. `librosa.beat.beat_track` (blended drums + mix onset envelope)
+      2. `librosa.beat.beat_track` (hop=256 blended drums + mix onset envelope + subframe ACF comb refinement)
       3. SciPy onset autocorrelation + phase-aligned beat grid fallback
     """
     # Priority 1: BeatNet (optional deep beat tracker)
@@ -130,15 +229,16 @@ def track_beats_and_bpm(
     except Exception:
         pass
 
-    # Priority 2: librosa.beat.beat_track on blended drums + full-mix onset strength
+    # Priority 2: librosa.beat.beat_track on blended drums + full-mix onset strength (hop=256 for 2x precision)
     try:
         import librosa
 
-        # Downsample 44.1k -> 22.05k for fast, textbook librosa beat tracking
+        # Downsample 44.1k -> 22.05k for fast, high-resolution beat tracking (11.61 ms/frame)
         mix_clean = np.nan_to_num(mix_mono_44100, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
         mix_22k = signal.resample_poly(mix_clean, 1, 2).astype(np.float32)
         sr_22k = sr // 2
-        hop_len = 512
+        hop_len = 256
+        fps = sr_22k / float(hop_len)
 
         onset_mix = librosa.onset.onset_strength(y=mix_22k, sr=sr_22k, hop_length=hop_len)
         onset_mix = np.nan_to_num(onset_mix, nan=0.0, posinf=0.0, neginf=0.0)
@@ -167,23 +267,56 @@ def track_beats_and_bpm(
         bpm_val = float(tempo_arr[0]) if tempo_arr.size > 0 else float("nan")
         if not math.isfinite(bpm_val) or bpm_val <= 10.0:
             raise ValueError(f"librosa 返回非法 BPM: {bpm_val}")
-        beat_times = librosa.frames_to_time(beat_frames, sr=sr_22k, hop_length=hop_len).astype(np.float64)
-        beat_times = beat_times[np.isfinite(beat_times)]
 
         # Normalize octave if librosa returns half-time (< 68 BPM) or extreme double-time (> 195 BPM)
         if 35.0 <= bpm_val < 68.0:
             bpm_val *= 2.0
         elif bpm_val > 195.0:
             bpm_val *= 0.5
-        bpm_val = float(np.clip(bpm_val, 60.0, 200.0))
+        coarse_bpm = float(np.clip(bpm_val, 60.0, 200.0))
+
+        # Sub-frame multi-bar ACF comb refinement breaks librosa's integer frame-lag quantization!
+        refined_bpm = refine_bpm_subframe(onset_env, fps, coarse_bpm)
+        if abs(refined_bpm - coarse_bpm) >= 0.4:
+            try:
+                _, beat_frames = librosa.beat.beat_track(
+                    onset_envelope=onset_env,
+                    sr=sr_22k,
+                    hop_length=hop_len,
+                    bpm=refined_bpm,
+                    tightness=140,
+                )
+            except TypeError:
+                _, beat_frames = librosa.beat.beat_track(
+                    onset_envelope=onset_env,
+                    sr=sr_22k,
+                    hop_length=hop_len,
+                    start_bpm=refined_bpm,
+                    tightness=140,
+                )
+
+        beat_times = librosa.frames_to_time(beat_frames, sr=sr_22k, hop_length=hop_len).astype(np.float64)
+        beat_times = beat_times[np.isfinite(beat_times)]
 
         if beat_times.size >= 4:
-            return round(bpm_val, 1), beat_times, "librosa.beat_track"
+            return round(refined_bpm, 1), beat_times, "librosa.beat_track"
     except Exception as exc:
         logger.info("librosa.beat_track 不可用或跳过，使用 SciPy 节拍追踪回退: %s", exc)
 
-    # Priority 3: Pure-SciPy onset-envelope / drum-onset BPM + phase-aligned beat grid
-    bpm = _estimate_bpm_from_drums_fallback(drums_events)
+    # Priority 3: Pure-SciPy onset-envelope / drum-onset BPM + subframe ACF comb refinement + phase-aligned beat grid
+    coarse_bpm = _estimate_bpm_from_drums_fallback(drums_events)
+    if mix_mono_44100.size >= sr * 4:
+        env_mix, fps_sp = _compute_scipy_onset_env(mix_mono_44100, sr=sr, hop_len=512)
+        if drums_mono_44100.size == mix_mono_44100.size and compute_rms(drums_mono_44100) > 5e-3:
+            env_dr, _ = _compute_scipy_onset_env(drums_mono_44100, sr=sr, hop_len=512)
+            m = min(env_mix.size, env_dr.size)
+            env_sp = 0.65 * env_dr[:m] + 0.35 * env_mix[:m]
+        else:
+            env_sp = env_mix
+        bpm = refine_bpm_subframe(env_sp, fps_sp, coarse_bpm)
+    else:
+        bpm = coarse_bpm
+
     beat_sec = 60.0 / max(60.0, min(200.0, bpm))
     # Align grid phase to the strongest kick/snare cluster
     anchor_times = [d["time"] for d in drums_events if d["type"] in ("kick", "snare")]
@@ -869,6 +1002,113 @@ def detect_key_krumhansl_schmuckler(
     return key_name, scale_pcs, round(max(0.0, best_corr), 3)
 
 
+def enforce_bass_monophonic_legato(
+    notes: List[Dict[str, Any]],
+    gap_sec: float = 0.010,
+    min_dur: float = 0.060,
+) -> List[Dict[str, Any]]:
+    """
+    Cleans bass-line articulation for DAW piano rolls while preserving genuine loud bass chords:
+      1. Drops impossible near-simultaneous (< 40ms) semitone/whole-tone clashes (|diff| <= 2),
+         keeping the higher-salience note.
+      2. Drops brief weak attack/slide glitches (<= 200ms, vel <= prev.vel - 0.12) buried inside
+         a loud sustained bass fundamental.
+      3. Trims sequential overlapping bass tails cleanly (`gap_sec` before next note onset) and
+         clips `pitch_curve` to the trimmed duration so RipX ribbons match.
+    """
+    if len(notes) <= 1:
+        return [dict(n) for n in notes]
+
+    def _sal(n: Dict[str, Any]) -> float:
+        return float(n["velocity"]) * math.sqrt(max(0.05, float(n["duration"])))
+
+    ordered = sorted((dict(n) for n in notes), key=lambda n: (float(n["time"]), -_sal(n)))
+    cleaned: List[Dict[str, Any]] = []
+
+    for cur in ordered:
+        c_t = float(cur["time"])
+        c_d = float(cur["duration"])
+        c_v = float(cur["velocity"])
+        c_m = int(cur["midi"])
+
+        if cleaned:
+            prev = cleaned[-1]
+            p_t = float(prev["time"])
+            p_d = float(prev["duration"])
+            p_v = float(prev["velocity"])
+            p_m = int(prev["midi"])
+            p_end = p_t + p_d
+            dt = c_t - p_t
+
+            # 1. Impossible simultaneous semitone/whole-tone clash on bass (< 40ms, |diff| <= 2)
+            if dt < 0.040 and abs(c_m - p_m) <= 2:
+                if _sal(cur) > _sal(prev):
+                    cleaned[-1] = cur
+                continue
+
+            # 2. Brief weak glitch strictly enclosed inside an active loud bass note
+            if (
+                dt >= 0.025
+                and (c_t + c_d) <= p_end + 0.030
+                and c_d <= 0.200
+                and c_v <= p_v - 0.12
+            ):
+                continue
+
+            # 3. Clean sequential tail trim (leave genuine loud simultaneous power-chords dt < 40ms intact)
+            if dt >= 0.040 and p_end > c_t - gap_sec:
+                new_d = max(min_dur, round(c_t - p_t - gap_sec, 4))
+                prev["duration"] = new_d
+                curve = prev.get("pitch_curve")
+                if curve:
+                    clipped = [pt for pt in curve if float(pt[0]) <= new_d + 0.015]
+                    prev["pitch_curve"] = clipped if len(clipped) >= 2 else None
+
+        cleaned.append(cur)
+
+    cleaned.sort(key=lambda n: (float(n["time"]), int(n["midi"])))
+    return cleaned
+
+
+def filter_low_energy_stem_bleed(
+    notes: List[Dict[str, Any]],
+    raw_stem_mono: Optional[np.ndarray],
+    sr: int = 44100,
+    soft_db: float = -24.0,
+    hard_db: float = -30.0,
+    soft_max_vel: float = 0.56,
+    soft_max_dur: float = 0.35,
+) -> List[Dict[str, Any]]:
+    """
+    Physical-energy verification on the UNNORMALIZED gated stem (`gated_raw`):
+    Removes separator bleed fragments triggered when a neural transcriber's log-CQT amplifies
+    quiet -25..-35 dB residual leakage during silent intro/verse bars, while preserving ALL
+    real quiet arpeggios, sustained notes (>= 0.35s), and confident attacks (vel >= 0.56).
+    """
+    if not notes or raw_stem_mono is None or raw_stem_mono.size < 4410:
+        return notes
+    ref_rms = compute_p95_window_rms(raw_stem_mono, sr=sr)
+    if ref_rms < 1e-5:
+        return notes
+
+    n_samples = raw_stem_mono.size
+    kept: List[Dict[str, Any]] = []
+    for n in notes:
+        t0 = max(0.0, float(n["time"]))
+        dur = max(0.04, float(n["duration"]))
+        s0 = min(n_samples - 1, int(t0 * sr))
+        s1 = min(n_samples, max(s0 + 256, int((t0 + min(dur, 0.40)) * sr)))
+        seg = raw_stem_mono[s0:s1]
+        note_rms = float(np.sqrt(np.mean(seg.astype(np.float64) ** 2))) if seg.size > 0 else 0.0
+        rel_db = 20.0 * math.log10((note_rms + 1e-9) / (ref_rms + 1e-9))
+        if rel_db < hard_db:
+            continue
+        if rel_db < soft_db and float(n["velocity"]) < soft_max_vel and dur < soft_max_dur:
+            continue
+        kept.append(n)
+    return kept
+
+
 def filter_out_of_key_glitches(
     notes: List[Dict[str, Any]],
     scale_pcs: Set[int],
@@ -969,6 +1209,12 @@ def run_stage3_musicology(
     guitar = rescue_uncovered_strong_partials(guitar, ripx_partials, "guitar", 36, 84, min_vel=0.64, min_dur=0.20, max_rescued=80)
     vocals = rescue_uncovered_strong_partials(vocals, ripx_partials, "vocals", 48, 86, min_vel=0.64, min_dur=0.22, max_rescued=60)
     piano = rescue_uncovered_strong_partials(piano, ripx_partials, "piano", 24, 103, min_vel=0.66, min_dur=0.22, max_rescued=60)
+
+    # Second-pass bass overtone guard + clean monophonic legato trim (eliminates 5th-harmonic ghosts & slide clashes)
+    bass = enforce_bass_monophonic_legato(suppress_bass_overtone_ghosts(bass), gap_sec=0.010, min_dur=0.060)
+
+    # Physical-energy verification on unnormalized guitar stem (removes quiet intro bleed fragments)
+    guitar = filter_low_energy_stem_bleed(guitar, gated_raw_monos.get("guitar"))
 
     # 50ms Cross-Track Same-Pitch Deduplication
     piano, guitar, synth, strings = deduplicate_cross_track_notes(

@@ -459,10 +459,19 @@ def prepare_gated_normalized_stem(
         # P99.5 normalization + smooth tanh ceiling prevents a single 1ms click from crushing whole-stem SNR
         ref_peak = float(np.percentile(nz, 99.5)) if nz.size >= 256 else (float(np.max(abs_sig)) if abs_sig.size else 0.0)
         if ref_peak > 1e-4:
-            # Cap boost to +18 dB so quiet residual stems don't get over-amplified into noise
-            scale = min(8.0, 0.85 / ref_peak)
+            # Cap boost to +18 dB so quiet residual stems don't get over-amplified into noise.
+            # C^1 soft-knee limiter: 100% linear (zero harmonic distortion) up to 0.80,
+            # smooth tanh ceiling up to 0.98 for rare spikes above P99.5.
+            scale = min(8.0, 0.88 / ref_peak)
             scaled = gated_raw * scale
-            audio_norm = (0.96 * np.tanh(scaled / 0.96)).astype(np.float32)
+            abs_s = np.abs(scaled)
+            knee = 0.80
+            headroom = 0.18
+            audio_norm = np.where(
+                abs_s <= knee,
+                scaled,
+                np.sign(scaled) * (knee + headroom * np.tanh((abs_s - knee) / headroom)),
+            ).astype(np.float32)
         else:
             audio_norm = gated_raw
     else:

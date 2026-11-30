@@ -72,7 +72,7 @@ where
     // Active-window 1-second P95 RMS gate (-26 dB instruments / -22.5 dB vocals)
     // + borderline threshold boost + per-stem dynamic frame silence gate (-42 dB for piano)
     let g_piano = transcriber::prepare_gated_stem_ex(&stems.piano, mix_rms, -26.0, -42.0, true);
-    let g_guitar = transcriber::prepare_gated_stem_ex(&stems.guitar, mix_rms, -26.0, -40.0, true);
+    let g_guitar = transcriber::prepare_gated_stem_ex(&stems.guitar, mix_rms, -26.0, -34.0, true);
     let g_bass = transcriber::prepare_gated_stem_ex(&stems.bass, mix_rms, -26.0, -40.0, true);
     let g_vocals = transcriber::prepare_gated_stem_ex(&stems.vocals, mix_rms, -22.5, -40.0, false);
     let g_other = transcriber::prepare_gated_stem_ex(&stems.other, mix_rms, -26.0, -40.0, true);
@@ -235,6 +235,14 @@ where
     transcriber::rescue_uncovered_strong_partials(&mut guitar, &ripx_partials, "guitar", 36, 84, 0.64, 0.20, 80);
     transcriber::rescue_uncovered_strong_partials(&mut vocals, &ripx_partials, "vocals", 48, 86, 0.64, 0.22, 60);
     transcriber::rescue_uncovered_strong_partials(&mut piano, &ripx_partials, "piano", 24, 103, 0.66, 0.22, 60);
+
+    // Second-pass bass overtone guard + monophonic legato trim & physical-energy guitar bleed filter
+    bass = transcriber::enforce_bass_monophonic_legato(
+        transcriber::suppress_bass_overtone_ghosts(bass),
+        0.010,
+        0.060,
+    );
+    guitar = transcriber::filter_low_energy_stem_bleed(guitar, &g_guitar.audio, -24.0, -30.0, 0.56, 0.35);
 
     // Cross-Track Same-Pitch Deduplication (50ms window across piano/guitar/synth/strings)
     emit_p(0.95, "正在执行钢琴回弹切分、跨轨去重与重拍鼓点动态映射...");

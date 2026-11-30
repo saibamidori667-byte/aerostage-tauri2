@@ -24,12 +24,15 @@ from musicology import (
     build_16th_grid,
     deduplicate_cross_track_notes,
     detect_key_krumhansl_schmuckler,
+    enforce_bass_monophonic_legato,
+    filter_low_energy_stem_bleed,
     filter_out_of_key_glitches,
     merge_legato_notes,
+    refine_bpm_subframe,
     route_other_stem_notes,
     soft_quantize_notes_16th,
 )
-from transcribers import extract_drum_events_sfm
+from transcribers import extract_drum_events_sfm, suppress_bass_overtone_ghosts
 
 
 def test_hpss_strict_energy_conservation():
@@ -145,6 +148,71 @@ def test_drum_sfm_dynamic_velocity():
     print(f"[PASS] SFM drum detector dynamic velocity range: {min(vels)}..{max(vels)} ({len(events)} hits)")
 
 
+def test_subframe_bpm_refinement_locks_exact_120_and_decimal():
+    # Simulate librosa hop=256 @ 22050 Hz (fps=86.1328 Hz) where coarse_bpm was mis-quantized to 118.0
+    # on a true 120.0 BPM 4/4 groove (period = 0.500s, strong accents every bar = 2.000s)
+    fps = 22050.0 / 256.0
+    n_frames = int(fps * 32.0)
+    env = np.zeros(n_frames, dtype=np.float64)
+    for beat_i in range(64):
+        t = 0.30 + beat_i * 0.500
+        fi = int(round(t * fps))
+        amp = 2.0 if (beat_i % 4 == 0) else 1.0
+        for d in (-1, 0, 1):
+            if 0 <= fi + d < n_frames:
+                env[fi + d] += amp * (1.0 if d == 0 else 0.35)
+    bpm_120 = refine_bpm_subframe(env, fps, coarse_bpm=118.0)
+    assert bpm_120 == 120.0, f"Expected exact 120.0 BPM from coarse 118.0, got {bpm_120}"
+
+    # Also verify non-integer live tempo (124.5 BPM) stays accurate within 0.2 BPM
+    env2 = np.zeros(n_frames, dtype=np.float64)
+    step = 60.0 / 124.5
+    for beat_i in range(60):
+        t = 0.25 + beat_i * step
+        fi = int(round(t * fps))
+        amp = 1.8 if (beat_i % 4 == 0) else 1.0
+        if 0 <= fi < n_frames:
+            env2[fi] += amp
+    bpm_live = refine_bpm_subframe(env2, fps, coarse_bpm=123.0)
+    assert abs(bpm_live - 124.5) <= 0.2, f"Expected ~124.5 BPM, got {bpm_live}"
+    print(f"[PASS] Sub-frame BPM refinement: 118->120.0 ({bpm_120}), live 124.5 ({bpm_live})")
+
+
+def test_bass_5th_harmonic_and_monophonic_legato():
+    raw = [
+        {"midi": 38, "time": 1.00, "duration": 1.38, "velocity": 0.85},  # D2 fundamental
+        {"midi": 54, "time": 1.00, "duration": 0.24, "velocity": 0.64},  # F#3 (+16 folded 5th harmonic)
+        {"midi": 45, "time": 1.01, "duration": 0.14, "velocity": 0.52},  # A2 (+7 weak bleed)
+        {"midi": 39, "time": 2.26, "duration": 0.50, "velocity": 0.88},  # D#2 overlapping D2 tail
+        {"midi": 37, "time": 2.40, "duration": 0.10, "velocity": 0.55},  # enclosed weak C#2 glitch
+        {"midi": 37, "time": 3.00, "duration": 0.12, "velocity": 0.65},  # simultaneous clash <40ms
+        {"midi": 38, "time": 3.02, "duration": 1.50, "velocity": 0.88},  # dominant D2
+    ]
+    cleaned = enforce_bass_monophonic_legato(suppress_bass_overtone_ghosts(raw), gap_sec=0.010, min_dur=0.060)
+    assert len(cleaned) == 3, f"Expected 3 clean bass notes, got {cleaned}"
+    assert [n["midi"] for n in cleaned] == [38, 39, 38]
+    assert cleaned[0]["time"] + cleaned[0]["duration"] <= cleaned[1]["time"] - 0.005
+    print("[PASS] Bass 5th-harmonic (+16/+28) suppression & monophonic legato trim")
+
+
+def test_guitar_low_energy_stem_bleed_filter():
+    sr = 44100
+    t_intro = np.arange(sr * 3, dtype=np.float32) / sr
+    t_chorus = np.arange(sr * 3, dtype=np.float32) / sr
+    stem = np.concatenate([
+        0.02 * np.sin(2.0 * math.pi * 220.0 * t_intro),   # -28 dB intro bleed
+        0.50 * np.sin(2.0 * math.pi * 330.0 * t_chorus),  # 0 dB active guitar
+    ]).astype(np.float32)
+    notes = [
+        {"midi": 57, "time": 1.0, "duration": 0.14, "velocity": 0.48},  # intro bleed -> DROP
+        {"midi": 60, "time": 1.8, "duration": 0.55, "velocity": 0.65},  # sustained intro arpeggio -> KEEP
+        {"midi": 64, "time": 4.0, "duration": 0.08, "velocity": 0.50},  # active chorus 16th -> KEEP
+    ]
+    out = filter_low_energy_stem_bleed(notes, stem, sr=sr)
+    assert [n["midi"] for n in out] == [60, 64], f"Unexpected guitar bleed filter result: {out}"
+    print("[PASS] Guitar physical-energy stem bleed verification filter")
+
+
 if __name__ == "__main__":
     test_hpss_strict_energy_conservation()
     test_rms_gate_and_peak_norm()
@@ -152,4 +220,7 @@ if __name__ == "__main__":
     test_legato_routing_and_cross_track_dedup()
     test_ks_key_detection_and_surgical_glitch_filter()
     test_drum_sfm_dynamic_velocity()
-    print("\nALL 6 GPU-SERVER PIPELINE UNIT TESTS PASSED!")
+    test_subframe_bpm_refinement_locks_exact_120_and_decimal()
+    test_bass_5th_harmonic_and_monophonic_legato()
+    test_guitar_low_energy_stem_bleed_filter()
+    print("\nALL 9 GPU-SERVER PIPELINE UNIT TESTS PASSED!")

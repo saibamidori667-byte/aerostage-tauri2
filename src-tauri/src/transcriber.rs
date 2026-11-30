@@ -744,9 +744,12 @@ fn decode_basic_pitch_posteriorgrams(
     enforce_polyphony_ranked(notes, max_polyphony, is_bass)
 }
 
-/// Removes false-positive 2nd/3rd/4th harmonic overtone ghosts (+12, +19, +24 semitones)
-/// on rich/distorted bass stems BEFORE polyphony capping so overtones never steal slots
-/// and kill the real low fundamental!
+/// Removes false-positive harmonic overtone ghosts on rich/distorted bass stems BEFORE
+/// polyphony capping so overtones never steal slots and kill the real low fundamental:
+/// - Tier A: Direct 2nd/3rd/4th/5th harmonics (+12, +19, +24, +28 semitones)
+/// - Tier B: Folded 5th harmonic (+16 semitones, e.g. D2 -> F#3) when clearly softer than root
+/// - Tier C: Brief weak high-register bleed (diff >= 7 on low fundamental <= 48, dur <= 0.28s,
+///           vel <= 0.62 and <= 78% of root velocity) — preserves loud bass chords/double-stops!
 pub fn suppress_bass_overtone_ghosts(notes: Vec<NoteEvent>) -> Vec<NoteEvent> {
     if notes.len() <= 1 {
         return notes;
@@ -759,16 +762,30 @@ pub fn suppress_bass_overtone_ghosts(notes: Vec<NoteEvent>) -> Vec<NoteEvent> {
                 continue;
             }
             let diff = hi.midi - lo.midi;
-            if !matches!(diff, 12 | 19 | 24) {
-                continue;
-            }
             if hi.time < lo.time - 0.060 || hi.time > lo.time + lo.duration + 0.030 {
                 continue;
             }
             let near_attack = (hi.time - lo.time).abs() <= 0.060;
-            let shorter_or_similar = hi.duration <= lo.duration * 0.88 + 0.09;
-            let not_much_louder = hi.velocity <= lo.velocity + if near_attack { 0.12 } else { 0.06 };
-            if shorter_or_similar && not_much_louder {
+            if matches!(diff, 12 | 19 | 24 | 28) {
+                let shorter_or_similar = hi.duration <= lo.duration * 0.88 + 0.09;
+                let not_much_louder =
+                    hi.velocity <= lo.velocity + if near_attack { 0.12 } else { 0.06 };
+                if shorter_or_similar && not_much_louder {
+                    is_ghost = true;
+                    break;
+                }
+            } else if diff == 16 {
+                if hi.duration <= lo.duration * 0.95 + 0.08 && hi.velocity <= lo.velocity - 0.05 {
+                    is_ghost = true;
+                    break;
+                }
+            } else if lo.midi <= 48
+                && diff >= 7
+                && hi.duration <= 0.28
+                && hi.velocity <= 0.62
+                && (hi.velocity <= lo.velocity * 0.78
+                    || (hi.velocity <= 0.56 && hi.velocity <= lo.velocity * 0.88))
+            {
                 is_ghost = true;
                 break;
             }
@@ -778,6 +795,105 @@ pub fn suppress_bass_overtone_ghosts(notes: Vec<NoteEvent>) -> Vec<NoteEvent> {
         }
     }
     kept
+}
+
+/// Cleans bass-line articulation while preserving genuine loud simultaneous bass power chords:
+/// 1. Drops near-simultaneous (< 40ms) semitone/whole-tone clashes (|diff| <= 2), keeping higher salience.
+/// 2. Drops brief weak glitches (<= 200ms, vel <= prev.vel - 0.12) buried inside a loud bass sustain.
+/// 3. Trims sequential overlapping bass tails cleanly (`gap_sec` before next onset) and clips `pitch_curve`.
+pub fn enforce_bass_monophonic_legato(
+    mut notes: Vec<NoteEvent>,
+    gap_sec: f32,
+    min_dur: f32,
+) -> Vec<NoteEvent> {
+    if notes.len() <= 1 {
+        return notes;
+    }
+    let sal = |n: &NoteEvent| -> f32 { n.velocity * n.duration.max(0.05).sqrt() };
+    notes.sort_by(|a, b| a.time.total_cmp(&b.time).then_with(|| sal(b).total_cmp(&sal(a))));
+
+    let mut cleaned: Vec<NoteEvent> = Vec::with_capacity(notes.len());
+    for cur in notes {
+        if let Some(prev) = cleaned.last_mut() {
+            let prev_end = prev.time + prev.duration;
+            let dt = cur.time - prev.time;
+            let pitch_diff = (cur.midi as i16 - prev.midi as i16).unsigned_abs();
+
+            // 1. Impossible simultaneous semitone/whole-tone clash (< 40ms, |diff| <= 2)
+            if dt < 0.040 && pitch_diff <= 2 {
+                if sal(&cur) > sal(prev) {
+                    *prev = cur;
+                }
+                continue;
+            }
+
+            // 2. Brief weak glitch strictly enclosed inside an active loud bass note
+            if dt >= 0.025
+                && (cur.time + cur.duration) <= prev_end + 0.030
+                && cur.duration <= 0.200
+                && cur.velocity <= prev.velocity - 0.12
+            {
+                continue;
+            }
+
+            // 3. Clean sequential tail trim (leaves loud simultaneous power-chords dt < 40ms intact)
+            if dt >= 0.040 && prev_end > cur.time - gap_sec {
+                let new_d = (cur.time - prev.time - gap_sec).max(min_dur);
+                prev.duration = (new_d * 10000.0).round() / 10000.0;
+                if let Some(curve) = prev.pitch_curve.as_mut() {
+                    curve.retain(|pt| pt[0] <= prev.duration + 0.015);
+                    if curve.len() < 2 {
+                        prev.pitch_curve = None;
+                    }
+                }
+            }
+        }
+        cleaned.push(cur);
+    }
+
+    cleaned.sort_by(|a, b| a.time.total_cmp(&b.time).then_with(|| a.midi.cmp(&b.midi)));
+    cleaned
+}
+
+/// Physical-energy verification on the unnormalized stem:
+/// Removes quiet separator bleed fragments (< -24 dB & low vel & brief, or < -30 dB)
+/// while preserving real quiet arpeggios, sustained notes (>= 0.35s), and confident attacks.
+pub fn filter_low_energy_stem_bleed(
+    notes: Vec<NoteEvent>,
+    raw_stem_mono: &[f32],
+    soft_db: f32,
+    hard_db: f32,
+    soft_max_vel: f32,
+    soft_max_dur: f32,
+) -> Vec<NoteEvent> {
+    if notes.is_empty() || raw_stem_mono.len() < 4410 {
+        return notes;
+    }
+    let ref_rms = compute_p95_window_rms(raw_stem_mono);
+    if ref_rms < 1e-5 {
+        return notes;
+    }
+    let n_samples = raw_stem_mono.len();
+    notes
+        .into_iter()
+        .filter(|n| {
+            let t0 = n.time.max(0.0);
+            let dur = n.duration.max(0.04);
+            let s0 = ((t0 * 44100.0) as usize).min(n_samples - 1);
+            let s1 = (((t0 + dur.min(0.40)) * 44100.0) as usize)
+                .max(s0 + 256)
+                .min(n_samples);
+            let note_rms = compute_rms(&raw_stem_mono[s0..s1]);
+            let rel_db = 20.0 * ((note_rms + 1e-9) / (ref_rms + 1e-9)).log10();
+            if rel_db < hard_db {
+                return false;
+            }
+            if rel_db < soft_db && n.velocity < soft_max_vel && dur < soft_max_dur {
+                return false;
+            }
+            true
+        })
+        .collect()
 }
 
 /// Salience-ranked polyphony capping (`velocity * duration` + low-fundamental bonus for bass).
@@ -2278,7 +2394,73 @@ pub fn estimate_bpm(drums: &[DrumEvent], fallback_audio: &[f32]) -> f32 {
         .enumerate()
         .max_by(|a, b| a.1.total_cmp(b.1))
         .unwrap_or((55, &0.0));
-    (best_idx + 65) as f32
+    let coarse_bpm = (best_idx + 65) as f32;
+
+    // Sub-BPM multi-beat IOI refinement (1, 2, 3, 4, 8 beat spans) breaks coarse integer lag bias
+    // and locks cleanly to true tempo (e.g. exact 120.0 BPM instead of quantized 118 BPM).
+    let beat_coarse = 60.0 / coarse_bpm;
+    let lo_bpm = (coarse_bpm * 0.945).max(60.0);
+    let hi_bpm = (coarse_bpm * 1.055).min(200.0);
+    let mut obs: Vec<(f32, f32)> = Vec::new();
+    let mut collect_multi = |series: &[f32], scale: f32| {
+        for i in 0..series.len() {
+            for j in (i + 1)..series.len().min(i + 16) {
+                let dt = series[j] - series[i];
+                if dt < 0.24 {
+                    continue;
+                }
+                if dt > beat_coarse * 8.5 {
+                    break;
+                }
+                let k = (dt / beat_coarse).round();
+                if matches!(k as i32, 1 | 2 | 3 | 4 | 8) {
+                    let cand = 60.0 * k / dt;
+                    if (lo_bpm..=hi_bpm).contains(&cand) {
+                        obs.push((cand, scale * k.sqrt()));
+                    }
+                }
+            }
+        }
+    };
+    collect_multi(&kicks, 1.45);
+    collect_multi(&snares, 1.30);
+    collect_multi(&combined, 0.70);
+
+    if obs.len() < 4 {
+        return coarse_bpm;
+    }
+
+    let sigma = 0.35f32;
+    let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+    let kde_at = |b: f32| -> f32 {
+        obs.iter()
+            .map(|&(c, w)| {
+                let d = b - c;
+                w * (-d * d * inv_2s2).exp()
+            })
+            .sum()
+    };
+
+    let mut best_bpm = coarse_bpm;
+    let mut best_score = kde_at(coarse_bpm);
+    let mut b = lo_bpm;
+    while b <= hi_bpm + 1e-4 {
+        let sc = kde_at(b);
+        if sc > best_score {
+            best_score = sc;
+            best_bpm = b;
+        }
+        b += 0.1;
+    }
+
+    let nearest_int = best_bpm.round();
+    if (best_bpm - nearest_int).abs() <= 0.22
+        && (lo_bpm..=hi_bpm).contains(&nearest_int)
+        && kde_at(nearest_int) >= best_score * 0.96
+    {
+        best_bpm = nearest_int;
+    }
+    (best_bpm * 10.0).round() / 10.0
 }
 
 /// Computes Beat 1 phase offset in seconds `[0, 60/bpm)` from kick/snare hits using circular mean,
@@ -2652,6 +2834,58 @@ mod tests {
             })
             .collect();
         let bpm = estimate_bpm(&drums, &[]);
-        assert!((bpm - 120.0).abs() <= 2.0, "expected ~120 BPM, got {bpm}");
+        assert!((bpm - 120.0).abs() <= 0.5, "expected exact 120.0 BPM, got {bpm}");
+    }
+
+    #[test]
+    fn bass_fifth_harmonic_and_monophonic_trim_work_cleanly() {
+        let raw = vec![
+            // Simultaneous D2 (38) + folded 5th harmonic F#3 (54, +16) + weak A2 (45, +7)
+            NoteEvent { midi: 38, time: 1.00, duration: 1.38, velocity: 0.85, pitch_curve: None },
+            NoteEvent { midi: 54, time: 1.00, duration: 0.24, velocity: 0.64, pitch_curve: None },
+            NoteEvent { midi: 45, time: 1.01, duration: 0.14, velocity: 0.52, pitch_curve: None },
+            // Sequential overlapping D#2 (39) at t=2.26 (overlaps D2 tail by 120ms)
+            NoteEvent { midi: 39, time: 2.26, duration: 0.50, velocity: 0.88, pitch_curve: None },
+            // Brief weak enclosed C#2 glitch inside D#2 sustain
+            NoteEvent { midi: 37, time: 2.40, duration: 0.10, velocity: 0.55, pitch_curve: None },
+            // Impossible simultaneous semitone clash at t=3.00 (C#2 brief vs D2 long)
+            NoteEvent { midi: 37, time: 3.00, duration: 0.12, velocity: 0.65, pitch_curve: None },
+            NoteEvent { midi: 38, time: 3.02, duration: 1.50, velocity: 0.88, pitch_curve: None },
+        ];
+        let cleaned = enforce_bass_monophonic_legato(suppress_bass_overtone_ghosts(raw), 0.010, 0.060);
+        assert_eq!(cleaned.len(), 3, "expected D2, D#2, D2 only, got: {cleaned:?}");
+        assert_eq!(cleaned[0].midi, 38);
+        assert!(
+            cleaned[0].time + cleaned[0].duration <= cleaned[1].time - 0.005,
+            "D2 tail must be trimmed before D#2 onset"
+        );
+        assert_eq!(cleaned[1].midi, 39);
+        assert_eq!(cleaned[2].midi, 38);
+    }
+
+    #[test]
+    fn low_energy_stem_bleed_filter_drops_intro_leakage_keeps_real_guitar() {
+        let sr = 44100usize;
+        let mut stem = vec![0.0f32; sr * 6];
+        // 0..3s: -28 dB separator bleed (amp 0.02 vs active 0.50 -> -28 dB)
+        for i in 0..(sr * 3) {
+            stem[i] = 0.02 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr as f32).sin();
+        }
+        // 3..6s: active chorus guitar (amp 0.50)
+        for i in (sr * 3)..(sr * 6) {
+            stem[i] = 0.50 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr as f32).sin();
+        }
+        let notes = vec![
+            // Intro bleed fragment (-28 dB, vel 0.48, dur 0.14s) -> MUST DROP
+            NoteEvent { midi: 57, time: 1.0, duration: 0.14, velocity: 0.48, pitch_curve: None },
+            // Intro sustained real fingerpicking (-28 dB, but dur 0.55s >= 0.35s & confident vel 0.65) -> MUST KEEP
+            NoteEvent { midi: 60, time: 1.8, duration: 0.55, velocity: 0.65, pitch_curve: None },
+            // Chorus fast 16th guitar riff (0 dB, vel 0.50, dur 0.08s) -> MUST KEEP
+            NoteEvent { midi: 64, time: 4.0, duration: 0.08, velocity: 0.50, pitch_curve: None },
+        ];
+        let out = filter_low_energy_stem_bleed(notes, &stem, -24.0, -30.0, 0.56, 0.35);
+        assert_eq!(out.len(), 2, "expected bleed dropped and 2 real guitar notes kept, got: {out:?}");
+        assert_eq!(out[0].midi, 60);
+        assert_eq!(out[1].midi, 64);
     }
 }
