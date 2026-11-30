@@ -135,19 +135,26 @@ def track_beats_and_bpm(
         import librosa
 
         # Downsample 44.1k -> 22.05k for fast, textbook librosa beat tracking
-        mix_22k = signal.resample_poly(mix_mono_44100, 1, 2).astype(np.float32)
+        mix_clean = np.nan_to_num(mix_mono_44100, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+        mix_22k = signal.resample_poly(mix_clean, 1, 2).astype(np.float32)
         sr_22k = sr // 2
         hop_len = 512
 
         onset_mix = librosa.onset.onset_strength(y=mix_22k, sr=sr_22k, hop_length=hop_len)
+        onset_mix = np.nan_to_num(onset_mix, nan=0.0, posinf=0.0, neginf=0.0)
         if drums_mono_44100.size == mix_mono_44100.size and compute_rms(drums_mono_44100) > 5e-3:
-            drums_22k = signal.resample_poly(drums_mono_44100, 1, 2).astype(np.float32)
+            drums_clean = np.nan_to_num(drums_mono_44100, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+            drums_22k = signal.resample_poly(drums_clean, 1, 2).astype(np.float32)
             onset_drums = librosa.onset.onset_strength(y=drums_22k, sr=sr_22k, hop_length=hop_len)
+            onset_drums = np.nan_to_num(onset_drums, nan=0.0, posinf=0.0, neginf=0.0)
             m = min(onset_mix.size, onset_drums.size)
             # Blend 65% isolated drums + 35% full mix so drumless intros still track cleanly
             onset_env = 0.65 * onset_drums[:m] + 0.35 * onset_mix[:m]
         else:
             onset_env = onset_mix
+
+        if onset_env.size < 8 or float(np.max(onset_env)) <= 1e-6:
+            raise ValueError("onset_env 全零或过短，跳过 librosa 节拍追踪")
 
         tempo, beat_frames = librosa.beat.beat_track(
             onset_envelope=onset_env,
@@ -156,8 +163,12 @@ def track_beats_and_bpm(
             start_bpm=120.0,
             tightness=100,
         )
-        bpm_val = float(np.asarray(tempo).reshape(-1)[0])
+        tempo_arr = np.asarray(tempo, dtype=np.float64).reshape(-1)
+        bpm_val = float(tempo_arr[0]) if tempo_arr.size > 0 else float("nan")
+        if not math.isfinite(bpm_val) or bpm_val <= 10.0:
+            raise ValueError(f"librosa 返回非法 BPM: {bpm_val}")
         beat_times = librosa.frames_to_time(beat_frames, sr=sr_22k, hop_length=hop_len).astype(np.float64)
+        beat_times = beat_times[np.isfinite(beat_times)]
 
         # Normalize octave if librosa returns half-time (< 68 BPM) or extreme double-time (> 195 BPM)
         if 35.0 <= bpm_val < 68.0:
@@ -198,14 +209,20 @@ def track_beats_and_bpm(
 # =============================================================================
 def build_16th_grid(beat_times: np.ndarray, bpm: float, duration: float) -> np.ndarray:
     """Builds a monotonically increasing 1/16th-note grid interpolated across tracked beats."""
-    safe_bpm = max(50.0, min(220.0, float(bpm) if bpm > 0 else 120.0))
+    raw_bpm = float(bpm) if (bpm is not None and math.isfinite(float(bpm)) and float(bpm) > 0) else 120.0
+    safe_bpm = max(50.0, min(220.0, raw_bpm))
+    safe_dur = float(duration) if (duration is not None and math.isfinite(float(duration)) and float(duration) > 0) else 10.0
     step_16th = 60.0 / safe_bpm / 4.0
 
     if beat_times is None or beat_times.size < 2:
-        n = max(4, int(math.ceil((duration + 1.0) / step_16th)) + 1)
+        n = max(4, int(math.ceil((safe_dur + 1.0) / step_16th)) + 1)
         return np.arange(n, dtype=np.float64) * step_16th
 
-    beats = np.sort(np.asarray(beat_times, dtype=np.float64))
+    beats = np.asarray(beat_times, dtype=np.float64)
+    beats = np.sort(beats[np.isfinite(beats)])
+    if beats.size < 2:
+        n = max(4, int(math.ceil((safe_dur + 1.0) / step_16th)) + 1)
+        return np.arange(n, dtype=np.float64) * step_16th
     grid_pts: List[float] = []
 
     # Extend backward to t = 0

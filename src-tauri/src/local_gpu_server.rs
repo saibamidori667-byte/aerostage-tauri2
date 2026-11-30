@@ -142,8 +142,18 @@ fn sync_scripts_to_work_dir(src_dir: &Path, work_dir: &Path) -> Result<(), Strin
         let src = src_dir.join(fname);
         if src.is_file() {
             let dst = work_dir.join(fname);
-            std::fs::copy(&src, &dst)
-                .map_err(|e| format!("同步脚本 {fname} 失败: {e}"))?;
+            // Skip overwriting if user hot-patched a newer script in work_dir than the bundled copy
+            let should_copy = match (
+                src.metadata().and_then(|m| m.modified()),
+                dst.metadata().and_then(|m| m.modified()),
+            ) {
+                (Ok(src_t), Ok(dst_t)) => src_t > dst_t,
+                _ => true,
+            };
+            if should_copy {
+                std::fs::copy(&src, &dst)
+                    .map_err(|e| format!("同步脚本 {fname} 失败: {e}"))?;
+            }
         }
     }
     Ok(())

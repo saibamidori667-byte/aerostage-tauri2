@@ -207,11 +207,13 @@ def read_stereo_wav(wav_path: Path) -> Tuple[np.ndarray, int]:
         data = np.repeat(data, 2, axis=1)
     elif data.shape[1] > 2:
         data = data[:, :2]
+    data = np.nan_to_num(data, nan=0.0, posinf=0.0, neginf=0.0)
     return np.ascontiguousarray(data.T, dtype=np.float32), int(sr)
 
 
 def write_stereo_wav(wav_path: Path, stereo: np.ndarray, sr: int = 44100) -> None:
-    clipped = np.clip(stereo, -1.0, 1.0)
+    clean = np.nan_to_num(np.asarray(stereo, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    clipped = np.clip(clean, -1.0, 1.0)
     try:
         import soundfile as sf
 
@@ -279,6 +281,7 @@ def align_stems_length(stems: Dict[str, np.ndarray], target_len: int) -> Dict[st
             arr = arr[:, :target_len]
         elif n < target_len:
             arr = np.pad(arr, ((0, 0), (0, target_len - n)))
+        arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
         out[name] = np.ascontiguousarray(arr, dtype=np.float32)
     return out
 
@@ -337,7 +340,9 @@ def reflow_drums_harmonics_to_guitar(
 def compute_rms(mono: np.ndarray) -> float:
     if mono.size == 0:
         return 0.0
-    return float(np.sqrt(np.mean(mono.astype(np.float64) ** 2)))
+    clean = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0)
+    val = float(np.sqrt(np.mean(clean.astype(np.float64) ** 2)))
+    return val if math.isfinite(val) else 0.0
 
 
 def prepare_gated_normalized_stem(

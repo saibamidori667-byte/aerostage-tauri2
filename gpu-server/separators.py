@@ -126,14 +126,31 @@ def separate_with_bs_roformer_audio_separator(
     if MODEL_CACHE_DIR:
         sep_kwargs["model_file_dir"] = MODEL_CACHE_DIR
 
-    separator = Separator(**sep_kwargs)
+    def _run_sep(use_amp: bool) -> list:
+        kw = dict(sep_kwargs)
+        kw["use_autocast"] = use_amp
+        sep = Separator(**kw)
+        try:
+            sep.load_model(model_filename=BS_ROFORMER_MODEL)
+            on_progress(
+                0.24,
+                f"阶段 1/4 · BS-RoFormer-SW 6轨分离：RTX 4060 {'FP16' if use_amp else 'FP32'} 录音室级推理中...",
+            )
+            return sep.separate(str(wav_path))
+        finally:
+            del sep
+            release_gpu_memory()
+
+    used_fp16 = bool(USE_FP16)
     try:
-        separator.load_model(model_filename=BS_ROFORMER_MODEL)
-        on_progress(0.24, "阶段 1/4 · BS-RoFormer-SW 6轨分离：RTX 4060 FP16 录音室级推理中...")
-        output_files = separator.separate(str(wav_path))
-    finally:
-        del separator
-        release_gpu_memory()
+        output_files = _run_sep(used_fp16)
+    except Exception as amp_exc:
+        if used_fp16:
+            logger.warning("BS-RoFormer-SW FP16 推理异常（可能 FP16 溢出 NaN），自动切换 FP32 安全重试: %s", amp_exc)
+            used_fp16 = False
+            output_files = _run_sep(False)
+        else:
+            raise
 
     stems: Dict[str, np.ndarray] = {}
     for rel_or_abs in output_files:
@@ -153,7 +170,8 @@ def separate_with_bs_roformer_audio_separator(
         )
 
     shutil.rmtree(sep_out, ignore_errors=True)
-    return align_stems_length(stems, target_len), "remote_gpu_bs_roformer", "BS-RoFormer-SW (FP16)"
+    prec_tag = "FP16" if used_fp16 else "FP32"
+    return align_stems_length(stems, target_len), "remote_gpu_bs_roformer", f"BS-RoFormer-SW ({prec_tag})"
 
 
 def separate_with_bs_roformer_infer(
@@ -208,7 +226,8 @@ def separate_with_bs_roformer_infer(
     if len(stems) < 4:
         raise RuntimeError(f"bs-roformer-infer 输出分轨不完整: {list(stems.keys())}")
     shutil.rmtree(sep_out, ignore_errors=True)
-    return align_stems_length(stems, target_len), "remote_gpu_bs_roformer", "BS-RoFormer-SW (FP16)"
+    prec_tag = "FP16" if used_fp16 else "FP32"
+    return align_stems_length(stems, target_len), "remote_gpu_bs_roformer", f"BS-RoFormer-SW ({prec_tag})"
 
 
 def separate_with_htdemucs_6s_torch(
@@ -375,10 +394,12 @@ def separate_drum_sub_stems(
     write_stereo_wav(drum_wav, drums_stereo, 44100)
 
     on_progress(0.75, f"阶段 2C/4 · DrumSep 鼓件细分：正在拆分底鼓/军鼓/镲片 ({DRUMSEP_MODEL})...")
+    # MDX23C-DrumSep is lightweight (< 1 GB VRAM in FP32) and prone to FP16 NaN overflow on loud transients,
+    # so run DrumSep in stable FP32 (`use_autocast=False`)!
     sep_kwargs: Dict[str, Any] = {
         "output_dir": str(drum_dir),
         "output_format": "WAV",
-        "use_autocast": USE_FP16,
+        "use_autocast": False,
         "mdxc_params": {"segment_size": 256, "overlap": 4, "batch_size": 1},
     }
     if MODEL_CACHE_DIR:

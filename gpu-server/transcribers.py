@@ -207,30 +207,32 @@ def transcribe_piano_bytedance(mono_44100: np.ndarray) -> Optional[List[Dict[str
         return None
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    use_amp = device == "cuda" and USE_FP16
     transcriptor = None
     try:
-        audio_16k = signal.resample_poly(mono_44100, int(pt_sr), 44100).astype(np.float32)
+        clean_mono = np.nan_to_num(mono_44100, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+        audio_16k = signal.resample_poly(clean_mono, int(pt_sr), 44100).astype(np.float32)
+        audio_16k = np.nan_to_num(audio_16k, nan=0.0, posinf=0.0, neginf=0.0)
+        # ByteDance Piano uses ~0.7 GB VRAM in FP32 and runs in ~1.2s on RTX 4060;
+        # FP32 avoids torchlibrosa STFT/CRNN FP16 NaN overflow ("cannot convert float NaN to integer").
         transcriptor = PianoTranscription(device=device, checkpoint_path=ckpt_path)
         with torch.inference_mode():
-            if use_amp:
-                try:
-                    with torch.amp.autocast("cuda", dtype=torch.float16):
-                        res = transcriptor.transcribe(audio_16k, midi_path=None)
-                except Exception as amp_exc:
-                    # Some torchlibrosa STFT ops require FP32 on older wheels; retry safely in FP32
-                    logger.info("ByteDance Piano FP16 autocast 回退 FP32 安全运行: %s", amp_exc)
-                    res = transcriptor.transcribe(audio_16k, midi_path=None)
-            else:
-                res = transcriptor.transcribe(audio_16k, midi_path=None)
+            res = transcriptor.transcribe(audio_16k, midi_path=None)
 
         notes: List[Dict[str, Any]] = []
         for ev in res.get("est_note_events", []):
-            midi = int(ev["midi_note"])
+            raw_m = float(ev.get("midi_note", float("nan")))
+            raw_t0 = float(ev.get("onset_time", float("nan")))
+            raw_t1 = float(ev.get("offset_time", float("nan")))
+            raw_v = float(ev.get("velocity", 80.0))
+            if not (math.isfinite(raw_m) and math.isfinite(raw_t0) and math.isfinite(raw_t1)):
+                continue
+            if not math.isfinite(raw_v):
+                raw_v = 80.0
+            midi = int(round(raw_m))
             if 28 <= midi <= 103:
-                t0 = float(ev["onset_time"])
-                dur = max(0.085, min(8.0, float(ev["offset_time"]) - t0))
-                vel = max(0.24, min(0.98, float(ev["velocity"]) / 127.0))
+                t0 = max(0.0, raw_t0)
+                dur = max(0.085, min(8.0, raw_t1 - t0))
+                vel = max(0.24, min(0.98, raw_v / 127.0))
                 notes.append(
                     {
                         "midi": midi,
@@ -487,14 +489,15 @@ def attach_audio_envelope_curves(
     win = 2048
     n_frames = max(1, (mono_44100.size - win) // hop + 1)
     # Fast RMS envelope per hop frame
-    strided = np.lib.stride_tricks.sliding_window_view(mono_44100, win)[::hop]
+    clean_mono = np.nan_to_num(mono_44100, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    strided = np.lib.stride_tricks.sliding_window_view(clean_mono, win)[::hop]
     rms_env = np.sqrt(np.mean(strided.astype(np.float32) ** 2, axis=1) + 1e-10)
     frame_sec = hop / float(sr)
 
     for n in missing:
         t0 = float(n["time"])
         dur = float(n["duration"])
-        if dur < 0.06:
+        if not (math.isfinite(t0) and math.isfinite(dur)) or dur < 0.06:
             continue
         f0 = max(0, min(n_frames - 1, int(t0 / frame_sec)))
         f1 = max(f0 + 2, min(n_frames, int((t0 + dur) / frame_sec) + 1))
@@ -1063,11 +1066,12 @@ def extract_ripx_partials_for_stem(
     hop = 2048  # ~46.4ms
     if mono_44100.size < n_fft:
         return []
+    clean_mono = np.nan_to_num(mono_44100, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
 
     freqs, times, z = signal.stft(
-        mono_44100, fs=sr, window="hann", nperseg=n_fft, noverlap=n_fft - hop, boundary=None
+        clean_mono, fs=sr, window="hann", nperseg=n_fft, noverlap=n_fft - hop, boundary=None
     )
-    mags = np.abs(z).astype(np.float32)
+    mags = np.nan_to_num(np.abs(z), nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
     if mags.size == 0:
         return []
 
@@ -1081,7 +1085,7 @@ def extract_ripx_partials_for_stem(
 
     band = mags[b_lo : b_hi + 1, :]
     global_peak = float(np.max(band)) if band.size else 0.0
-    if global_peak < 1e-4:
+    if not math.isfinite(global_peak) or global_peak < 1e-4:
         return []
     abs_floor = global_peak * 0.022
     inv_peak = 1.0 / global_peak
