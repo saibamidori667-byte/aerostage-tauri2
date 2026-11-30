@@ -662,9 +662,13 @@ def rescue_uncovered_strong_partials(
     return out
 
 
-def merge_legato_notes(notes: List[Dict[str, Any]], max_gap_sec: float) -> List[Dict[str, Any]]:
+def merge_legato_notes(
+    notes: List[Dict[str, Any]],
+    max_gap_sec: float,
+    min_dur: float = 0.085,
+) -> List[Dict[str, Any]]:
     if len(notes) <= 1:
-        return [n for n in notes if n["duration"] >= 0.085]
+        return [n for n in notes if n["duration"] >= min_dur]
     ordered = sorted(notes, key=lambda n: (n["midi"], n["time"]))
     merged: List[Dict[str, Any]] = []
     for n in ordered:
@@ -692,18 +696,59 @@ def merge_legato_notes(notes: List[Dict[str, Any]], max_gap_sec: float) -> List[
                     last["pitch_curve"] = base
                 continue
         merged.append(dict(n))
-    merged = [n for n in merged if n["duration"] >= 0.085]
+    merged = [n for n in merged if n["duration"] >= min_dur]
     merged.sort(key=lambda n: n["time"])
     return merged
 
 
 def route_other_stem_notes(
     other_notes: List[Dict[str, Any]],
+    other_stem_raw: Optional[np.ndarray] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Routes `other` stem to `synth` (< 450ms) and sustained `strings` (>= 450ms); never forces brass/woodwind."""
+    """
+    Attack/glide-aware routing for `other` stem -> `strings` vs `synth` (never forces brass/woodwind):
+    - Sustained (`>= 0.45s`), smooth (`pitch_curve` span < 1.1 st), non-plucky notes route to `strings`;
+    - Percussive synth plucks, fast leads, arps, and pitch-gliding synths stay coherently on `synth`;
+    - Phrase coherence guard prevents fragmenting a synth-only track into a few stray `strings` notes.
+    """
     pre = merge_legato_notes(other_notes, 0.110)
-    strings = [n for n in pre if n["duration"] >= 0.45]
-    synth = [n for n in pre if n["duration"] < 0.45]
+    strings: List[Dict[str, Any]] = []
+    synth: List[Dict[str, Any]] = []
+    has_audio = other_stem_raw is not None and other_stem_raw.size >= 4410
+
+    for n in pre:
+        dur = float(n["duration"])
+        curve = n.get("pitch_curve") or []
+        glide_span = 0.0
+        if len(curve) >= 3:
+            offs = [float(pt[1]) for pt in curve if len(pt) >= 2]
+            if offs:
+                glide_span = max(offs) - min(offs)
+
+        is_plucky_synth = False
+        if has_audio and 0.45 <= dur < 0.72:
+            t0 = float(n["time"])
+            s0 = max(0, min(other_stem_raw.size - 1, int(t0 * 44100)))
+            s_att = min(other_stem_raw.size, s0 + 1323)  # first 30ms
+            s_mid0 = min(other_stem_raw.size, s0 + 4410)  # 100ms
+            s_mid1 = min(other_stem_raw.size, int((t0 + min(dur, 0.55)) * 44100))
+            if s_att > s0 + 64 and s_mid1 > s_mid0 + 256:
+                att_rms = compute_rms(other_stem_raw[s0:s_att])
+                body_rms = compute_rms(other_stem_raw[s_mid0:s_mid1])
+                if att_rms > body_rms * 1.45:
+                    is_plucky_synth = True
+
+        if dur >= 0.45 and glide_span < 1.10 and not is_plucky_synth:
+            strings.append(n)
+        else:
+            synth.append(n)
+
+    # Phrase coherence: if a dense synth track only leaked < 6 stray notes (< 5%) into strings, keep unified on synth
+    total_n = len(strings) + len(synth)
+    if total_n >= 25 and 0 < len(strings) < 6 and len(strings) < total_n * 0.05:
+        synth.extend(strings)
+        strings = []
+
     return merge_legato_notes(strings, 0.130), merge_legato_notes(synth, 0.100)
 
 
@@ -910,10 +955,10 @@ def run_stage3_musicology(
     # - Guitar: tight <= 30ms legato merge so strums & riffs stay punchy.
     # - Bass / Vocals / Strings / Synth: legato merge enabled (100–130ms).
     piano = enforce_piano_rearticulation_gap(piano_q, gap_sec=0.014, min_dur=0.035)
-    guitar = merge_legato_notes(guitar_q, 0.030)
+    guitar = merge_legato_notes(guitar_q, 0.030, min_dur=0.068)
     bass = merge_legato_notes(bass_q, 0.130)
     vocals = merge_legato_notes(vocals_q, 0.130)
-    strings, synth = route_other_stem_notes(other_q)
+    strings, synth = route_other_stem_notes(other_q, gated_raw_monos.get("other"))
 
     # Promote strong continuous pitch-sweeps / sirens (other -> synth) into clickable RipX notes
     synth = promote_sweep_partials_to_synth_notes(synth, ripx_partials)
@@ -923,7 +968,7 @@ def run_stage3_musicology(
     bass = rescue_uncovered_strong_partials(bass, ripx_partials, "bass", 28, 56, min_vel=0.62, min_dur=0.22, max_rescued=80)
     guitar = rescue_uncovered_strong_partials(guitar, ripx_partials, "guitar", 36, 84, min_vel=0.64, min_dur=0.20, max_rescued=80)
     vocals = rescue_uncovered_strong_partials(vocals, ripx_partials, "vocals", 48, 86, min_vel=0.64, min_dur=0.22, max_rescued=60)
-    piano = rescue_uncovered_strong_partials(piano, ripx_partials, "piano", 36, 94, min_vel=0.66, min_dur=0.22, max_rescued=60)
+    piano = rescue_uncovered_strong_partials(piano, ripx_partials, "piano", 24, 103, min_vel=0.66, min_dur=0.22, max_rescued=60)
 
     # 50ms Cross-Track Same-Pitch Deduplication
     piano, guitar, synth, strings = deduplicate_cross_track_notes(

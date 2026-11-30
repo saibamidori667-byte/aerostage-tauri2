@@ -68,7 +68,7 @@ logger = logging.getLogger("aerostage-gpu-server")
 # =============================================================================
 # 1. SERVER CONFIGURATION
 # =============================================================================
-SERVER_VERSION = "2.4.2-pro"
+SERVER_VERSION = "2.4.3-pro"
 SERVER_HOST = os.environ.get("AEROSTAGE_HOST", "0.0.0.0")
 SERVER_PORT = int(os.environ.get("AEROSTAGE_PORT", "8765"))
 API_TOKEN = os.environ.get("AEROSTAGE_API_TOKEN", "").strip()
@@ -180,10 +180,14 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
     )
     release_gpu_memory()
 
-    set_progress(0.42, "阶段 1/4 · 鼓轨→电吉他 120–4500Hz HPSS 谐波回流（严格能量守恒）...")
-    stems["drums"], stems["guitar"] = reflow_drums_harmonics_to_guitar(
-        stems["drums"], stems["guitar"], sr
-    )
+    guitar_p95 = compute_p95_window_rms(0.5 * (stems["guitar"][0] + stems["guitar"][1]), sr=sr)
+    if guitar_p95 >= max(0.002, mix_rms * (10.0 ** (-28.0 / 20.0))):
+        set_progress(0.42, "阶段 1/4 · 鼓轨→电吉他 120–4500Hz HPSS 谐波回流（严格能量守恒）...")
+        stems["drums"], stems["guitar"] = reflow_drums_harmonics_to_guitar(
+            stems["drums"], stems["guitar"], sr
+        )
+    else:
+        logger.info("Skip drums->guitar HPSS reflow: guitar stem inactive (p95=%.5f vs mix=%.5f)", guitar_p95, mix_rms)
 
     # -------------------------------------------------------------------------
     # Stage 2: Specialized Per-Instrument Transcription (strict serial GPU relay)

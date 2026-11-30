@@ -123,7 +123,7 @@ pub fn prepare_gated_stem(
     mix_rms: f32,
     hard_cutoff_db: f32,
 ) -> GatedStem {
-    prepare_gated_stem_ex(stem_mono, mix_rms, hard_cutoff_db, -35.0, true)
+    prepare_gated_stem_ex(stem_mono, mix_rms, hard_cutoff_db, -40.0, true)
 }
 
 pub fn prepare_gated_stem_ex(
@@ -176,20 +176,23 @@ pub fn prepare_gated_stem_ex(
     };
 
     // Frame-level silence/bleed gate (20ms frames = 882 samples @ 44.1kHz)
+    // Anchored to P98 frame RMS so a single loud chorus transient never gates quiet verse passages!
     let win = 882usize;
     let n_frames = stem_mono.len().div_ceil(win);
     let mut frame_rms = vec![0.0f32; n_frames];
-    let mut peak_frame_rms = 0.0f32;
     for (fi, chunk) in stem_mono.chunks(win).enumerate() {
-        let r = compute_rms(chunk);
-        frame_rms[fi] = r;
-        if r > peak_frame_rms {
-            peak_frame_rms = r;
-        }
+        frame_rms[fi] = compute_rms(chunk);
     }
+    let ref_frame_rms = if frame_rms.len() >= 10 {
+        let mut sorted_rms = frame_rms.clone();
+        sorted_rms.sort_by(|a, b| a.total_cmp(b));
+        percentile_sorted(&sorted_rms, 0.98)
+    } else {
+        frame_rms.iter().copied().fold(0.0f32, f32::max)
+    };
 
-    // Relative to this stem's own peak RMS (and floor relative to whole mix -48 dB)
-    let floor_self = peak_frame_rms * 10.0f32.powf(frame_gate_db / 20.0);
+    // Relative to this stem's own P98 RMS (and floor relative to whole mix -48 dB)
+    let floor_self = ref_frame_rms * 10.0f32.powf(frame_gate_db / 20.0);
     let floor_mix = mix_rms * 10.0f32.powf(-48.0 / 20.0);
     let frame_gate = floor_self.max(floor_mix);
 
@@ -324,8 +327,11 @@ impl BasicPitchSession {
         const HOP_FRAMES: usize = 172;
         const OVERLAP_FRAMES: usize = 30;
         const HALF_OV: usize = OVERLAP_FRAMES / 2;
+        const VALID_FRAMES: usize = HOP_FRAMES - OVERLAP_FRAMES; // 142 interior frames per window
         const FFT_HOP: usize = 256;
-        const HOP_SAMPLES: usize = WIN_SAMPLES - OVERLAP_FRAMES * FFT_HOP; // 36164
+        // EXACT sample-aligned stride: 142 kept frames * 256 samples/frame = 36,352 samples.
+        // Eliminates the previous 188-sample/chunk (+0.52%, ~0.7–1.0s/3min) cumulative timing drift!
+        const HOP_SAMPLES: usize = VALID_FRAMES * FFT_HOP; // 36352
         const N_PITCHES: usize = 88; // MIDI 21..=108
         const N_CONTOUR: usize = 264; // 88 * 3 (33.3 cents/bin)
         const BATCH_SIZE: usize = 16;
@@ -337,21 +343,17 @@ impl BasicPitchSession {
 
         let mut starts = Vec::new();
         let mut pos = 0usize;
-        while pos < audio_22k.len() + pad_front {
+        while pos < audio_22k.len() {
             starts.push(pos);
             pos += HOP_SAMPLES;
-            if pos >= padded.len() {
-                break;
-            }
         }
         if starts.is_empty() {
             starts.push(0);
         }
 
-        let mut all_note_frames: Vec<[f32; N_PITCHES]> = Vec::new();
-        let mut all_onset_frames: Vec<[f32; N_PITCHES]> = Vec::new();
+        let mut all_a_frames: Vec<[f32; N_PITCHES]> = Vec::new();
+        let mut all_b_frames: Vec<[f32; N_PITCHES]> = Vec::new();
         let mut all_contour_frames: Vec<[f32; N_CONTOUR]> = Vec::new();
-        let mut auto_swapped: Option<bool> = None;
 
         for batch_starts in starts.chunks(BATCH_SIZE) {
             let bsz = batch_starts.len();
@@ -366,17 +368,6 @@ impl BasicPitchSession {
             };
 
             let mut consume_outputs = |raw_a: &[f32], raw_b: &[f32], raw_c: Option<&[f32]>| {
-                let swapped = *auto_swapped.get_or_insert_with(|| {
-                    let sum_a: f32 = raw_a.iter().copied().sum();
-                    let sum_b: f32 = raw_b.iter().copied().sum();
-                    sum_b > sum_a * 1.15
-                });
-                let (note_flat, onset_flat) = if swapped {
-                    (raw_b, raw_a)
-                } else {
-                    (raw_a, raw_b)
-                };
-
                 let stride = HOP_FRAMES * N_PITCHES;
                 let c_stride = HOP_FRAMES * N_CONTOUR;
                 let has_c = raw_c.map(|c| c.len() >= bsz * c_stride).unwrap_or(false);
@@ -385,12 +376,12 @@ impl BasicPitchSession {
                     let f_end = HOP_FRAMES - HALF_OV;
                     for f in f_start..f_end {
                         let base = bi * stride + f * N_PITCHES;
-                        let mut nf = [0.0f32; N_PITCHES];
-                        let mut of = [0.0f32; N_PITCHES];
-                        nf.copy_from_slice(&note_flat[base..base + N_PITCHES]);
-                        of.copy_from_slice(&onset_flat[base..base + N_PITCHES]);
-                        all_note_frames.push(nf);
-                        all_onset_frames.push(of);
+                        let mut af = [0.0f32; N_PITCHES];
+                        let mut bf = [0.0f32; N_PITCHES];
+                        af.copy_from_slice(&raw_a[base..base + N_PITCHES]);
+                        bf.copy_from_slice(&raw_b[base..base + N_PITCHES]);
+                        all_a_frames.push(af);
+                        all_b_frames.push(bf);
                         if has_c {
                             if let Some(c_flat) = raw_c {
                                 let cbase = bi * c_stride + f * N_CONTOUR;
@@ -461,12 +452,30 @@ impl BasicPitchSession {
 
         let frame_sec = FFT_HOP as f32 / 22050.0;
         let max_valid_frames = ((audio_22k.len() as f32 / FFT_HOP as f32).ceil() as usize)
-            .min(all_note_frames.len());
-        all_note_frames.truncate(max_valid_frames);
-        all_onset_frames.truncate(max_valid_frames);
+            .min(all_a_frames.len());
+        all_a_frames.truncate(max_valid_frames);
+        all_b_frames.truncate(max_valid_frames);
         if all_contour_frames.len() >= max_valid_frames {
             all_contour_frames.truncate(max_valid_frames);
         }
+
+        // Decide note vs onset orientation using FULL-TRACK activation sum so silent intros never flip outputs!
+        let sum_a: f64 = all_a_frames
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|&v| v as f64)
+            .sum();
+        let sum_b: f64 = all_b_frames
+            .iter()
+            .flat_map(|row| row.iter())
+            .map(|&v| v as f64)
+            .sum();
+        let swapped = sum_b > 1e-3 && sum_b > sum_a * 1.15;
+        let (all_note_frames, all_onset_frames) = if swapped {
+            (all_b_frames, all_a_frames)
+        } else {
+            (all_a_frames, all_b_frames)
+        };
 
         let contours_opt = if all_contour_frames.len() == all_note_frames.len() {
             Some(all_contour_frames.as_slice())
@@ -1106,8 +1115,17 @@ pub fn rescue_uncovered_strong_partials(
 /// Fix 4A: Same-pitch short-gap Legato Merge.
 /// Merges consecutive notes of identical MIDI pitch within the same track whenever
 /// `next.time - (prev.time + prev.duration) <= max_gap_sec` (fixes 150ms sidechain/distortion chopping).
-pub fn merge_legato_notes(mut notes: Vec<NoteEvent>, max_gap_sec: f32) -> Vec<NoteEvent> {
+pub fn merge_legato_notes(notes: Vec<NoteEvent>, max_gap_sec: f32) -> Vec<NoteEvent> {
+    merge_legato_notes_ex(notes, max_gap_sec, 0.085)
+}
+
+pub fn merge_legato_notes_ex(
+    mut notes: Vec<NoteEvent>,
+    max_gap_sec: f32,
+    min_dur: f32,
+) -> Vec<NoteEvent> {
     if notes.len() <= 1 {
+        notes.retain(|n| n.duration >= min_dur);
         return notes;
     }
     notes.sort_by(|a, b| {
@@ -1154,27 +1172,71 @@ pub fn merge_legato_notes(mut notes: Vec<NoteEvent>, max_gap_sec: f32) -> Vec<No
         merged.push(n);
     }
 
-    merged.retain(|n| n.duration >= 0.090);
+    merged.retain(|n| n.duration >= min_dur);
     merged.sort_by(|a, b| a.time.total_cmp(&b.time));
     merged
 }
 
-/// Fix 3: Faithful 6-physical-stem routing for the `other` stem.
+/// Fix 3: Faithful 6-physical-stem routing for the `other` stem with attack/glide awareness.
 /// Merges fragmented notes first so genuine sustained pads reconstruct their true duration:
-/// - `duration >= 0.45s` -> `strings` (GM 48 sustained harmony/pads)
-/// - `duration < 0.45s`  -> `synth` (GM 81/80 leads, plucks, arps, EDM riffs)
-/// - `brass` & `woodwind` remain cleanly empty (no forced EDM/rock misclassification).
+/// - Smooth (`pitch_curve` span < 1.1 st), sustained (`>= 0.45s`), non-plucky notes -> `strings`
+/// - Plucks, fast leads, arps, and pitch-gliding synths -> `synth`
+/// - Phrase coherence prevents fragmenting a synth-only track into < 6 stray `strings` notes.
+#[allow(dead_code)]
 pub fn route_other_stem_notes(other_notes: Vec<NoteEvent>) -> OtherStemSplit {
+    route_other_stem_notes_with_stem(other_notes, &[])
+}
+
+pub fn route_other_stem_notes_with_stem(
+    other_notes: Vec<NoteEvent>,
+    other_stem_raw: &[f32],
+) -> OtherStemSplit {
     let pre_merged = merge_legato_notes(other_notes, 0.110);
     let mut strings = Vec::new();
     let mut synth = Vec::new();
+    let has_audio = other_stem_raw.len() >= 4410;
 
     for n in pre_merged {
-        if n.duration >= 0.45 {
+        let mut glide_span = 0.0f32;
+        if let Some(curve) = n.pitch_curve.as_ref().filter(|c| c.len() >= 3) {
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for pt in curve {
+                lo = lo.min(pt[1]);
+                hi = hi.max(pt[1]);
+            }
+            if lo.is_finite() && hi.is_finite() {
+                glide_span = hi - lo;
+            }
+        }
+
+        let mut is_plucky_synth = false;
+        if has_audio && n.duration >= 0.45 && n.duration < 0.72 {
+            let s0 = ((n.time * 44100.0) as usize).min(other_stem_raw.len() - 1);
+            let s_att = (s0 + 1323).min(other_stem_raw.len());
+            let s_mid0 = (s0 + 4410).min(other_stem_raw.len());
+            let s_mid1 = (((n.time + n.duration.min(0.55)) * 44100.0) as usize)
+                .min(other_stem_raw.len());
+            if s_att > s0 + 64 && s_mid1 > s_mid0 + 256 {
+                let att_rms = compute_rms(&other_stem_raw[s0..s_att]);
+                let body_rms = compute_rms(&other_stem_raw[s_mid0..s_mid1]);
+                if att_rms > body_rms * 1.45 {
+                    is_plucky_synth = true;
+                }
+            }
+        }
+
+        if n.duration >= 0.45 && glide_span < 1.10 && !is_plucky_synth {
             strings.push(n);
         } else {
             synth.push(n);
         }
+    }
+
+    let total_n = strings.len() + synth.len();
+    if total_n >= 25 && !strings.is_empty() && strings.len() < 6 && (strings.len() * 20) < total_n {
+        synth.extend(strings);
+        strings = Vec::new();
     }
 
     let strings = merge_legato_notes(strings, 0.130);
@@ -1872,7 +1934,7 @@ pub fn extract_drum_events(drums_mono_44100: &[f32]) -> Vec<DrumEvent> {
 
     // Pass 2: Sliding local adaptive threshold (`local_mean + k * local_std`) + SFM filtering + Cooldowns
     const WIN_HALF: usize = 35; // +/- 0.40s local window
-    let cooldowns = [0.150f32, 0.220, 0.165, 0.220, 0.130, 0.250, 0.850];
+    let cooldowns = [0.095f32, 0.190, 0.105, 0.190, 0.095, 0.220, 0.700];
     let std_mult = [2.05f32, 2.35, 2.40, 2.35, 2.30, 2.55, 2.65];
     let mut last_t = [-10.0f32; 7];
 
@@ -2081,9 +2143,9 @@ pub fn extract_drum_events(drums_mono_44100: &[f32]) -> Vec<DrumEvent> {
         }
     }
 
-    // Pass 4: Density ceiling guard (keeps dense industrial/EDM tracks cleanly within <= 6.0 hits/sec)
+    // Pass 4: Density ceiling guard (allows energetic 16th-note rock/ACG choruses up to 8.5 hits/sec)
     let track_dur = (drums_mono_44100.len() as f32 / sr).max(1.0);
-    let max_hits = ((track_dur * 5.8).ceil() as usize).max(12);
+    let max_hits = ((track_dur * 8.5).ceil() as usize).max(12);
     if kept.len() > max_hits {
         let (mut core, mut secondary): (Vec<RawHit>, Vec<RawHit>) =
             kept.into_iter().partition(|h| h.is_core);
@@ -2537,6 +2599,45 @@ mod tests {
         assert_eq!(bass.len(), 2, "must rescue ONLY the strong sliding B2 fundamental, got: {bass:?}");
         assert_eq!(bass[1].midi, 47);
         assert!(bass[1].pitch_curve.as_ref().map(|c| c.len()).unwrap_or(0) >= 4);
+    }
+
+    #[test]
+    fn guitar_fast_16th_75ms_survives_legato_merge_ex() {
+        let fast = vec![
+            NoteEvent { midi: 64, time: 1.00, duration: 0.075, velocity: 0.80, pitch_curve: None },
+            NoteEvent { midi: 67, time: 1.12, duration: 0.078, velocity: 0.82, pitch_curve: None },
+        ];
+        let out = merge_legato_notes_ex(fast, 0.030, 0.068);
+        assert_eq!(out.len(), 2, "75ms fast guitar notes must survive merge_legato_notes_ex");
+    }
+
+    #[test]
+    fn fast_double_kick_125ms_spacing_is_preserved() {
+        let sr = 44100usize;
+        let mut audio = vec![0.0f32; sr * 3]; // 3s
+        // Regular kicks + a 120 BPM 16th-note double kick pair spaced by 125ms at t=1.500s & 1.625s
+        let times = [0.25f32, 0.75, 1.25, 1.500, 1.625, 2.25, 2.75];
+        for &t0 in &times {
+            let start = (t0 * sr as f32) as usize;
+            for j in 0..2200 {
+                if start + j < audio.len() {
+                    let t = j as f32 / sr as f32;
+                    let env = (-t * 26.0).exp();
+                    audio[start + j] += 0.85 * env * (2.0 * std::f32::consts::PI * 68.0 * t).sin();
+                }
+            }
+        }
+        let kicks: Vec<f32> = extract_drum_events(&audio)
+            .into_iter()
+            .filter(|d| d.kind == "kick")
+            .map(|d| d.time)
+            .collect();
+        let has_first = kicks.iter().any(|&t| (t - 1.500).abs() <= 0.04);
+        let has_second = kicks.iter().any(|&t| (t - 1.625).abs() <= 0.04);
+        assert!(
+            has_first && has_second,
+            "expected 125ms double-kick pair to both trigger with 95ms kick cooldown, got kicks={kicks:?}"
+        );
     }
 
     #[test]

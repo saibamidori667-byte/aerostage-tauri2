@@ -375,7 +375,7 @@ def prepare_gated_normalized_stem(
     mix_rms: float,
     hard_cutoff_db: float = -26.0,
     normalize_peak: bool = True,
-    frame_gate_db: float = -35.0,
+    frame_gate_db: float = -40.0,
     sr: int = 44100,
     allow_short_solo: bool = True,
 ) -> Dict[str, Any]:
@@ -428,15 +428,19 @@ def prepare_gated_normalized_stem(
     else:
         thresh_boost = 0.0
 
-    # Dynamic 20ms frame noise gate
+    # Dynamic 20ms frame noise gate anchored to P98 frame RMS (so a single loud transient
+    # in the chorus never pushes the gate above quiet verse vocals/arpeggios!)
     win = 882  # 20ms @ 44.1 kHz
     n_frames = (clean.size + win - 1) // win
     padded = np.pad(clean, (0, n_frames * win - clean.size))
     frames = padded.reshape(n_frames, win)
     frame_rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
-    peak_rms = float(np.max(frame_rms)) if frame_rms.size else 0.0
+    if frame_rms.size >= 10:
+        ref_rms = float(np.percentile(frame_rms, 98))
+    else:
+        ref_rms = float(np.max(frame_rms)) if frame_rms.size else 0.0
 
-    gate = max(peak_rms * (10.0 ** (frame_gate_db / 20.0)), mix_rms * (10.0 ** (-48.0 / 20.0)))
+    gate = max(ref_rms * (10.0 ** (frame_gate_db / 20.0)), mix_rms * (10.0 ** (-48.0 / 20.0)))
     active = frame_rms >= gate
     if n_frames > 1:
         active_dilated = active.copy()
@@ -450,11 +454,15 @@ def prepare_gated_normalized_stem(
     gated_raw = (clean * gain).astype(np.float32)
 
     if normalize_peak:
-        peak = float(np.max(np.abs(gated_raw))) if gated_raw.size else 0.0
-        if peak > 1e-4:
+        abs_sig = np.abs(gated_raw)
+        nz = abs_sig[abs_sig > 1e-4]
+        # P99.5 normalization + smooth tanh ceiling prevents a single 1ms click from crushing whole-stem SNR
+        ref_peak = float(np.percentile(nz, 99.5)) if nz.size >= 256 else (float(np.max(abs_sig)) if abs_sig.size else 0.0)
+        if ref_peak > 1e-4:
             # Cap boost to +18 dB so quiet residual stems don't get over-amplified into noise
-            scale = min(8.0, 0.92 / peak)
-            audio_norm = np.clip(gated_raw * scale, -1.0, 1.0).astype(np.float32)
+            scale = min(8.0, 0.85 / ref_peak)
+            scaled = gated_raw * scale
+            audio_norm = (0.96 * np.tanh(scaled / 0.96)).astype(np.float32)
         else:
             audio_norm = gated_raw
     else:

@@ -521,8 +521,17 @@ where
 
     // Post-separation Fix 1: Recover distorted guitar palm-mute/chord harmonics leaked into drums
     // via lightweight pure-Rust STFT HPSS in [120 Hz, 4500 Hz] with exact L/R energy conservation.
-    on_progress(0.80, "正在执行鼓轨→电吉他谐波 HPSS 回流（能量守恒）...");
-    {
+    // Guard: skip reflow if the original guitar stem is inactive (< -28 dB vs mix) so tom/snare
+    // resonances never inject false guitar notes into guitar-less electronic or solo-piano tracks!
+    let mix_p95 = crate::transcriber::compute_mix_p95_rms(&audio.left, &audio.right);
+    let guitar_mono_probe: Vec<f32> = out_l[4]
+        .iter()
+        .zip(&out_r[4])
+        .map(|(&l, &r)| 0.5 * (l + r))
+        .collect();
+    let guitar_p95 = crate::transcriber::compute_p95_window_rms(&guitar_mono_probe);
+    if guitar_p95 >= 0.002f32.max(mix_p95 * 10.0f32.powf(-28.0 / 20.0)) {
+        on_progress(0.80, "正在执行鼓轨→电吉他谐波 HPSS 回流（能量守恒）...");
         // out_l / out_r indices: 0 = drums, 4 = guitar
         let (drums_slice_l, rest_l) = out_l.split_at_mut(1);
         let (drums_slice_r, rest_r) = out_r.split_at_mut(1);

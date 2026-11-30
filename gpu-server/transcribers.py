@@ -250,7 +250,7 @@ def transcribe_piano_bytedance(mono_44100: np.ndarray) -> Optional[List[Dict[str
             if not math.isfinite(raw_v):
                 raw_v = 80.0
             midi = int(round(raw_m))
-            if 28 <= midi <= 103:
+            if 24 <= midi <= 103:
                 t0 = max(0.0, raw_t0)
                 dur = max(0.040, min(8.0, raw_t1 - t0))
                 vel = max(0.24, min(0.98, raw_v / 127.0))
@@ -808,17 +808,19 @@ class BasicPitchOnnxTranscriber:
         hop_frames = 172
         overlap_frames = 30
         half_ov = overlap_frames // 2
+        valid_frames = hop_frames - overlap_frames  # 142 interior frames per window
         fft_hop = 256
-        hop_samples = win_samples - overlap_frames * fft_hop
+        # EXACT sample-aligned stride: 142 kept frames * 256 samples/frame = 36,352 samples.
+        # Eliminates the previous 188-sample/chunk (+0.52%, ~0.7–1.0s/3min) cumulative timing drift!
+        hop_samples = valid_frames * fft_hop
         pad_front = half_ov * fft_hop
 
         padded = np.pad(audio_22k, (pad_front, win_samples))
-        starts = list(range(0, audio_22k.size + pad_front, hop_samples)) or [0]
+        starts = list(range(0, audio_22k.size, hop_samples)) or [0]
 
-        note_chunks: List[np.ndarray] = []
-        onset_chunks: List[np.ndarray] = []
+        a_chunks: List[np.ndarray] = []
+        b_chunks: List[np.ndarray] = []
         contour_chunks: List[np.ndarray] = []
-        swapped: Optional[bool] = None
 
         for b0 in range(0, len(starts), 24):
             batch_starts = starts[b0 : b0 + 24]
@@ -829,28 +831,32 @@ class BasicPitchOnnxTranscriber:
             outs = self.session.run(None, {self.input_name: batch})
             raw_a = outs[self.note_idx]
             raw_b = outs[self.onset_idx]
-            if swapped is None:
-                swapped = float(np.sum(raw_b)) > float(np.sum(raw_a)) * 1.15
-            nf, of = (raw_b, raw_a) if swapped else (raw_a, raw_b)
-            note_chunks.append(nf[:, half_ov : hop_frames - half_ov, :].reshape(-1, 88))
-            onset_chunks.append(of[:, half_ov : hop_frames - half_ov, :].reshape(-1, 88))
+            a_chunks.append(raw_a[:, half_ov : hop_frames - half_ov, :].reshape(-1, 88))
+            b_chunks.append(raw_b[:, half_ov : hop_frames - half_ov, :].reshape(-1, 88))
             if self.contour_idx is not None and self.contour_idx < len(outs):
                 cf = outs[self.contour_idx]
                 if cf.ndim == 3 and cf.shape[-1] == 264:
                     contour_chunks.append(cf[:, half_ov : hop_frames - half_ov, :].reshape(-1, 264))
 
-        all_notes = np.concatenate(note_chunks, axis=0)
-        all_onsets = np.concatenate(onset_chunks, axis=0)
+        all_a = np.concatenate(a_chunks, axis=0)
+        all_b = np.concatenate(b_chunks, axis=0)
         all_contours = np.concatenate(contour_chunks, axis=0) if contour_chunks else None
-        max_valid = min(all_notes.shape[0], int(math.ceil(audio_22k.size / fft_hop)))
+        max_valid = min(all_a.shape[0], int(math.ceil(audio_22k.size / fft_hop)))
+        all_a = all_a[:max_valid]
+        all_b = all_b[:max_valid]
+        # Decide note vs onset orientation using FULL-TRACK activation sum so silent intros never flip outputs!
+        sum_a = float(np.sum(all_a))
+        sum_b = float(np.sum(all_b))
+        swapped = sum_b > 1e-3 and sum_b > sum_a * 1.15
+        all_notes, all_onsets = (all_b, all_a) if swapped else (all_a, all_b)
         contours_slice = (
             all_contours[:max_valid]
             if (all_contours is not None and all_contours.shape[0] >= max_valid)
             else None
         )
         return decode_basic_pitch_posteriorgrams(
-            all_notes[:max_valid],
-            all_onsets[:max_valid],
+            all_notes,
+            all_onsets,
             contours_slice,
             fft_hop / 22050.0,
             min_midi,
@@ -939,7 +945,7 @@ def _finalize_drum_hits(raw_hits: List[Dict[str, Any]], track_dur: float) -> Lis
         if sum(1 for o in kept if abs(o["time"] - h["time"]) <= 0.030) < 3:
             kept.append(h)
 
-    max_hits = max(12, int(math.ceil(max(1.0, track_dur) * 5.8)))
+    max_hits = max(12, int(math.ceil(max(1.0, track_dur) * 8.5)))
     if len(kept) > max_hits:
         core = [h for h in kept if h["core"]]
         sec = sorted([h for h in kept if not h["core"]], key=lambda x: -x["prio"])
@@ -978,12 +984,12 @@ def _finalize_drum_hits(raw_hits: List[Dict[str, Any]], track_dur: float) -> Lis
 def extract_drums_from_sub_stems(sub_stems: Dict[str, np.ndarray], sr: int = 44100) -> List[Dict[str, Any]]:
     """High-precision per-piece onset detector when DrumSep has isolated individual drum kit stems."""
     piece_cfg = {
-        "kick": (36, 0.18, 0.145, 1.95, True, 1.38),
-        "snare": (38, 0.16, 0.155, 2.00, True, 1.30),
-        "hihat": (42, 0.10, 0.120, 2.15, False, 0.90),
-        "tom_low": (43, 0.20, 0.210, 2.15, False, 0.92),
-        "ride": (51, 0.22, 0.240, 2.40, False, 0.80),
-        "crash": (49, 0.34, 0.750, 2.45, False, 1.02),
+        "kick": (36, 0.18, 0.095, 1.95, True, 1.38),
+        "snare": (38, 0.16, 0.105, 2.00, True, 1.30),
+        "hihat": (42, 0.10, 0.095, 2.15, False, 0.90),
+        "tom_low": (43, 0.20, 0.190, 2.15, False, 0.92),
+        "ride": (51, 0.22, 0.220, 2.40, False, 0.80),
+        "crash": (49, 0.34, 0.700, 2.45, False, 1.02),
     }
     fft_size, hop = 2048, 512
     frame_sec = hop / float(sr)
@@ -1088,7 +1094,7 @@ def extract_drum_events_sfm(drums_mono: np.ndarray, sr: int = 44100) -> List[Dic
 
     min_abs = [4.5, 6.5, 8.0, 6.5, 5.6, 8.2, 20.0]
     p95_ratios = [0.30, 0.38, 0.42, 0.38, 0.35, 0.45, 0.64]
-    cooldowns = [0.150, 0.220, 0.165, 0.220, 0.130, 0.250, 0.850]
+    cooldowns = [0.095, 0.190, 0.105, 0.190, 0.095, 0.220, 0.700]
     std_mult = [2.05, 2.35, 2.40, 2.35, 2.30, 2.55, 2.65]
 
     p95_flux = np.ones(7, dtype=np.float32)
@@ -1488,7 +1494,7 @@ def run_stage2_transcription(
 
     try:
         if piano_raw is None:
-            piano_raw = tr_melodic(g_piano, "piano", 36, 96, 0.40, 0.27, 8, piano_strict=True)
+            piano_raw = tr_melodic(g_piano, "piano", 24, 103, 0.40, 0.27, 8, piano_strict=True)
 
         on_progress(0.62, "阶段 2B/4 · 正在转录电吉他（含 HPSS 回流谐波）与贝斯...")
         g_on, g_fr = (0.37, 0.26) if g_guitar["rel_db"] >= -13.0 else (0.49, 0.34)
@@ -1497,7 +1503,7 @@ def run_stage2_transcription(
 
         on_progress(0.70, "阶段 2B/4 · 正在转录人声与合成器/弦乐铺底...")
         vocals_raw = tr_melodic(g_vocals, "vocals", 48, 88, 0.52, 0.36, 2)
-        other_raw = tr_melodic(g_other, "other", 45, 96, 0.42, 0.30, 6)
+        other_raw = tr_melodic(g_other, "other", 33, 96, 0.42, 0.30, 6)
     finally:
         if ymt3 is not None:
             ymt3.close()

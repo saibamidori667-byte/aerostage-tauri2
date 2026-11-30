@@ -72,11 +72,11 @@ where
     // Active-window 1-second P95 RMS gate (-26 dB instruments / -22.5 dB vocals)
     // + borderline threshold boost + per-stem dynamic frame silence gate (-42 dB for piano)
     let g_piano = transcriber::prepare_gated_stem_ex(&stems.piano, mix_rms, -26.0, -42.0, true);
-    let g_guitar = transcriber::prepare_gated_stem_ex(&stems.guitar, mix_rms, -26.0, -35.0, true);
-    let g_bass = transcriber::prepare_gated_stem_ex(&stems.bass, mix_rms, -26.0, -35.0, true);
-    let g_vocals = transcriber::prepare_gated_stem_ex(&stems.vocals, mix_rms, -22.5, -35.0, false);
-    let g_other = transcriber::prepare_gated_stem_ex(&stems.other, mix_rms, -26.0, -35.0, true);
-    let g_drums = transcriber::prepare_gated_stem_ex(&stems.drums, mix_rms, -26.0, -35.0, true);
+    let g_guitar = transcriber::prepare_gated_stem_ex(&stems.guitar, mix_rms, -26.0, -40.0, true);
+    let g_bass = transcriber::prepare_gated_stem_ex(&stems.bass, mix_rms, -26.0, -40.0, true);
+    let g_vocals = transcriber::prepare_gated_stem_ex(&stems.vocals, mix_rms, -22.5, -40.0, false);
+    let g_other = transcriber::prepare_gated_stem_ex(&stems.other, mix_rms, -26.0, -40.0, true);
+    let g_drums = transcriber::prepare_gated_stem_ex(&stems.drums, mix_rms, -26.0, -40.0, true);
 
     let stem_rel_dbs = [
         ("drums", g_drums.rel_db, g_drums.is_silent),
@@ -147,12 +147,12 @@ where
     } else {
         (0.49, 0.34)
     };
-    // Piano uses strict onset splitting (`piano_strict = true`) & higher polyphony for rapid strikes (e.g. Rush E)
+    // Piano uses strict onset splitting (`piano_strict = true`) & full C1..G7 range for rapid strikes (e.g. Rush E)
     let mut piano = transcribe_one(
         &mut bp_session,
         &g_piano,
-        36,
-        96,
+        24,
+        103,
         0.40,
         0.27,
         8,
@@ -201,7 +201,7 @@ where
     let other_raw = transcribe_one(
         &mut bp_session,
         &g_other,
-        45,
+        33,
         96,
         0.42,
         0.30,
@@ -216,15 +216,15 @@ where
     // - Guitar: tight <= 30ms legato merge so strums & fast riffs stay crisp.
     // - Bass / Vocals / Strings / Synth: smooth legato merge enabled (100–130ms).
     piano = transcriber::enforce_piano_rearticulation_gap(piano, 0.014, 0.035);
-    guitar = transcriber::merge_legato_notes(guitar, 0.030);
+    guitar = transcriber::merge_legato_notes_ex(guitar, 0.030, 0.068);
     let mut bass = transcriber::merge_legato_notes(
         transcriber::suppress_bass_overtone_ghosts(bass_raw),
         0.130,
     );
     let mut vocals = transcriber::merge_legato_notes(vocals_raw, 0.130);
 
-    // Faithful 6-stem routing for `other` -> synth (<450ms) & strings (>=450ms); brass/woodwind empty!
-    let mut other_split = transcriber::route_other_stem_notes(other_raw);
+    // Faithful 6-stem routing for `other` -> smooth sustained `strings` vs plucky/gliding `synth`
+    let mut other_split = transcriber::route_other_stem_notes_with_stem(other_raw, &g_other.audio);
 
     // Extract RipX harmonic partials first so strong continuous pitch sweeps / sirens (other -> synth)
     // and uncovered sliding/bending fundamentals (bass/guitar/vocals/piano) can be rescued cleanly!
@@ -234,7 +234,7 @@ where
     transcriber::rescue_uncovered_strong_partials(&mut bass, &ripx_partials, "bass", 28, 56, 0.62, 0.22, 80);
     transcriber::rescue_uncovered_strong_partials(&mut guitar, &ripx_partials, "guitar", 36, 84, 0.64, 0.20, 80);
     transcriber::rescue_uncovered_strong_partials(&mut vocals, &ripx_partials, "vocals", 48, 86, 0.64, 0.22, 60);
-    transcriber::rescue_uncovered_strong_partials(&mut piano, &ripx_partials, "piano", 36, 94, 0.66, 0.22, 60);
+    transcriber::rescue_uncovered_strong_partials(&mut piano, &ripx_partials, "piano", 24, 103, 0.66, 0.22, 60);
 
     // Cross-Track Same-Pitch Deduplication (50ms window across piano/guitar/synth/strings)
     emit_p(0.95, "正在执行钢琴回弹切分、跨轨去重与重拍鼓点动态映射...");
