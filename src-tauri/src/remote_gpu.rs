@@ -1,0 +1,658 @@
+//! Native Rust Tokio HTTP/1.1 pipeline for the RTX 4060 Remote GPU Server.
+//!
+//! Runs completely inside Rust background threads (outside the Android WebView JS runtime),
+//! so locking the phone screen or switching to another App NEVER freezes upload, polling,
+//! or stem downloads! Uses pure `tokio::net::TcpStream` with zero OpenSSL/C-TLS dependencies
+//! to keep Android NDK cross-compilation and offline builds 100% clean.
+
+use crate::audio_decode::{detect_drm_encrypted_file, resolve_clean_display_title};
+use crate::cache::{
+    compute_fast_file_hash, load_cached_result, save_cached_result, song_cache_dir,
+    write_bytes_atomic, AnalysisResult, DrumEvent, DrumSubStemPaths, NoteEvent, RipxPartial,
+    StemPaths, CACHE_SCHEMA_VERSION,
+};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+#[derive(Debug, Clone)]
+pub struct ParsedHttpUrl {
+    pub host: String,
+    pub port: u16,
+    pub base_path: String,
+}
+
+/// Parses an `http://host[:port][/prefix]` URL. Returns Err for non-`http://` schemes.
+pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed
+        .strip_prefix("http://")
+        .ok_or_else(|| anyhow!("原生加速传输仅支持 http:// 局域网地址"))?;
+    let (authority, base_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/').to_string()),
+        None => (rest, String::new()),
+    };
+    if authority.is_empty() {
+        bail!("远程 4060 地址缺少主机名");
+    }
+    let (host, port) = if authority.starts_with('[') {
+        // IPv6 literal `[::1]:8765`
+        let end_bracket = authority
+            .find(']')
+            .ok_or_else(|| anyhow!("无效的 IPv6 地址格式"))?;
+        let h = authority[1..end_bracket].to_string();
+        let after = &authority[end_bracket + 1..];
+        let p = if let Some(ps) = after.strip_prefix(':') {
+            ps.parse::<u16>().context("无效的端口号")?
+        } else {
+            80
+        };
+        (h, p)
+    } else if let Some(colon) = authority.rfind(':') {
+        let h = authority[..colon].to_string();
+        let p = authority[colon + 1..].parse::<u16>().context("无效的端口号")?;
+        (h, p)
+    } else {
+        (authority.to_string(), 80)
+    };
+    if host.is_empty() {
+        bail!("远程 4060 地址主机名为空");
+    }
+    Ok(ParsedHttpUrl {
+        host,
+        port,
+        base_path,
+    })
+}
+
+pub struct HttpResponse {
+    pub status: u16,
+    #[allow(dead_code)]
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < raw.len() {
+        let Some(rel_crlf) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&raw[pos..pos + rel_crlf])
+            .context("chunked 编码长度头非 UTF-8")?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let chunk_len = usize::from_str_radix(size_line, 16)
+            .with_context(|| format!("无效的 chunked 长度: {size_line}"))?;
+        pos += rel_crlf + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        if pos + chunk_len > raw.len() {
+            bail!("HTTP chunked 响应体被意外截断");
+        }
+        out.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+        if pos + 2 <= raw.len() && &raw[pos..pos + 2] == b"\r\n" {
+            pos += 2;
+        }
+    }
+    Ok(out)
+}
+
+/// Performs a single HTTP/1.1 request over `tokio::net::TcpStream` with connect & I/O timeouts.
+pub async fn http_request(
+    parsed: &ParsedHttpUrl,
+    method: &str,
+    rel_path: &str,
+    extra_headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    io_timeout: Duration,
+) -> Result<HttpResponse> {
+    let addr = if parsed.host.contains(':') {
+        format!("[{}]:{}", parsed.host, parsed.port)
+    } else {
+        format!("{}:{}", parsed.host, parsed.port)
+    };
+    let host_header = if parsed.port == 80 {
+        parsed.host.clone()
+    } else {
+        addr.clone()
+    };
+
+    let full_path = format!("{}{}", parsed.base_path, rel_path);
+
+    let fut = async {
+        let mut stream = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(&addr))
+            .await
+            .map_err(|_| anyhow!("连接 4060 服务超时（{addr}）"))?
+            .with_context(|| format!("无法连接到 4060 服务（{addr}），请确认服务端已启动且局域网防火墙已放行"))?;
+
+        let mut head = format!(
+            "{method} {full_path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: */*\r\n"
+        );
+        for (k, v) in extra_headers {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if let Some(b) = body {
+            head.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        head.push_str("\r\n");
+
+        stream.write_all(head.as_bytes()).await?;
+        if let Some(b) = body {
+            // Write large uploads in 256 KB slices so Tokio yields cleanly on mobile
+            for chunk in b.chunks(256 * 1024) {
+                stream.write_all(chunk).await?;
+            }
+        }
+        stream.flush().await?;
+
+        let mut raw = Vec::with_capacity(8192);
+        let mut tmp = [0u8; 32768];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: Option<usize> = None;
+
+        loop {
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(hend) = find_header_end(&raw) {
+                    header_end = Some(hend);
+                    let hdr_str = String::from_utf8_lossy(&raw[..hend]);
+                    for line in hdr_str.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().ok();
+                            }
+                        }
+                    }
+                }
+            }
+            if let (Some(hend), Some(clen)) = (header_end, content_len) {
+                if raw.len() >= hend + 4 + clen {
+                    break;
+                }
+            }
+        }
+
+        let hend = header_end.ok_or_else(|| anyhow!("远程 4060 返回无效的 HTTP 响应头"))?;
+        let hdr_text = std::str::from_utf8(&raw[..hend]).context("HTTP 响应头不是有效 UTF-8")?;
+        let mut lines = hdr_text.lines();
+        let status_line = lines.next().ok_or_else(|| anyhow!("HTTP 响应缺少状态行"))?;
+        let status = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| anyhow!("无法解析 HTTP 状态码: {status_line}"))?;
+
+        let mut headers = HashMap::new();
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+
+        let body_slice = &raw[hend + 4..];
+        let is_chunked = headers
+            .get("transfer-encoding")
+            .map(|v| v.to_ascii_lowercase().contains("chunked"))
+            .unwrap_or(false);
+
+        let body = if is_chunked {
+            decode_chunked_body(body_slice)?
+        } else if let Some(clen) = content_len {
+            let avail = body_slice.len().min(clen);
+            body_slice[..avail].to_vec()
+        } else {
+            body_slice.to_vec()
+        };
+
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    };
+
+    tokio::time::timeout(io_timeout, fut)
+        .await
+        .map_err(|_| anyhow!("4060 网络请求超时（>{}s）", io_timeout.as_secs()))?
+}
+
+fn build_multipart_upload(
+    boundary: &str,
+    filename: &str,
+    file_bytes: &[u8],
+    title: &str,
+    stem_format: &str,
+) -> Vec<u8> {
+    let safe_fname: String = filename
+        .chars()
+        .map(|c| if c == '"' || c == '\r' || c == '\n' { '_' } else { c })
+        .collect();
+    let mut out = Vec::with_capacity(file_bytes.len() + 1024);
+
+    // field: title
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n{title}\r\n"
+        )
+        .as_bytes(),
+    );
+    // field: stem_format
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"stem_format\"\r\n\r\n{stem_format}\r\n"
+        )
+        .as_bytes(),
+    );
+    // field: file
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    out.extend_from_slice(file_bytes);
+    out.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct SubmitResponse {
+    job_id: String,
+    #[serde(default)]
+    stem_format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RemoteJobResult {
+    #[serde(default)]
+    title: Option<String>,
+    duration: f32,
+    bpm: f32,
+    #[serde(default)]
+    beat_offset: f32,
+    mode: String,
+    accelerator: String,
+    stems: HashMap<String, String>,
+    #[serde(default)]
+    drum_stems: Option<HashMap<String, String>>,
+    #[serde(default)]
+    ripx_partials: Vec<RipxPartial>,
+    #[serde(default)]
+    piano: Vec<NoteEvent>,
+    #[serde(default)]
+    guitar: Vec<NoteEvent>,
+    #[serde(default)]
+    bass: Vec<NoteEvent>,
+    #[serde(default)]
+    vocals: Vec<NoteEvent>,
+    #[serde(default)]
+    strings: Vec<NoteEvent>,
+    #[serde(default)]
+    brass: Vec<NoteEvent>,
+    #[serde(default)]
+    woodwind: Vec<NoteEvent>,
+    #[serde(default)]
+    synth: Vec<NoteEvent>,
+    #[serde(default)]
+    drums: Vec<DrumEvent>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JobPollResponse {
+    status: String,
+    #[serde(default)]
+    progress: f32,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    stem_format: Option<String>,
+    #[serde(default)]
+    result: Option<RemoteJobResult>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+fn auth_headers(token: &str) -> Vec<(&'static str, String)> {
+    let t = token.trim();
+    if t.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            ("Authorization", format!("Bearer {t}")),
+            ("X-API-Token", t.to_string()),
+        ]
+    }
+}
+
+/// Runs the entire 4060 GPU pipeline inside Rust Tokio (upload -> poll -> download stems -> atomic AppCache commit).
+/// Completely immune to Android WebView JS timer/fetch freezing when the screen locks or App goes to background!
+pub async fn run_remote_gpu_pipeline<F>(
+    cache_root: &Path,
+    file_path: &Path,
+    base_url: &str,
+    token: &str,
+    stem_format: &str,
+    provided_title: Option<&str>,
+    mut emit_progress: F,
+) -> Result<AnalysisResult>
+where
+    F: FnMut(f32, &str),
+{
+    if let Some(drm_label) = detect_drm_encrypted_file(file_path) {
+        bail!(
+            "该文件为平台加密格式（{drm_label}），请导入未加密的标准音视频（如 MP3 / FLAC / WAV / M4A / MP4）。"
+        );
+    }
+
+    let parsed = parse_http_url(base_url)?;
+    let fmt = if stem_format.eq_ignore_ascii_case("ogg") {
+        "ogg"
+    } else {
+        "mp3"
+    };
+
+    emit_progress(0.02, "正在校验文件指纹与离线缓存...");
+    let path_for_hash = file_path.to_path_buf();
+    let provided_owned = provided_title.map(|s| s.to_string());
+    let (song_hash, clean_title) = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
+        let base_hash = compute_fast_file_hash(&path_for_hash)?;
+        let hash = format!("{base_hash}_gpu");
+        let title = resolve_clean_display_title(&path_for_hash, provided_owned.as_deref());
+        Ok((hash, title))
+    })
+    .await
+    .map_err(|e| anyhow!("{e}"))??;
+
+    if let Some(cached) = load_cached_result(cache_root, &song_hash) {
+        emit_progress(1.0, "命中 RTX 4060 离线缓存，0 秒直接开播！");
+        return Ok(cached);
+    }
+
+    emit_progress(0.05, "正在读取本地音视频并上传至 4060（Rust 后台线程保活）...");
+    let file_path_owned = file_path.to_path_buf();
+    let file_bytes = tokio::task::spawn_blocking(move || std::fs::read(&file_path_owned))
+        .await
+        .map_err(|e| anyhow!("{e}"))?
+        .context("读取本地音视频失败")?;
+
+    let ext = file_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mp3");
+    let upload_name = format!("{clean_title}.{ext}");
+    let boundary = format!(
+        "AeroStageBoundary{:016x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(1)
+    );
+    let multipart_body = build_multipart_upload(&boundary, &upload_name, &file_bytes, &clean_title, fmt);
+    drop(file_bytes);
+
+    let mut headers = auth_headers(token);
+    headers.push((
+        "Content-Type",
+        format!("multipart/form-data; boundary={boundary}"),
+    ));
+
+    let submit_resp = http_request(
+        &parsed,
+        "POST",
+        "/api/analyze",
+        &headers,
+        Some(&multipart_body),
+        Duration::from_secs(300),
+    )
+    .await?;
+    drop(multipart_body);
+
+    if submit_resp.status < 200 || submit_resp.status >= 300 {
+        let detail = String::from_utf8_lossy(&submit_resp.body);
+        bail!("4060 上传失败 (HTTP {}): {}", submit_resp.status, detail.trim());
+    }
+    let submitted: SubmitResponse =
+        serde_json::from_slice(&submit_resp.body).context("解析 4060 任务提交响应失败")?;
+    let job_id = submitted.job_id;
+    let mut final_fmt = submitted.stem_format.unwrap_or_else(|| fmt.to_string());
+
+    emit_progress(0.09, "上传完成，4060 GPU 正在后台执行四阶段高精分离与扒谱...");
+
+    let poll_headers = auth_headers(token);
+    let mut consecutive_errors = 0u32;
+    let remote_res: RemoteJobResult = loop {
+        tokio::time::sleep(Duration::from_millis(850)).await;
+        match http_request(
+            &parsed,
+            "GET",
+            &format!("/api/jobs/{job_id}"),
+            &poll_headers,
+            None,
+            Duration::from_secs(20),
+        )
+        .await
+        {
+            Ok(resp) => {
+                if resp.status == 404 {
+                    bail!("4060 服务端任务已过期或不存在");
+                }
+                if resp.status < 200 || resp.status >= 300 {
+                    consecutive_errors += 1;
+                    if consecutive_errors >= 6 {
+                        let detail = String::from_utf8_lossy(&resp.body);
+                        bail!("轮询 4060 进度失败 (HTTP {}): {}", resp.status, detail.trim());
+                    }
+                    continue;
+                }
+                consecutive_errors = 0;
+                let state: JobPollResponse =
+                    serde_json::from_slice(&resp.body).context("解析 4060 任务进度 JSON 失败")?;
+                if let Some(f) = state.stem_format {
+                    final_fmt = f;
+                }
+                let mapped_p = 0.08 + state.progress.clamp(0.0, 1.0) * 0.72;
+                let msg = if state.message.is_empty() {
+                    "4060 GPU 正在分离与高精扒谱..."
+                } else {
+                    state.message.as_str()
+                };
+                emit_progress(mapped_p, msg);
+
+                match state.status.as_str() {
+                    "completed" => {
+                        break state
+                            .result
+                            .ok_or_else(|| anyhow!("4060 任务完成但未返回乐谱数据"))?;
+                    }
+                    "failed" => {
+                        bail!(
+                            "{}",
+                            state
+                                .error
+                                .or_else(|| if state.message.is_empty() { None } else { Some(state.message) })
+                                .unwrap_or_else(|| "4060 服务端解析失败".to_string())
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            Err(err) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= 8 {
+                    return Err(err.context("4060 进度轮询连续中断"));
+                }
+                emit_progress(0.50, &format!("网络波动，正在自动重连 4060（第 {consecutive_errors} 次）..."));
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+            }
+        }
+    };
+
+    let stem_ext = if final_fmt.eq_ignore_ascii_case("ogg") {
+        "ogg"
+    } else {
+        "mp3"
+    };
+    let song_dir = song_cache_dir(cache_root, &song_hash);
+
+    // Download 6 main stems sequentially directly to disk via atomic rename (OOM-safe on Android!)
+    let main_stems = ["drums", "bass", "guitar", "piano", "vocals", "other"];
+    let mut local_paths: HashMap<String, String> = HashMap::new();
+    for (idx, &stem_name) in main_stems.iter().enumerate() {
+        let pct = 0.81 + 0.14 * ((idx as f32 + 0.5) / main_stems.len() as f32);
+        emit_progress(
+            pct,
+            &format!("正在回传并原子写入第 {}/6 条原声分轨 ({stem_name})...", idx + 1),
+        );
+        let rel = remote_res
+            .stems
+            .get(stem_name)
+            .cloned()
+            .unwrap_or_else(|| format!("/api/files/{job_id}/{stem_name}"));
+        let resp = http_request(&parsed, "GET", &rel, &poll_headers, None, Duration::from_secs(120))
+            .await
+            .with_context(|| format!("下载分轨 {stem_name} 失败"))?;
+        if resp.status < 200 || resp.status >= 300 || resp.body.is_empty() {
+            bail!("下载远程分轨 {stem_name} 失败 (HTTP {}, {} bytes)", resp.status, resp.body.len());
+        }
+        let dest = song_dir.join(format!("{stem_name}.{stem_ext}"));
+        let dest_clone = dest.clone();
+        let bytes = resp.body;
+        tokio::task::spawn_blocking(move || write_bytes_atomic(&dest_clone, &bytes))
+            .await
+            .map_err(|e| anyhow!("{e}"))??;
+        local_paths.insert(stem_name.to_string(), dest.to_string_lossy().to_string());
+    }
+
+    // Download optional DrumSep sub-stems (kick / snare / hihat / drums_other) directly to disk
+    let mut local_drum_stems: Option<DrumSubStemPaths> = None;
+    if let Some(remote_drums) = remote_res.drum_stems.as_ref() {
+        let kit_names = ["kick", "snare", "hihat", "drums_other"];
+        let mut kit_paths: HashMap<String, String> = HashMap::new();
+        for (idx, &k_name) in kit_names.iter().enumerate() {
+            let Some(rel) = remote_drums.get(k_name) else {
+                continue;
+            };
+            let pct = 0.95 + 0.03 * ((idx as f32 + 1.0) / kit_names.len() as f32);
+            emit_progress(pct, &format!("正在保存 DrumSep 鼓件子轨 ({k_name})..."));
+            if let Ok(resp) =
+                http_request(&parsed, "GET", rel, &poll_headers, None, Duration::from_secs(90)).await
+            {
+                if resp.status >= 200 && resp.status < 300 && !resp.body.is_empty() {
+                    let dest = song_dir.join(format!("{k_name}.{stem_ext}"));
+                    let dest_clone = dest.clone();
+                    let bytes = resp.body;
+                    if tokio::task::spawn_blocking(move || write_bytes_atomic(&dest_clone, &bytes))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .is_some()
+                    {
+                        kit_paths.insert(k_name.to_string(), dest.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        if !kit_paths.is_empty() {
+            local_drum_stems = Some(DrumSubStemPaths {
+                kick: kit_paths.remove("kick").unwrap_or_default(),
+                snare: kit_paths.remove("snare").unwrap_or_default(),
+                hihat: kit_paths.remove("hihat").unwrap_or_default(),
+                drums_other: kit_paths.remove("drums_other").unwrap_or_default(),
+            });
+        }
+    }
+
+    emit_progress(0.99, "正在原子提交乐谱与离线缓存索引...");
+    let final_title = if !clean_title.is_empty() {
+        clean_title
+    } else {
+        remote_res.title.unwrap_or_else(|| "远程曲目".to_string())
+    };
+    let result = AnalysisResult {
+        schema_version: CACHE_SCHEMA_VERSION,
+        song_hash,
+        title: final_title,
+        duration: remote_res.duration,
+        bpm: remote_res.bpm,
+        beat_offset: remote_res.beat_offset,
+        mode: remote_res.mode,
+        accelerator: format!("4060 GPU · {}", remote_res.accelerator),
+        stems: StemPaths {
+            drums: local_paths.remove("drums").unwrap_or_default(),
+            bass: local_paths.remove("bass").unwrap_or_default(),
+            guitar: local_paths.remove("guitar").unwrap_or_default(),
+            piano: local_paths.remove("piano").unwrap_or_default(),
+            vocals: local_paths.remove("vocals").unwrap_or_default(),
+            other: local_paths.remove("other").unwrap_or_default(),
+        },
+        drum_stems: local_drum_stems,
+        ripx_partials: remote_res.ripx_partials,
+        piano: remote_res.piano,
+        guitar: remote_res.guitar,
+        bass: remote_res.bass,
+        vocals: remote_res.vocals,
+        strings: remote_res.strings,
+        brass: remote_res.brass,
+        woodwind: remote_res.woodwind,
+        synth: remote_res.synth,
+        drums: remote_res.drums,
+    };
+
+    if !result.stems.all_exist() {
+        bail!("远程分轨写入不完整，无法提交离线缓存");
+    }
+
+    let cache_root_owned: PathBuf = cache_root.to_path_buf();
+    let res_clone = result.clone();
+    tokio::task::spawn_blocking(move || save_cached_result(&cache_root_owned, &res_clone))
+        .await
+        .map_err(|e| anyhow!("{e}"))??;
+
+    emit_progress(1.0, "4060 高精分轨已原子缓存至本机，离线也可 0 秒直开！");
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_lan_and_ipv6_http_urls() {
+        let u1 = parse_http_url("http://192.168.1.100:8765/").unwrap();
+        assert_eq!(u1.host, "192.168.1.100");
+        assert_eq!(u1.port, 8765);
+        assert_eq!(u1.base_path, "");
+
+        let u2 = parse_http_url("http://[::1]:9000/gpu").unwrap();
+        assert_eq!(u2.host, "::1");
+        assert_eq!(u2.port, 9000);
+        assert_eq!(u2.base_path, "/gpu");
+
+        assert!(parse_http_url("https://example.com").is_err());
+    }
+
+    #[test]
+    fn decodes_http_chunked_transfer_encoding() {
+        let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        let decoded = decode_chunked_body(raw).unwrap();
+        assert_eq!(decoded, b"hello world");
+    }
+}

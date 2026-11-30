@@ -10,12 +10,37 @@ import {
   drumTypeToMidi
 } from './instruments.js';
 
+function inferInstFromTrackName(name) {
+  if (!name) return null;
+  const s = name.toLowerCase();
+  if (/drum|perc|kit|kick|snare|hat|cymbal/.test(s)) return 'drums';
+  if (/bass/.test(s)) return 'bass';
+  if (/guitar|gtr|overdrive|distort|acoustic|electric/.test(s)) return 'guitar';
+  if (/vocal|voice|sing|choir|vox|lyric|melody/.test(s)) return 'vocals';
+  if (/string|violin|viola|cello|orch|ensemble|harp|pad/.test(s)) return 'strings';
+  if (/brass|trumpet|horn|sax|tromb|tuba/.test(s)) return 'brass';
+  if (/flute|woodwind|clarinet|oboe|piccolo|recorder|bassoon/.test(s)) return 'woodwind';
+  if (/synth|lead|arp|saw|square|pluck|edm|poly/.test(s)) return 'synth';
+  if (/piano|keys|keyb|organ|epiano|grand|rhodes/.test(s)) return 'piano';
+  return null;
+}
+
 /**
- * Parses Standard MIDI Files (.mid / .midi / .kar) with full 128-program GM routing
- * across all 9 AeroStage instruments + 7-piece drum kit + BPM extraction.
+ * Parses Standard MIDI Files (.mid / .midi / .kar / RIFF-MIDI) with full 128-program GM routing
+ * + MIDI Track Name heuristic fallback across all 9 AeroStage instruments + 7-piece drum kit + BPM extraction.
  */
 export function parseMidiFile(arrayBuffer) {
-  const view = new DataView(arrayBuffer);
+  const bytes = new Uint8Array(arrayBuffer);
+  // Support RIFF-wrapped MIDI (RIFF....RMID) by scanning for `MThd` in the first 64 bytes
+  let headerOffset = 0;
+  const maxScan = Math.min(bytes.length - 4, 64);
+  for (let i = 0; i <= maxScan; i++) {
+    if (bytes[i] === 0x4d && bytes[i + 1] === 0x54 && bytes[i + 2] === 0x68 && bytes[i + 3] === 0x64) {
+      headerOffset = i;
+      break;
+    }
+  }
+  const view = new DataView(arrayBuffer, headerOffset);
   let pos = 0;
   const readStr = (n) => {
     let s = '';
@@ -46,6 +71,7 @@ export function parseMidiFile(arrayBuffer) {
 
   const tempoEvents = [{ tick: 0, usPerBeat: 500000 }];
   const rawEvents = [];
+  const textDec = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8') : null;
 
   for (let t = 0; t < numTracks && pos + 8 <= view.byteLength; t++) {
     const chunkType = readStr(4);
@@ -55,6 +81,8 @@ export function parseMidiFile(arrayBuffer) {
     let tick = 0;
     let runningStatus = 0;
     const trackPrograms = {};
+    const trackHasProg = {};
+    let trackNameHint = null;
 
     while (pos < trackEnd) {
       tick += readVLQ();
@@ -74,6 +102,13 @@ export function parseMidiFile(arrayBuffer) {
         if (metaType === 0x51 && len === 3 && pos + 3 <= trackEnd) {
           const us = (view.getUint8(pos) << 16) | (view.getUint8(pos + 1) << 8) | view.getUint8(pos + 2);
           if (us > 0) tempoEvents.push({ tick, usPerBeat: us });
+        } else if ((metaType === 0x03 || metaType === 0x04) && len > 0 && pos + len <= trackEnd) {
+          try {
+            const slice = bytes.subarray(headerOffset + pos, headerOffset + pos + len);
+            const txt = textDec ? textDec.decode(slice) : String.fromCharCode(...slice);
+            const inferred = inferInstFromTrackName(txt);
+            if (inferred && !trackNameHint) trackNameHint = inferred;
+          } catch (_) {}
         }
         pos = Math.min(trackEnd, pos + len);
       } else if (status === 0xf0 || status === 0xf7) {
@@ -85,15 +120,36 @@ export function parseMidiFile(arrayBuffer) {
         if (type === 0xc0 || type === 0xd0) {
           if (pos >= trackEnd) break;
           const d1 = view.getUint8(pos++);
-          if (type === 0xc0) trackPrograms[ch] = d1;
+          if (type === 0xc0) {
+            trackPrograms[ch] = d1;
+            trackHasProg[ch] = true;
+          }
         } else {
           if (pos + 1 >= trackEnd) break;
           const d1 = view.getUint8(pos++);
           const d2 = view.getUint8(pos++);
           if (type === 0x90 && d2 > 0) {
-            rawEvents.push({ tick, on: true, ch, prog: trackPrograms[ch] || 0, midi: d1, vel: d2 / 127 });
+            rawEvents.push({
+              tick,
+              on: true,
+              ch,
+              trk: t,
+              prog: trackHasProg[ch] ? trackPrograms[ch] : -1,
+              nameHint: trackNameHint,
+              midi: d1,
+              vel: d2 / 127
+            });
           } else if (type === 0x80 || (type === 0x90 && d2 === 0)) {
-            rawEvents.push({ tick, on: false, ch, prog: trackPrograms[ch] || 0, midi: d1, vel: 0 });
+            rawEvents.push({
+              tick,
+              on: false,
+              ch,
+              trk: t,
+              prog: trackHasProg[ch] ? trackPrograms[ch] : -1,
+              nameHint: trackNameHint,
+              midi: d1,
+              vel: 0
+            });
           }
         }
       }
@@ -126,28 +182,32 @@ export function parseMidiFile(arrayBuffer) {
   let maxTime = 5;
 
   const pushRoutedNote = (st, endSec) => {
-    const dur = Math.max(0.08, Math.min(6.0, endSec - st.time));
+    const dur = Math.max(0.04, Math.min(6.0, endSec - st.time));
     const m = Math.max(28, Math.min(96, st.midi));
     const p = st.prog;
 
-    if (p >= 32 && p <= 39) {
+    let target = null;
+    if (p >= 32 && p <= 39) target = 'bass';
+    else if (p >= 24 && p <= 31) target = 'guitar';
+    else if (p >= 52 && p <= 55) target = 'vocals';
+    else if (p >= 40 && p <= 51) target = 'strings';
+    else if (p >= 56 && p <= 71) target = 'brass';
+    else if (p >= 72 && p <= 79) target = 'woodwind';
+    else if (p >= 80 && p <= 111) target = 'synth';
+    else if (p >= 0 && p <= 23) target = (st.nameHint && st.nameHint !== 'drums') ? st.nameHint : 'piano';
+    else if (st.nameHint && st.nameHint !== 'drums') target = st.nameHint;
+    else target = 'piano';
+
+    if (target === 'bass') {
       const bp = assignFret(m, BASS_OPEN_STRINGS);
       notes.bass.push({ midi: m, string: bp.string, fret: bp.fret, time: st.time, duration: dur, velocity: st.vel, played: false });
-    } else if (p >= 24 && p <= 31) {
+    } else if (target === 'guitar') {
       const gp = assignFret(m, GUITAR_OPEN_STRINGS);
       notes.guitar.push({ midi: m, string: gp.string, fret: gp.fret, time: st.time, duration: dur, velocity: st.vel, played: false });
-    } else if (p >= 52 && p <= 55) {
-      notes.vocals.push({ midi: m, time: st.time, duration: dur, velocity: st.vel, played: false });
-    } else if (p >= 40 && p <= 51) {
-      notes.strings.push({ midi: m, time: st.time, duration: dur, velocity: st.vel, played: false });
-    } else if (p >= 56 && p <= 71) {
-      notes.brass.push({ midi: m, time: st.time, duration: dur, velocity: st.vel, played: false });
-    } else if (p >= 72 && p <= 79) {
-      notes.woodwind.push({ midi: m, time: st.time, duration: dur, velocity: st.vel, played: false });
-    } else if (p >= 80 && p <= 111) {
-      notes.synth.push({ midi: m, time: st.time, duration: dur, velocity: st.vel, played: false });
-    } else {
+    } else if (target === 'piano') {
       notes.piano.push({ midi: Math.max(MIDI_MIN, Math.min(MIDI_MAX, m)), time: st.time, duration: dur, velocity: st.vel, played: false });
+    } else {
+      notes[target].push({ midi: m, time: st.time, duration: dur, velocity: st.vel, played: false });
     }
 
     if (st.time + dur > maxTime) maxTime = st.time + dur;
@@ -155,7 +215,7 @@ export function parseMidiFile(arrayBuffer) {
 
   for (const ev of rawEvents) {
     const sec = 0.4 + tickToSec(ev.tick);
-    if (ev.ch === 9) {
+    if (ev.ch === 9 || ev.nameHint === 'drums') {
       if (ev.on) {
         const dtype = drumMidiToType(ev.midi);
         notes.drums.push({
@@ -171,12 +231,12 @@ export function parseMidiFile(arrayBuffer) {
       continue;
     }
 
-    const key = `${ev.ch}_${ev.midi}`;
+    const key = `${ev.trk}_${ev.ch}_${ev.midi}`;
     if (ev.on) {
       if (activeMap.has(key)) {
         pushRoutedNote(activeMap.get(key), sec);
       }
-      activeMap.set(key, { time: sec, vel: Math.max(0.25, ev.vel), prog: ev.prog, midi: ev.midi });
+      activeMap.set(key, { time: sec, vel: Math.max(0.25, ev.vel), prog: ev.prog, nameHint: ev.nameHint, midi: ev.midi });
     } else if (activeMap.has(key)) {
       const st = activeMap.get(key);
       activeMap.delete(key);
@@ -237,21 +297,45 @@ function buildTrackChunk(events) {
 
 /**
  * Exports all 9 AeroStage instrument tracks into a Standard MIDI File (SMF Type 1) Uint8Array.
+ * Aligns Beat 1 (`beatOffset`) squarely onto Bar 1 Beat 1 (Tick 0) so FL Studio / Ableton
+ * bar lines match with near-zero grid error while preserving any pickup/anacrusis notes!
  */
-export function exportSongToMidiBytes(notesByInst, bpm = 120, title = 'AeroStage 3D Export') {
+export function exportSongToMidiBytes(notesByInst, bpm = 120, title = 'AeroStage 3D Export', beatOffset = 0) {
   const ppq = 480;
   const safeBpm = Math.max(40, Math.min(240, Number(bpm) || 120));
+  const beatSec = 60 / safeBpm;
   const usPerBeat = Math.round(60000000 / safeBpm);
   const secToTick = (sec) => Math.max(0, Math.round((sec * safeBpm / 60) * ppq));
   const encoder = new TextEncoder();
 
+  // Compute Beat-1 phase alignment shift so exported MIDI lands cleanly on DAW measure lines
+  const rawOff = Number(beatOffset) || 0;
+  const normOff = rawOff > 0.004 && rawOff < beatSec ? rawOff : 0;
+  let timeShift = 0;
+  if (normOff > 0) {
+    let minNoteT = Infinity;
+    for (const inst of INSTRUMENTS) {
+      const arr = notesByInst[inst.id] || [];
+      if (arr.length > 0 && Number.isFinite(arr[0].time)) {
+        minNoteT = Math.min(minNoteT, arr[0].time);
+      }
+    }
+    if (minNoteT >= normOff - 0.04) {
+      timeShift = -normOff;
+    } else {
+      // Preserve anacrusis/pickup notes while snapping all downbeats strictly to DAW bar grid
+      timeShift = beatSec - normOff;
+    }
+  }
+
   const tracks = [];
 
-  // Track 0: Tempo & Title Meta
+  // Track 0: Title + 4/4 Time Signature + Real Set Tempo Meta
   const titleBytes = Array.from(encoder.encode(title.slice(0, 64)));
   const metaEvents = [
     { tick: 0, order: 0, bytes: [0xff, 0x03, titleBytes.length, ...titleBytes] },
-    { tick: 0, order: 1, bytes: [0xff, 0x51, 0x03, (usPerBeat >> 16) & 0xff, (usPerBeat >> 8) & 0xff, usPerBeat & 0xff] }
+    { tick: 0, order: 1, bytes: [0xff, 0x58, 0x04, 0x04, 0x02, 0x18, 0x08] },
+    { tick: 0, order: 2, bytes: [0xff, 0x51, 0x03, (usPerBeat >> 16) & 0xff, (usPerBeat >> 8) & 0xff, usPerBeat & 0xff] }
   ];
   tracks.push(buildTrackChunk(metaEvents));
 
@@ -282,8 +366,9 @@ export function exportSongToMidiBytes(notesByInst, bpm = 120, title = 'AeroStage
     for (const n of arr) {
       const midi = Math.max(0, Math.min(127, Math.round(n.midi || 60)));
       const vel = Math.max(16, Math.min(127, Math.round((n.velocity ?? 0.72) * 127)));
-      const tOn = secToTick(n.time || 0);
-      const tOff = Math.max(tOn + 24, secToTick((n.time || 0) + (n.duration || 0.16)));
+      const alignedStart = Math.max(0, (n.time || 0) + timeShift);
+      const tOn = secToTick(alignedStart);
+      const tOff = Math.max(tOn + 24, secToTick(alignedStart + (n.duration || 0.16)));
       events.push({ tick: tOn, order: 2, bytes: [0x90 | ch, midi, vel] });
       events.push({ tick: tOff, order: 1, bytes: [0x80 | ch, midi, 0] });
     }

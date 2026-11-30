@@ -46,7 +46,10 @@ const state = {
   currentTime: 0,
   duration: 28,
   bpm: 124,
+  beatOffset: 0,
   title: '霓虹赛博摇滚',
+  fullModeBadge: '内置 9 轨合成',
+  shortModeBadge: '9轨合成',
   activeSongKey: 'demo:cyber_rock',
   activeSongHash: null,
   cachedSongs: [],  // persisted Tauri AppCache songs
@@ -56,6 +59,9 @@ const state = {
   loopA: null,
   loopB: null,
   ecoMode: false,
+  autoRotate: savedEngineCfg.autoRotate !== false,
+  autoPauseOnBackground: savedEngineCfg.autoPauseOnBackground !== false,
+  isAnalyzing: false,
   sourceMode: 'synth', // 'synth' | 'tauriStems' | 'audioBuffer' | 'videoStream'
   mixMode: 'stems',    // 'stems' | 'synth' | 'hybrid' (when tauriStems active)
   computeMode: savedEngineCfg.computeMode === 'remote_gpu' ? 'remote_gpu' : 'local',
@@ -68,6 +74,8 @@ const state = {
   mute: Object.fromEntries(INSTRUMENTS.map((i) => [i.id, false])),
   drumSubMute: { kick: false, snare: false, hihat: false, drums_other: false },
   hasDrumSubStems: false,
+  pendingDrumStemPaths: null,
+  drumSubStemsLoaded: false,
   ripxPartials: [],
   volumes: Object.fromEntries(INSTRUMENTS.map((i) => [i.id, 1.0])),
   solo: null,
@@ -101,9 +109,93 @@ function saveEngineConfig() {
       remoteUrl: state.remoteUrl,
       remoteToken: state.remoteToken,
       remoteStemFormat: state.remoteStemFormat,
-      localGpuProxy: state.localGpuProxy
+      localGpuProxy: state.localGpuProxy,
+      autoRotate: state.autoRotate,
+      autoPauseOnBackground: state.autoPauseOnBackground
     }));
   } catch (_) {}
+}
+
+function decodeDisplayTitle(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '本地曲目';
+  try {
+    return decodeURIComponent(s);
+  } catch (_) {
+    try {
+      return decodeURIComponent(s.replace(/%(?![0-9A-Fa-f]{2})/g, '%25'));
+    } catch (_) {
+      return s;
+    }
+  }
+}
+
+function hasMidiMagicBytes(u8) {
+  if (!u8 || u8.length < 4) return false;
+  // Standard MIDI: `MThd` (0x4D 0x54 0x68 0x64)
+  if (u8[0] === 0x4d && u8[1] === 0x54 && u8[2] === 0x68 && u8[3] === 0x64) return true;
+  // RIFF-wrapped MIDI: `RIFF....RMID`
+  if (
+    u8.length >= 12
+    && u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46
+    && u8[8] === 0x52 && u8[9] === 0x4d && u8[10] === 0x49 && u8[11] === 0x44
+  ) {
+    return true;
+  }
+  return false;
+}
+
+const DRM_EXT_RE = /\.(mflac\d*|mgg\d*|qmc\w*|ncm|kgma?|kwm|tm[0236]|vpr)$/i;
+
+function detectDrmEncryptedNameOrBytes(fileName, headU8 = null) {
+  const decodedName = decodeDisplayTitle(fileName || '');
+  if (DRM_EXT_RE.test(decodedName)) {
+    return '该文件为平台加密格式，请导入未加密的标准音视频（如 MP3 / FLAC / WAV / M4A / MP4）';
+  }
+  if (headU8 && headU8.length >= 8) {
+    // NetEase Cloud Music NCM (`CTENFDAM`)
+    if (
+      headU8[0] === 0x43 && headU8[1] === 0x54 && headU8[2] === 0x45 && headU8[3] === 0x4e
+      && headU8[4] === 0x46 && headU8[5] === 0x44 && headU8[6] === 0x41 && headU8[7] === 0x4d
+    ) {
+      return '该文件为网易云音乐 NCM 平台加密格式，请导入未加密的标准音视频';
+    }
+    // Kugou KGM / VPR
+    if (
+      (headU8[0] === 0x7c && headU8[1] === 0xd5 && headU8[2] === 0x32 && headU8[3] === 0xeb)
+      || (headU8[0] === 0x05 && headU8[1] === 0x28 && headU8[2] === 0xbc && headU8[3] === 0x96)
+    ) {
+      return '该文件为酷狗音乐平台加密格式，请导入未加密的标准音视频';
+    }
+    // Kuwo KWM (`yeelion-kuwo`)
+    if (headU8.length >= 12) {
+      const tag = String.fromCharCode(...headU8.subarray(0, 12));
+      if (tag === 'yeelion-kuwo') {
+        return '该文件为酷我音乐平台加密格式，请导入未加密的标准音视频';
+      }
+    }
+  }
+  return null;
+}
+
+function makeShortModeBadge(fullText) {
+  const s = String(fullText || '');
+  if (s.includes('RoFormer')) return '4060 · RoFormer';
+  if (s.includes('4060') && /demucs/i.test(s)) return '4060 · Demucs';
+  if (s.includes('4060')) return '4060 · GPU';
+  if (s.includes('AI 6轨')) return 'AI 6轨';
+  if (s.includes('DSP')) return 'DSP 6轨';
+  if (s.includes('MIDI')) return 'MIDI 9轨';
+  if (s.includes('SF2')) return 'SF2 渲染';
+  if (s.includes('内置')) return '9轨合成';
+  return s.slice(0, 16);
+}
+
+function renderModeBadge() {
+  if (!els.modeBadge) return;
+  const isNarrow = window.innerWidth < 640;
+  els.modeBadge.textContent = isNarrow ? state.shortModeBadge : state.fullModeBadge;
+  els.modeBadge.title = state.fullModeBadge;
 }
 
 function isTrackAudible(id) {
@@ -218,6 +310,11 @@ const els = {
   importSf2Btn: $('import-sf2-btn'),
   volumeSlidersGrid: $('volume-sliders-grid'),
   resetMixBtn: $('reset-mix-btn'),
+  autoRotateToggle: $('auto-rotate-toggle'),
+  bgAutoPauseToggle: $('bg-auto-pause-toggle'),
+  batteryOptRow: $('battery-opt-row'),
+  batteryOptDesc: $('battery-opt-desc'),
+  batteryOptBtn: $('battery-opt-btn'),
   cachedSongsList: $('cached-songs-list'),
   clearCacheBtn: $('clear-cache-btn'),
   analyzeOverlay: $('analyze-overlay'),
@@ -232,12 +329,131 @@ let toastTimer = null;
 function showToast(msg, ms = 3200) {
   els.toastBox.textContent = msg;
   els.toastBox.style.opacity = '1';
-  els.toastBox.style.transform = 'translate(-50%, 0)';
+  els.toastBox.style.transform = 'translateY(0)';
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     els.toastBox.style.opacity = '0';
-    els.toastBox.style.transform = 'translate(-50%, -8px)';
+    els.toastBox.style.transform = 'translateY(-8px)';
   }, ms);
+}
+
+// =============================================================================
+// 2B. ANDROID NATIVE SYSTEM BRIDGE (KEEP-ALIVE / ORIENTATION / MEDIASESSION)
+// =============================================================================
+const getAndroidBridge = () => (typeof window !== 'undefined' && window.AeroStageAndroid) ? window.AeroStageAndroid : null;
+let webWakeLock = null;
+let lastKeepAliveNotifyMs = 0;
+
+async function startAnalysisKeepAlive(title, desc) {
+  state.isAnalyzing = true;
+  lastKeepAliveNotifyMs = Date.now();
+  const ab = getAndroidBridge();
+  if (ab && typeof ab.startKeepAlive === 'function') {
+    try { ab.startKeepAlive(title || 'AeroStage 3D · AI 解析中', desc || '后台保活运行中...', 5); } catch (_) {}
+  }
+  if (navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {
+    try { webWakeLock = await navigator.wakeLock.request('screen'); } catch (_) {}
+  }
+}
+
+function updateAnalysisKeepAlive(desc, progress01) {
+  if (!state.isAnalyzing) return;
+  const now = Date.now();
+  if (now - lastKeepAliveNotifyMs < 1100 && progress01 < 0.99) return;
+  lastKeepAliveNotifyMs = now;
+  const ab = getAndroidBridge();
+  if (ab && typeof ab.updateKeepAlive === 'function') {
+    try { ab.updateKeepAlive(desc || '正在解析...', Math.round(Math.max(0, Math.min(1, progress01 || 0)) * 100)); } catch (_) {}
+  }
+}
+
+function stopAnalysisKeepAlive() {
+  state.isAnalyzing = false;
+  const ab = getAndroidBridge();
+  if (ab && typeof ab.stopKeepAlive === 'function') {
+    try { ab.stopKeepAlive(); } catch (_) {}
+  }
+  if (webWakeLock) {
+    try { webWakeLock.release(); } catch (_) {}
+    webWakeLock = null;
+  }
+}
+
+function applyAutoRotateSetting(lockCurrent = false) {
+  const ab = getAndroidBridge();
+  if (ab && typeof ab.setAutoRotate === 'function') {
+    try { ab.setAutoRotate(!!state.autoRotate, !!lockCurrent); } catch (_) {}
+  } else if (screen.orientation) {
+    try {
+      if (state.autoRotate && typeof screen.orientation.unlock === 'function') {
+        screen.orientation.unlock();
+      } else if (!state.autoRotate && typeof screen.orientation.lock === 'function') {
+        screen.orientation.lock(lockCurrent ? screen.orientation.type : 'portrait-primary').catch(() => {});
+      }
+    } catch (_) {}
+  }
+}
+
+function syncMobileSystemSettingsUI() {
+  if (els.autoRotateToggle) {
+    els.autoRotateToggle.textContent = state.autoRotate ? '开' : '关';
+    els.autoRotateToggle.className = state.autoRotate
+      ? 'pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 whitespace-nowrap cursor-pointer'
+      : 'pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 text-slate-400 border border-slate-700 whitespace-nowrap cursor-pointer';
+  }
+  if (els.bgAutoPauseToggle) {
+    els.bgAutoPauseToggle.textContent = state.autoPauseOnBackground ? '开' : '关';
+    els.bgAutoPauseToggle.className = state.autoPauseOnBackground
+      ? 'pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 whitespace-nowrap cursor-pointer'
+      : 'pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 text-slate-400 border border-slate-700 whitespace-nowrap cursor-pointer';
+  }
+  const ab = getAndroidBridge();
+  if (els.batteryOptRow) {
+    const show = !!ab;
+    els.batteryOptRow.classList.toggle('hidden', !show);
+    els.batteryOptRow.classList.toggle('flex', show);
+    if (show && typeof ab.isIgnoringBatteryOptimizations === 'function') {
+      try {
+        const ignored = !!ab.isIgnoringBatteryOptimizations();
+        if (els.batteryOptDesc) {
+          els.batteryOptDesc.textContent = ignored
+            ? '已开启系统电池优化白名单，锁屏/后台解析更稳固'
+            : '建议开启，防止锁屏或切去其他 App 时 4060 传输被系统休眠';
+        }
+        if (els.batteryOptBtn) {
+          els.batteryOptBtn.textContent = ignored ? '已开启' : '去设置';
+        }
+      } catch (_) {}
+    }
+  }
+}
+
+function syncMediaSession() {
+  const title = decodeDisplayTitle(state.title || 'AeroStage 3D');
+  const artist = `${state.bpm} BPM · ${state.shortModeBadge || '9乐器演奏台'}`;
+  if ('mediaSession' in navigator) {
+    try {
+      if (typeof MediaMetadata !== 'undefined') {
+        navigator.mediaSession.metadata = new MediaMetadata({
+          title,
+          artist,
+          album: state.fullModeBadge || 'AeroStage 3D'
+        });
+      }
+      navigator.mediaSession.playbackState = state.playing ? 'playing' : 'paused';
+      if (typeof navigator.mediaSession.setPositionState === 'function' && state.duration > 0) {
+        navigator.mediaSession.setPositionState({
+          duration: state.duration,
+          playbackRate: state.playbackRate || 1.0,
+          position: Math.max(0, Math.min(state.duration, state.currentTime))
+        });
+      }
+    } catch (_) {}
+  }
+  const ab = getAndroidBridge();
+  if (ab && typeof ab.updateMediaNotification === 'function') {
+    try { ab.updateMediaNotification(title, artist, !!state.playing); } catch (_) {}
+  }
 }
 
 function showAnalyzeOverlay(title, desc, pct = 8) {
@@ -334,12 +550,14 @@ const ripxView = new RipxRibbonView(
       state.drumSubMute = { kick: false, snare: false, hihat: false, drums_other: false };
       syncTrackButtonsUI();
     },
-    onToggleDrumSubMute: (piece) => {
+    onToggleDrumSubMute: async (piece) => {
+      await ensureDrumSubStemsLoaded();
       state.drumSubMute[piece] = !state.drumSubMute[piece];
       if (state.solo === `drum:${piece}` && state.drumSubMute[piece]) state.solo = null;
       syncTrackButtonsUI();
     },
-    onToggleDrumSubSolo: (piece) => {
+    onToggleDrumSubSolo: async (piece) => {
+      await ensureDrumSubStemsLoaded();
       const tag = `drum:${piece}`;
       state.solo = state.solo === tag ? null : tag;
       if (state.solo === tag) {
@@ -395,6 +613,7 @@ function buildInstrumentMixerUI() {
     els.instPillsWrap.appendChild(btn);
 
     btn.addEventListener('click', (e) => {
+      if (btn.disabled) return;
       if (e.shiftKey) {
         state.solo = state.solo === inst.id ? null : inst.id;
       } else {
@@ -404,6 +623,7 @@ function buildInstrumentMixerUI() {
       syncTrackButtonsUI();
     });
     btn.addEventListener('dblclick', () => {
+      if (btn.disabled) return;
       state.solo = state.solo === inst.id ? null : inst.id;
       if (state.solo === inst.id) state.mute[inst.id] = false;
       syncTrackButtonsUI();
@@ -435,11 +655,22 @@ function buildInstrumentMixerUI() {
 }
 
 function syncTrackButtonsUI() {
+  const isAiStemMode = state.sourceMode === 'tauriStems' && state.mixMode !== 'synth';
   els.instPillsWrap.querySelectorAll('.inst-toggle').forEach((btn) => {
     const id = btn.getAttribute('data-inst');
-    const audible = isTrackAudible(id);
-    btn.style.opacity = audible ? '1' : '0.32';
-    btn.style.outline = state.solo === id ? '2px solid #fbbf24' : 'none';
+    const isEmpty = isAiStemMode && (!state.notes[id] || state.notes[id].length === 0);
+    btn.disabled = isEmpty;
+    if (isEmpty) {
+      btn.style.opacity = '0.22';
+      btn.style.outline = 'none';
+      btn.style.cursor = 'not-allowed';
+      btn.title = '空轨（0 音符）';
+    } else {
+      const audible = isTrackAudible(id);
+      btn.style.opacity = audible ? '1' : '0.32';
+      btn.style.outline = state.solo === id ? '2px solid #fbbf24' : 'none';
+      btn.style.cursor = 'pointer';
+    }
   });
   daw2d.syncHeaderButtons();
   ripxView.syncLayersPanel();
@@ -482,23 +713,32 @@ function updateMixModeUI() {
   els.mixModeBtn.textContent = labels[state.mixMode] || 'AI原声分轨';
 }
 
-function togglePlay() {
+function pausePlayback() {
+  if (!state.playing) return;
+  state.playing = false;
+  audio.stopAllExternal(els.hiddenVideo);
+  updatePlayButtonUI();
+  syncMediaSession();
+}
+
+function startPlayback() {
   audio.ensureCtx();
-  if (state.playing) {
-    state.playing = false;
-    audio.stopAllExternal(els.hiddenVideo);
-    updatePlayButtonUI();
-  } else {
-    if (state.currentTime >= state.duration - 0.1) {
-      state.currentTime = 0;
-      resetPlayedFlags(0);
-    }
-    state.playing = true;
-    if (state.sourceMode !== 'synth') {
-      audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
-    }
-    updatePlayButtonUI();
+  if (state.playing) return;
+  if (state.currentTime >= state.duration - 0.1) {
+    state.currentTime = 0;
+    resetPlayedFlags(0);
   }
+  state.playing = true;
+  if (state.sourceMode !== 'synth') {
+    audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
+  }
+  updatePlayButtonUI();
+  syncMediaSession();
+}
+
+function togglePlay() {
+  if (state.playing) pausePlayback();
+  else startPlayback();
 }
 
 function seekTo(sec) {
@@ -509,9 +749,10 @@ function seekTo(sec) {
   }
   els.seekSlider.value = state.currentTime;
   els.timeCurrent.textContent = formatTime(state.currentTime);
+  syncMediaSession();
 }
 
-function applyLoadedSong({ notes, duration, bpm, title, sourceMode, badgeText }) {
+function applyLoadedSong({ notes, duration, bpm, beatOffset = 0, title, sourceMode, badgeText }) {
   state.playing = false;
   audio.stopAllExternal(els.hiddenVideo);
   state.sourceMode = sourceMode;
@@ -520,18 +761,23 @@ function applyLoadedSong({ notes, duration, bpm, title, sourceMode, badgeText })
   updateLoopUI();
 
   for (const inst of INSTRUMENTS) {
-    state.notes[inst.id] = notes[inst.id] || [];
+    const arr = notes[inst.id] || [];
+    arr.sort((a, b) => a.time - b.time);
+    state.notes[inst.id] = arr;
   }
   state.duration = Math.max(1, duration || 20);
   state.bpm = Math.round(bpm || 120);
-  state.title = title || '本地曲目';
+  state.beatOffset = Number(beatOffset) || 0;
+  state.title = decodeDisplayTitle(title || '本地曲目');
+  state.fullModeBadge = badgeText || '内置 9 轨合成';
+  state.shortModeBadge = makeShortModeBadge(state.fullModeBadge);
   state.currentTime = 0;
   state.daw.scrollX = 0;
   state.ripx.scrollX = 0;
   resetPlayedFlags(0);
   ripxView.autoCenterPitch();
   ripxView.clearSelection();
-  ripxView.syncLayersPanel();
+  syncTrackButtonsUI();
 
   els.seekSlider.max = state.duration;
   els.seekSlider.value = 0;
@@ -539,9 +785,10 @@ function applyLoadedSong({ notes, duration, bpm, title, sourceMode, badgeText })
   els.timeTotal.textContent = formatTime(state.duration);
   els.bpmBadge.textContent = `${state.bpm} BPM`;
   els.chordBadge.textContent = '--';
-  els.modeBadge.textContent = badgeText;
+  renderModeBadge();
   updateMixModeUI();
   updatePlayButtonUI();
+  syncMediaSession();
 }
 
 function rebuildSongSelectDropdown() {
@@ -562,7 +809,7 @@ function rebuildSongSelectDropdown() {
       opt.value = `cache:${s.song_hash}`;
       const isGpu = (s.mode || '').startsWith('remote');
       const tag = isGpu ? '4060 GPU' : (s.mode === 'htdemucs_6s' ? 'AI 6轨' : 'DSP 6轨');
-      opt.textContent = `${isGpu ? '⚡' : '♪'} ${s.title} (${tag})`;
+      opt.textContent = `${isGpu ? '⚡' : '♪'} ${decodeDisplayTitle(s.title)} (${tag})`;
       grpUser.appendChild(opt);
     }
 
@@ -570,7 +817,7 @@ function rebuildSongSelectDropdown() {
       if (item.songHash && cachedHashes.has(item.songHash)) continue;
       const opt = document.createElement('option');
       opt.value = `session:${item.id}`;
-      opt.textContent = `♫ ${item.title} (${item.shortTag || '已导入'})`;
+      opt.textContent = `♫ ${decodeDisplayTitle(item.title)} (${item.shortTag || '已导入'})`;
       grpUser.appendChild(opt);
     }
 
@@ -628,9 +875,10 @@ function loadDemo(id) {
   state.activeSongHash = null;
   state.ripxPartials = [];
   state.hasDrumSubStems = false;
+  state.pendingDrumStemPaths = null;
+  state.drumSubStemsLoaded = false;
   state.drumSubMute = { kick: false, snare: false, hihat: false, drums_other: false };
-  audio.audioBuffer = null;
-  audio.stemBuffers = null;
+  audio.releaseAudioBuffers(els.hiddenVideo);
   const song = buildDemoSong(id);
   const titleMap = {
     cyber_rock: '霓虹赛博摇滚',
@@ -642,6 +890,7 @@ function loadDemo(id) {
     notes: song,
     duration: song.duration,
     bpm: song.bpm,
+    beatOffset: 0,
     title: titleMap[id] || id,
     sourceMode: 'synth',
     badgeText: '内置 9 轨合成'
@@ -659,6 +908,7 @@ if (isTauriApp && window.__TAURI__.event) {
     const { progress, message } = ev.payload || {};
     els.analyzeBar.style.width = `${Math.round((progress || 0) * 100)}%`;
     if (message) els.analyzeDesc.textContent = message;
+    updateAnalysisKeepAlive(message || '正在后台解析...', progress || 0);
   });
 }
 
@@ -686,15 +936,66 @@ if (isTauriApp && window.__TAURI__.webview && window.__TAURI__.webview.getCurren
   } catch (_) {}
 }
 
+let drumSubLoadingPromise = null;
+
+/**
+ * On-demand DrumSep sub-stem decoder (Android OOM guard):
+ * Only decodes kick/snare/hihat/drums_other sequentially when the user actually mutes/solos
+ * an individual drum piece, and immediately releases the redundant summed `drums` buffer!
+ */
+async function ensureDrumSubStemsLoaded() {
+  if (!isTauriApp || state.drumSubStemsLoaded || !state.pendingDrumStemPaths || !audio.stemBuffers) {
+    return;
+  }
+  if (drumSubLoadingPromise) return drumSubLoadingPromise;
+  const loadToken = activeSongLoadToken;
+  const paths = state.pendingDrumStemPaths;
+  const kitEntries = ['kick', 'snare', 'hihat', 'drums_other']
+    .filter((k) => paths[k])
+    .map((k) => [k, paths[k]]);
+  if (kitEntries.length < 3) return;
+
+  drumSubLoadingPromise = (async () => {
+    try {
+      showToast('正在按需解码 DrumSep 物理鼓件子轨...', 2200);
+      const ctx = audio.ensureCtx();
+      const decoded = {};
+      for (let i = 0; i < kitEntries.length; i++) {
+        if (loadToken !== activeSongLoadToken) return;
+        const [k, p] = kitEntries[i];
+        const url = window.__TAURI__.core.convertFileSrc(p);
+        const r = await fetchWithTimeout(url, {}, 25000);
+        if (!r.ok) throw new Error(`读取鼓子轨 ${k} 失败`);
+        const raw = await r.arrayBuffer();
+        if (loadToken !== activeSongLoadToken) return;
+        decoded[k] = await ctx.decodeAudioData(raw);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      }
+      if (loadToken !== activeSongLoadToken || !audio.stemBuffers) return;
+      // Drop redundant summed `drums` PCM buffer to keep Android peak RAM low!
+      delete audio.stemBuffers.drums;
+      Object.assign(audio.stemBuffers, decoded);
+      state.drumSubStemsLoaded = true;
+      if (state.playing && state.sourceMode === 'tauriStems') {
+        audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
+      }
+    } catch (err) {
+      showToast(`鼓件子轨加载失败，继续使用整体鼓轨：${err.message || err}`);
+    } finally {
+      drumSubLoadingPromise = null;
+    }
+  })();
+  return drumSubLoadingPromise;
+}
+
 async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) {
   const loadToken = ++activeSongLoadToken;
 
-  // Immediately stop current playback and release old ~230 MB stereo PCM stems
-  // before decoding the next song, preventing WebView2 RAM spikes & decoder contention.
+  // Explicitly stop & disconnect old audio and release old stereo PCM stems BEFORE decoding next song!
   state.playing = false;
-  audio.stopAllExternal(els.hiddenVideo);
-  audio.stemBuffers = null;
-  audio.audioBuffer = null;
+  state.pendingDrumStemPaths = null;
+  state.drumSubStemsLoaded = false;
+  audio.releaseAudioBuffers(els.hiddenVideo);
   updatePlayButtonUI();
 
   const notes = {
@@ -709,25 +1010,22 @@ async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) 
     drums: (res.drums || []).map((d) => ({ ...d, played: false }))
   };
 
-  // Decode stems SEQUENTIALLY (1 by 1) with cancellation checks and UI yields
-  // so Chromium/WebView2 never deadlocks on concurrent decodeAudioData() jobs.
-  // Android RAM protection: when DrumSep physical sub-stems (kick/snare/hihat/drums_other)
-  // are present, decode them INSTEAD of the redundant summed `drums` stem!
+  // Decode ONLY the 6 base stems SEQUENTIALLY (never Promise.all) to keep Android WebView peak RAM low!
+  // DrumSep physical sub-stems (`kick/snare/hihat/drums_other`) are decoded lazily on-demand when clicked.
   const ctx = audio.ensureCtx();
   const drumSubObj = res.drum_stems && typeof res.drum_stems === 'object' ? res.drum_stems : null;
-  const drumSubEntries = drumSubObj
-    ? ['kick', 'snare', 'hihat', 'drums_other'].filter((k) => drumSubObj[k]).map((k) => [k, drumSubObj[k]])
+  const drumSubKeys = drumSubObj
+    ? ['kick', 'snare', 'hihat', 'drums_other'].filter((k) => drumSubObj[k])
     : [];
-  const hasDrumSubs = drumSubEntries.length >= 3;
+  const hasDrumSubs = drumSubKeys.length >= 3;
 
-  const baseEntries = Object.entries(res.stems || {}).filter(([k]) => !(hasDrumSubs && k === 'drums'));
-  const entries = hasDrumSubs ? [...baseEntries, ...drumSubEntries] : baseEntries;
+  const entries = Object.entries(res.stems || {});
   const decodedStems = {};
   for (let i = 0; i < entries.length; i++) {
     if (loadToken !== activeSongLoadToken) return false;
     const [k, p] = entries[i];
     if (!els.analyzeOverlay.classList.contains('hidden')) {
-      els.analyzeDesc.textContent = `正在解码分轨音频 (${i + 1}/${entries.length}：${k})...`;
+      els.analyzeDesc.textContent = `正在顺序解码分轨 (${i + 1}/${entries.length}：${k})...`;
       els.analyzeBar.style.width = `${Math.round(68 + ((i + 1) / Math.max(1, entries.length)) * 30)}%`;
     }
     const url = window.__TAURI__.core.convertFileSrc(p);
@@ -737,7 +1035,6 @@ async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) 
     const rawArr = await r.arrayBuffer();
     if (loadToken !== activeSongLoadToken) return false;
     decodedStems[k] = await ctx.decodeAudioData(rawArr);
-    // Yield a macrotask between stems so WebView2 compositor & input stay responsive
     await new Promise((resolve) => setTimeout(resolve, 0));
   }
   if (loadToken !== activeSongLoadToken) return false;
@@ -746,11 +1043,17 @@ async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) 
   audio.audioBuffer = null;
   state.mixMode = 'stems';
   state.hasDrumSubStems = hasDrumSubs;
+  state.pendingDrumStemPaths = hasDrumSubs ? drumSubObj : null;
+  state.drumSubStemsLoaded = false;
   state.drumSubMute = { kick: false, snare: false, hihat: false, drums_other: false };
-  state.ripxPartials = Array.isArray(res.ripx_partials) ? res.ripx_partials : [];
+  // Strict empty-track partials guard on client side too (covers legacy cached songs)
+  const rawPartials = Array.isArray(res.ripx_partials) ? res.ripx_partials : [];
+  state.ripxPartials = rawPartials.filter((p) => p && notes[p.inst] && notes[p.inst].length > 0);
+  state.ripxPartials.sort((a, b) => a.t - b.t);
 
+  const cleanTitle = decodeDisplayTitle(res.title || '本地曲目');
   const modeLabel = (res.mode || '').startsWith('remote')
-    ? `4060 GPU · ${res.accelerator || '云端高精'}`
+    ? `${(res.accelerator || '').startsWith('4060 GPU') ? res.accelerator : `4060 GPU · ${res.accelerator || '云端高精'}`}`
     : (res.mode === 'htdemucs_6s'
       ? `AI 6轨·${res.accelerator || 'ONNX'}`
       : 'Rust 极速DSP 6轨');
@@ -762,7 +1065,7 @@ async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) 
     state.cachedSongs = [
       {
         song_hash: res.song_hash,
-        title: res.title,
+        title: cleanTitle,
         duration: res.duration,
         bpm: res.bpm,
         mode: res.mode,
@@ -777,7 +1080,8 @@ async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) 
     notes,
     duration: res.duration,
     bpm: res.bpm,
-    title: res.title,
+    beatOffset: res.beat_offset || 0,
+    title: cleanTitle,
     sourceMode: 'tauriStems',
     badgeText: modeLabel
   });
@@ -793,7 +1097,7 @@ async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) 
     ]);
   }
   if (loadToken !== activeSongLoadToken) return false;
-  togglePlay();
+  startPlayback();
   return true;
 }
 
@@ -1095,285 +1399,359 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
     throw new Error('未配置远程 GPU 服务地址，请先在「引擎设置」填写 4060 电脑的局域网 IP');
   }
 
-  let songHash = null;
-  // 1. Offline-first AppCache check: if 4060 already computed this song before, play in 0s even offline!
-  if (isTauriApp && targetPath) {
-    try {
-      const check = await window.__TAURI__.core.invoke('prepare_remote_cache_check', { filePath: targetPath });
-      songHash = check.song_hash;
-      if (check.cached) {
-        els.analyzeBar.style.width = '100%';
-        els.analyzeDesc.textContent = '命中本地 4060 高精离线缓存，0 秒直接开播！';
-        await applyTauriAnalysisResult(check.cached, { skipCacheRefresh: true });
-        hideAnalyzeOverlay();
-        showToast(`离线缓存秒播（RTX 4060 高精版）：${check.cached.title}`);
-        return;
+  const cleanTitle = decodeDisplayTitle(title || baseName);
+  await startAnalysisKeepAlive(`4060 后台解析：${cleanTitle}`, `正在连接 ${baseUrl} ...`);
+  try {
+    // 1. NATIVE RUST TOKIO PIPELINE (for all http:// LAN 4060 endpoints in Tauri App!)
+    // Runs completely outside Android WebView JS — locking screen or switching apps NEVER interrupts!
+    if (isTauriApp && targetPath && !browserFile && baseUrl.toLowerCase().startsWith('http://')) {
+      els.analyzeTitle.textContent = `远程 RTX 4060 高精解析：${cleanTitle}`;
+      els.analyzeDesc.textContent = '正在通过 Rust 后台保活线程上传并轮询 4060 GPU...';
+      els.analyzeBar.style.width = '6%';
+
+      const committed = await window.__TAURI__.core.invoke('analyze_remote_gpu_native', {
+        filePath: targetPath,
+        baseUrl,
+        token: (state.remoteToken || '').trim() || null,
+        stemFormat: state.remoteStemFormat || 'mp3',
+        displayTitle: cleanTitle
+      });
+      await applyTauriAnalysisResult(committed);
+      hideAnalyzeOverlay();
+      showToast(`RTX 4060 高精解析完成并已离线缓存：${decodeDisplayTitle(committed.title)}（${Math.round(committed.bpm)} BPM）`, 4600);
+      return;
+    }
+
+    // 2. Fallback JS Fetch Pipeline (for https:// cloud endpoints or pure Web Browser mode)
+    let songHash = null;
+    if (isTauriApp && targetPath) {
+      try {
+        const check = await window.__TAURI__.core.invoke('prepare_remote_cache_check', { filePath: targetPath });
+        songHash = check.song_hash;
+        if (check.cached) {
+          els.analyzeBar.style.width = '100%';
+          els.analyzeDesc.textContent = '命中本地 4060 高精离线缓存，0 秒直接开播！';
+          await applyTauriAnalysisResult(check.cached, { skipCacheRefresh: true });
+          hideAnalyzeOverlay();
+          showToast(`离线缓存秒播（RTX 4060 高精版）：${decodeDisplayTitle(check.cached.title)}`);
+          return;
+        }
+      } catch (_) {}
+    }
+
+    els.analyzeTitle.textContent = `远程 RTX 4060 高精解析：${cleanTitle}`;
+    els.analyzeDesc.textContent = `正在上传音视频至 ${baseUrl} ...`;
+    els.analyzeBar.style.width = '8%';
+
+    let uploadBlob;
+    if (browserFile) {
+      uploadBlob = browserFile;
+    } else {
+      const rawBuf = await window.__TAURI__.core.invoke('read_media_binary', { filePath: targetPath });
+      uploadBlob = new Blob([rawBuf], { type: 'application/octet-stream' });
+    }
+
+    const form = new FormData();
+    form.append('file', uploadBlob, baseName);
+    form.append('title', cleanTitle);
+    form.append('stem_format', state.remoteStemFormat || 'mp3');
+
+    const submitResp = await fetchWithTimeout(`${baseUrl}/api/analyze`, {
+      method: 'POST',
+      headers: buildRemoteHeaders(),
+      body: form
+    }, 60000);
+
+    if (!submitResp.ok) {
+      let detail = `HTTP ${submitResp.status}`;
+      try {
+        const j = await submitResp.json();
+        if (j && j.detail) detail = `${detail}: ${j.detail}`;
+      } catch (_) {}
+      throw new Error(`提交远程解析任务失败（${detail}）`);
+    }
+
+    const { job_id: jobId } = await submitResp.json();
+    if (!jobId) throw new Error('远程服务未返回有效的 job_id');
+
+    let jobResult = null;
+    let stemExt = state.remoteStemFormat || 'mp3';
+    const pollStart = Date.now();
+    let lastProgressTs = Date.now();
+    let lastPct = -1;
+
+    while (true) {
+      await new Promise((r) => setTimeout(r, 850));
+      const pollResp = await fetchWithTimeout(`${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`, {
+        method: 'GET',
+        headers: buildRemoteHeaders()
+      }, 15000);
+      if (!pollResp.ok) {
+        throw new Error(`查询远程任务进度失败（HTTP ${pollResp.status}）`);
       }
-    } catch (_) {}
-  }
-
-  // 2. Upload media file to POST /api/analyze
-  els.analyzeTitle.textContent = `远程 RTX 4060 高精解析：${baseName}`;
-  els.analyzeDesc.textContent = `正在上传音视频至 ${baseUrl} ...`;
-  els.analyzeBar.style.width = '8%';
-
-  let uploadBlob;
-  if (browserFile) {
-    uploadBlob = browserFile;
-  } else {
-    const rawBuf = await window.__TAURI__.core.invoke('read_media_binary', { filePath: targetPath });
-    uploadBlob = new Blob([rawBuf], { type: 'application/octet-stream' });
-  }
-
-  const form = new FormData();
-  form.append('file', uploadBlob, baseName);
-  form.append('title', title);
-  form.append('stem_format', state.remoteStemFormat || 'mp3');
-
-  const submitResp = await fetchWithTimeout(`${baseUrl}/api/analyze`, {
-    method: 'POST',
-    headers: buildRemoteHeaders(),
-    body: form
-  }, 60000);
-
-  if (!submitResp.ok) {
-    let detail = `HTTP ${submitResp.status}`;
-    try {
-      const j = await submitResp.json();
-      if (j && j.detail) detail = `${detail}: ${j.detail}`;
-    } catch (_) {}
-    throw new Error(`提交远程解析任务失败（${detail}）`);
-  }
-
-  const { job_id: jobId } = await submitResp.json();
-  if (!jobId) throw new Error('远程服务未返回有效的 job_id');
-
-  // 3. Poll GET /api/jobs/{job_id}
-  let jobResult = null;
-  let stemExt = state.remoteStemFormat || 'mp3';
-  const pollStart = Date.now();
-  let lastProgressTs = Date.now();
-  let lastPct = -1;
-
-  while (true) {
-    await new Promise((r) => setTimeout(r, 850));
-    const pollResp = await fetchWithTimeout(`${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`, {
-      method: 'GET',
-      headers: buildRemoteHeaders()
-    }, 15000);
-    if (!pollResp.ok) {
-      throw new Error(`查询远程任务进度失败（HTTP ${pollResp.status}）`);
-    }
-    const job = await pollResp.json();
-    const pct = Math.max(0, Math.min(1, Number(job.progress || 0)));
-    if (pct !== lastPct) {
-      lastPct = pct;
-      lastProgressTs = Date.now();
-    }
-    els.analyzeBar.style.width = `${Math.round(12 + pct * 68)}%`;
-    if (job.message) els.analyzeDesc.textContent = job.message;
-
-    if (job.status === 'completed' && job.result) {
-      jobResult = job.result;
-      if (job.stem_format) stemExt = job.stem_format;
-      break;
-    }
-    if (job.status === 'failed') {
-      throw new Error(job.error || job.message || '远程 GPU 解析失败');
-    }
-    if (Date.now() - lastProgressTs > 150000 || Date.now() - pollStart > 480000) {
-      throw new Error('远程 GPU 解析超时（服务器长时间无进度更新）');
-    }
-  }
-
-  // 4. Download 6 compressed stems (MP3/OGG) & atomically persist to AppCache (.tmp -> rename)
-  const stemNames = ['drums', 'bass', 'guitar', 'piano', 'vocals', 'other'];
-  const finalHash = songHash || jobResult.song_hash || `gpu_${jobId}`;
-
-  // Chunked Base64 encoder (32KB slices) — avoids Android WebView IPC dropping raw binary POST bodies!
-  const arrayBufferToBase64 = (arrayBuf) => {
-    const bytes = new Uint8Array(arrayBuf);
-    const CHUNK = 0x8000;
-    const parts = [];
-    for (let off = 0; off < bytes.length; off += CHUNK) {
-      parts.push(String.fromCharCode.apply(null, bytes.subarray(off, off + CHUNK)));
-    }
-    return btoa(parts.join(''));
-  };
-
-  const saveStemAtomicUniversal = async (sName, actualExt, arrayBuf) => {
-    if (!arrayBuf || arrayBuf.byteLength === 0) {
-      throw new Error(`远程分轨 ${sName} 下载内容为空`);
-    }
-    return await window.__TAURI__.core.invoke('save_remote_stem_atomic', {
-      songHash: finalHash,
-      stemName: sName,
-      stemExt: actualExt,
-      dataBase64: arrayBufferToBase64(arrayBuf)
-    });
-  };
-
-  if (isTauriApp) {
-    const savedPaths = {};
-    for (let i = 0; i < stemNames.length; i++) {
-      const sName = stemNames[i];
-      els.analyzeDesc.textContent = `正在回传并原子缓存第 ${i + 1}/6 条高精分轨（${sName}.${stemExt}）...`;
-      els.analyzeBar.style.width = `${Math.round(80 + ((i + 1) / stemNames.length) * 16)}%`;
-
-      const stemResp = await fetchWithTimeout(
-        `${baseUrl}/api/files/${encodeURIComponent(jobId)}/${encodeURIComponent(sName)}`,
-        { method: 'GET', headers: buildRemoteHeaders() },
-        45000
-      );
-      if (!stemResp.ok) {
-        throw new Error(`下载分轨 ${sName} 失败（HTTP ${stemResp.status}）`);
+      const job = await pollResp.json();
+      const pct = Math.max(0, Math.min(1, Number(job.progress || 0)));
+      if (pct !== lastPct) {
+        lastPct = pct;
+        lastProgressTs = Date.now();
       }
-      const ct = (stemResp.headers.get('content-type') || '').toLowerCase();
-      const actualExt = ct.includes('ogg') ? 'ogg' : ct.includes('wav') ? 'wav' : stemExt;
-      const buf = await stemResp.arrayBuffer();
-      savedPaths[sName] = await saveStemAtomicUniversal(sName, actualExt, buf);
+      const mappedP = 0.12 + pct * 0.68;
+      els.analyzeBar.style.width = `${Math.round(mappedP * 100)}%`;
+      if (job.message) els.analyzeDesc.textContent = job.message;
+      updateAnalysisKeepAlive(job.message || '4060 解析中...', mappedP);
+
+      if (job.status === 'completed' && job.result) {
+        jobResult = job.result;
+        if (job.stem_format) stemExt = job.stem_format;
+        break;
+      }
+      if (job.status === 'failed') {
+        throw new Error(job.error || job.message || '远程 GPU 解析失败');
+      }
+      if (Date.now() - lastProgressTs > 150000 || Date.now() - pollStart > 480000) {
+        throw new Error('远程 GPU 解析超时（服务器长时间无进度更新）');
+      }
     }
 
-    // Also download & atomically cache DrumSep physical kit sub-stems (kick/snare/hihat/drums_other) if present
-    let savedDrumPaths = null;
-    if (jobResult.drum_stems && typeof jobResult.drum_stems === 'object') {
-      const kitNames = ['kick', 'snare', 'hihat', 'drums_other'].filter((k) => jobResult.drum_stems[k]);
-      if (kitNames.length >= 3) {
-        savedDrumPaths = {};
-        for (let i = 0; i < kitNames.length; i++) {
-          const kName = kitNames[i];
-          els.analyzeDesc.textContent = `正在回传 DrumSep 物理鼓子轨 (${i + 1}/${kitNames.length}：${kName})...`;
-          try {
-            const dResp = await fetchWithTimeout(
-              `${baseUrl}/api/files/${encodeURIComponent(jobId)}/${encodeURIComponent(kName)}`,
-              { method: 'GET', headers: buildRemoteHeaders() },
-              45000
-            );
-            if (!dResp.ok) throw new Error(`HTTP ${dResp.status}`);
-            const ct = (dResp.headers.get('content-type') || '').toLowerCase();
-            const actualExt = ct.includes('ogg') ? 'ogg' : ct.includes('wav') ? 'wav' : stemExt;
-            const buf = await dResp.arrayBuffer();
-            savedDrumPaths[kName] = await saveStemAtomicUniversal(kName, actualExt, buf);
-          } catch (_) {
-            savedDrumPaths = null;
-            break;
+    const stemNames = ['drums', 'bass', 'guitar', 'piano', 'vocals', 'other'];
+    const finalHash = songHash || jobResult.song_hash || `gpu_${jobId}`;
+
+    const arrayBufferToBase64 = (arrayBuf) => {
+      const bytes = new Uint8Array(arrayBuf);
+      const CHUNK = 0x8000;
+      const parts = [];
+      for (let off = 0; off < bytes.length; off += CHUNK) {
+        parts.push(String.fromCharCode.apply(null, bytes.subarray(off, off + CHUNK)));
+      }
+      return btoa(parts.join(''));
+    };
+
+    const saveStemAtomicUniversal = async (sName, actualExt, arrayBuf) => {
+      if (!arrayBuf || arrayBuf.byteLength === 0) {
+        throw new Error(`远程分轨 ${sName} 下载内容为空`);
+      }
+      return await window.__TAURI__.core.invoke('save_remote_stem_atomic', {
+        songHash: finalHash,
+        stemName: sName,
+        stemExt: actualExt,
+        dataBase64: arrayBufferToBase64(arrayBuf)
+      });
+    };
+
+    if (isTauriApp) {
+      const savedPaths = {};
+      for (let i = 0; i < stemNames.length; i++) {
+        const sName = stemNames[i];
+        els.analyzeDesc.textContent = `正在回传并原子缓存第 ${i + 1}/6 条高精分轨（${sName}.${stemExt}）...`;
+        els.analyzeBar.style.width = `${Math.round(80 + ((i + 1) / stemNames.length) * 16)}%`;
+
+        const stemResp = await fetchWithTimeout(
+          `${baseUrl}/api/files/${encodeURIComponent(jobId)}/${encodeURIComponent(sName)}`,
+          { method: 'GET', headers: buildRemoteHeaders() },
+          45000
+        );
+        if (!stemResp.ok) {
+          throw new Error(`下载分轨 ${sName} 失败（HTTP ${stemResp.status}）`);
+        }
+        const ct = (stemResp.headers.get('content-type') || '').toLowerCase();
+        const actualExt = ct.includes('ogg') ? 'ogg' : ct.includes('wav') ? 'wav' : stemExt;
+        const buf = await stemResp.arrayBuffer();
+        savedPaths[sName] = await saveStemAtomicUniversal(sName, actualExt, buf);
+      }
+
+      let savedDrumPaths = null;
+      if (jobResult.drum_stems && typeof jobResult.drum_stems === 'object') {
+        const kitNames = ['kick', 'snare', 'hihat', 'drums_other'].filter((k) => jobResult.drum_stems[k]);
+        if (kitNames.length >= 3) {
+          savedDrumPaths = {};
+          for (let i = 0; i < kitNames.length; i++) {
+            const kName = kitNames[i];
+            els.analyzeDesc.textContent = `正在回传 DrumSep 物理鼓子轨 (${i + 1}/${kitNames.length}：${kName})...`;
+            try {
+              const dResp = await fetchWithTimeout(
+                `${baseUrl}/api/files/${encodeURIComponent(jobId)}/${encodeURIComponent(kName)}`,
+                { method: 'GET', headers: buildRemoteHeaders() },
+                45000
+              );
+              if (!dResp.ok) throw new Error(`HTTP ${dResp.status}`);
+              const ct = (dResp.headers.get('content-type') || '').toLowerCase();
+              const actualExt = ct.includes('ogg') ? 'ogg' : ct.includes('wav') ? 'wav' : stemExt;
+              const buf = await dResp.arrayBuffer();
+              savedDrumPaths[kName] = await saveStemAtomicUniversal(kName, actualExt, buf);
+            } catch (_) {
+              savedDrumPaths = null;
+              break;
+            }
           }
         }
       }
+
+      els.analyzeDesc.textContent = '正在原子写入多轨乐谱至手机离线缓存...';
+      els.analyzeBar.style.width = '98%';
+
+      const payload = {
+        schema_version: 3,
+        song_hash: finalHash,
+        title: decodeDisplayTitle(jobResult.title || cleanTitle),
+        duration: Number(jobResult.duration || 30),
+        bpm: Number(jobResult.bpm || 120),
+        beat_offset: Number(jobResult.beat_offset || 0),
+        mode: jobResult.mode || 'remote_gpu_bs_roformer',
+        accelerator: jobResult.accelerator || 'RTX 4060 GPU (FP16)',
+        stems: savedPaths,
+        drum_stems: savedDrumPaths,
+        ripx_partials: jobResult.ripx_partials || [],
+        piano: jobResult.piano || [],
+        guitar: jobResult.guitar || [],
+        bass: jobResult.bass || [],
+        vocals: jobResult.vocals || [],
+        strings: jobResult.strings || [],
+        brass: jobResult.brass || [],
+        woodwind: jobResult.woodwind || [],
+        synth: jobResult.synth || [],
+        drums: jobResult.drums || []
+      };
+
+      const committed = await window.__TAURI__.core.invoke('commit_remote_analysis_atomic', { result: payload });
+      await applyTauriAnalysisResult(committed);
+      hideAnalyzeOverlay();
+      const keyTag = jobResult.key ? ` · 调性 ${jobResult.key}` : '';
+      showToast(`RTX 4060 高精解析完成并已离线缓存：${decodeDisplayTitle(committed.title)}（${Math.round(committed.bpm)} BPM${keyTag}）`, 4600);
+    } else {
+      audio.releaseAudioBuffers(els.hiddenVideo);
+      const ctx = audio.ensureCtx();
+      const stemBuffers = {};
+      for (let i = 0; i < stemNames.length; i++) {
+        const sName = stemNames[i];
+        els.analyzeDesc.textContent = `正在下载并顺序解码第 ${i + 1}/6 条远程分轨（${sName}）...`;
+        els.analyzeBar.style.width = `${Math.round(80 + ((i + 1) / stemNames.length) * 18)}%`;
+        const stemResp = await fetchWithTimeout(
+          `${baseUrl}/api/files/${encodeURIComponent(jobId)}/${encodeURIComponent(sName)}`,
+          { method: 'GET', headers: buildRemoteHeaders() },
+          45000
+        );
+        if (!stemResp.ok) throw new Error(`下载分轨 ${sName} 失败（HTTP ${stemResp.status}）`);
+        stemBuffers[sName] = await ctx.decodeAudioData(await stemResp.arrayBuffer());
+      }
+
+      audio.stemBuffers = stemBuffers;
+      audio.audioBuffer = null;
+      state.mixMode = 'stems';
+
+      const notes = {
+        piano: (jobResult.piano || []).map((n) => ({ ...n, played: false })),
+        guitar: (jobResult.guitar || []).map((n) => ({ ...n, ...assignFret(n.midi, GUITAR_OPEN_STRINGS), played: false })),
+        bass: (jobResult.bass || []).map((n) => ({ ...n, ...assignFret(n.midi, BASS_OPEN_STRINGS), played: false })),
+        vocals: (jobResult.vocals || []).map((n) => ({ ...n, played: false })),
+        strings: (jobResult.strings || []).map((n) => ({ ...n, played: false })),
+        brass: (jobResult.brass || []).map((n) => ({ ...n, played: false })),
+        woodwind: (jobResult.woodwind || []).map((n) => ({ ...n, played: false })),
+        synth: (jobResult.synth || []).map((n) => ({ ...n, played: false })),
+        drums: (jobResult.drums || []).map((d) => ({ ...d, played: false }))
+      };
+
+      const finalTitle = decodeDisplayTitle(jobResult.title || cleanTitle);
+      registerSessionSong({
+        title: finalTitle,
+        shortTag: '4060 GPU',
+        notes,
+        duration: Number(jobResult.duration || 30),
+        bpm: Number(jobResult.bpm || 120),
+        sourceMode: 'tauriStems',
+        badgeText: `4060 GPU · ${jobResult.accelerator || '高精6轨'}`,
+        stemBuffers
+      });
+
+      applyLoadedSong({
+        notes,
+        duration: Number(jobResult.duration || 30),
+        bpm: Number(jobResult.bpm || 120),
+        beatOffset: Number(jobResult.beat_offset || 0),
+        title: finalTitle,
+        sourceMode: 'tauriStems',
+        badgeText: `4060 GPU · ${jobResult.accelerator || '高精6轨'}`
+      });
+      hideAnalyzeOverlay();
+      startPlayback();
+      showToast(`远程 GPU 解析完成：${finalTitle}`);
     }
-
-    els.analyzeDesc.textContent = '正在原子写入多轨乐谱至手机离线缓存...';
-    els.analyzeBar.style.width = '98%';
-
-    const payload = {
-      schema_version: 3,
-      song_hash: finalHash,
-      title: jobResult.title || title,
-      duration: Number(jobResult.duration || 30),
-      bpm: Number(jobResult.bpm || 120),
-      mode: jobResult.mode || 'remote_gpu_bs_roformer',
-      accelerator: jobResult.accelerator || 'RTX 4060 GPU (FP16)',
-      stems: savedPaths,
-      drum_stems: savedDrumPaths,
-      ripx_partials: jobResult.ripx_partials || [],
-      piano: jobResult.piano || [],
-      guitar: jobResult.guitar || [],
-      bass: jobResult.bass || [],
-      vocals: jobResult.vocals || [],
-      strings: jobResult.strings || [],
-      brass: jobResult.brass || [],
-      woodwind: jobResult.woodwind || [],
-      synth: jobResult.synth || [],
-      drums: jobResult.drums || []
-    };
-
-    const committed = await window.__TAURI__.core.invoke('commit_remote_analysis_atomic', { result: payload });
-    await applyTauriAnalysisResult(committed);
-    hideAnalyzeOverlay();
-    const keyTag = jobResult.key ? ` · 调性 ${jobResult.key}` : '';
-    showToast(`RTX 4060 高精解析完成并已离线缓存：${committed.title}（${Math.round(committed.bpm)} BPM${keyTag}）`, 4600);
-  } else {
-    // Browser Web mode: decode downloaded 6 compressed stems directly in WebAudio!
-    const ctx = audio.ensureCtx();
-    const stemBuffers = {};
-    for (let i = 0; i < stemNames.length; i++) {
-      const sName = stemNames[i];
-      els.analyzeDesc.textContent = `正在下载并解码第 ${i + 1}/6 条远程分轨（${sName}）...`;
-      els.analyzeBar.style.width = `${Math.round(80 + ((i + 1) / stemNames.length) * 18)}%`;
-      const stemResp = await fetchWithTimeout(
-        `${baseUrl}/api/files/${encodeURIComponent(jobId)}/${encodeURIComponent(sName)}`,
-        { method: 'GET', headers: buildRemoteHeaders() },
-        45000
-      );
-      if (!stemResp.ok) throw new Error(`下载分轨 ${sName} 失败（HTTP ${stemResp.status}）`);
-      stemBuffers[sName] = await ctx.decodeAudioData(await stemResp.arrayBuffer());
-    }
-
-    audio.stemBuffers = stemBuffers;
-    audio.audioBuffer = null;
-    state.mixMode = 'stems';
-
-    const notes = {
-      piano: (jobResult.piano || []).map((n) => ({ ...n, played: false })),
-      guitar: (jobResult.guitar || []).map((n) => ({ ...n, ...assignFret(n.midi, GUITAR_OPEN_STRINGS), played: false })),
-      bass: (jobResult.bass || []).map((n) => ({ ...n, ...assignFret(n.midi, BASS_OPEN_STRINGS), played: false })),
-      vocals: (jobResult.vocals || []).map((n) => ({ ...n, played: false })),
-      strings: (jobResult.strings || []).map((n) => ({ ...n, played: false })),
-      brass: (jobResult.brass || []).map((n) => ({ ...n, played: false })),
-      woodwind: (jobResult.woodwind || []).map((n) => ({ ...n, played: false })),
-      synth: (jobResult.synth || []).map((n) => ({ ...n, played: false })),
-      drums: (jobResult.drums || []).map((d) => ({ ...d, played: false }))
-    };
-
-    registerSessionSong({
-      title: jobResult.title || title,
-      shortTag: '4060 GPU',
-      notes,
-      duration: Number(jobResult.duration || 30),
-      bpm: Number(jobResult.bpm || 120),
-      sourceMode: 'tauriStems',
-      badgeText: `4060 GPU · ${jobResult.accelerator || '高精6轨'}`,
-      stemBuffers
-    });
-
-    applyLoadedSong({
-      notes,
-      duration: Number(jobResult.duration || 30),
-      bpm: Number(jobResult.bpm || 120),
-      title: jobResult.title || title,
-      sourceMode: 'tauriStems',
-      badgeText: `4060 GPU · ${jobResult.accelerator || '高精6轨'}`
-    });
-    hideAnalyzeOverlay();
-    togglePlay();
-    showToast(`远程 GPU 解析完成：${jobResult.title || title}`);
+  } finally {
+    stopAnalysisKeepAlive();
   }
 }
 
 async function runLocalTauriAnalysis(targetPath, baseName, title) {
-  showAnalyzeOverlay(`正在本地解析：${baseName}`, '准备本地解封装与 9 乐器分轨引擎...', 6);
-  if (state.engineMode !== 'fast_dsp') {
-    await maybeExtractBundledMobileModel();
+  const cleanTitle = decodeDisplayTitle(title || baseName);
+  showAnalyzeOverlay(`正在本地解析：${cleanTitle}`, '准备本地解封装与 9 乐器分轨引擎...', 6);
+  await startAnalysisKeepAlive(`本地 AI 解析：${cleanTitle}`, '端侧分轨与扒谱运行中...');
+  try {
+    if (state.engineMode !== 'fast_dsp') {
+      await maybeExtractBundledMobileModel();
+    }
+    const res = await window.__TAURI__.core.invoke('analyze_media_file', {
+      filePath: targetPath,
+      engineMode: state.engineMode,
+      thermalMode: state.thermalMode,
+      displayTitle: cleanTitle
+    });
+    await applyTauriAnalysisResult(res);
+    hideAnalyzeOverlay();
+    showToast(`本地解析完成：${decodeDisplayTitle(res.title)}（${res.mode === 'htdemucs_6s' ? 'AI 6轨精分' : '极速 DSP 6轨'} · 9乐器）`);
+  } finally {
+    stopAnalysisKeepAlive();
   }
-  const res = await window.__TAURI__.core.invoke('analyze_media_file', {
-    filePath: targetPath,
-    engineMode: state.engineMode,
-    thermalMode: state.thermalMode,
-    displayTitle: title
+}
+
+function loadMidiBytesDirectly(arrayBuf, rawTitle) {
+  activeSongLoadToken++;
+  state.activeSongHash = null;
+  state.ripxPartials = [];
+  state.hasDrumSubStems = false;
+  state.pendingDrumStemPaths = null;
+  state.drumSubStemsLoaded = false;
+  audio.releaseAudioBuffers(els.hiddenVideo);
+
+  const cleanTitle = decodeDisplayTitle(rawTitle || 'MIDI 乐谱').replace(/\.(mid|midi|kar)$/i, '');
+  const parsed = parseMidiFile(arrayBuf);
+  registerSessionSong({
+    title: cleanTitle,
+    shortTag: 'MIDI',
+    notes: parsed,
+    duration: parsed.duration,
+    bpm: parsed.bpm,
+    sourceMode: 'synth',
+    badgeText: '本地 MIDI 9轨'
   });
-  await applyTauriAnalysisResult(res);
+  applyLoadedSong({
+    notes: parsed,
+    duration: parsed.duration,
+    bpm: parsed.bpm,
+    beatOffset: 0,
+    title: cleanTitle,
+    sourceMode: 'synth',
+    badgeText: '本地 MIDI 9轨'
+  });
   hideAnalyzeOverlay();
-  showToast(`本地解析完成：${res.title}（${res.mode === 'htdemucs_6s' ? 'AI 6轨精分' : '极速 DSP 6轨'} · 9乐器）`);
+  showToast(`已载入多轨 MIDI：${cleanTitle}（${parsed.bpm} BPM）`);
+  startPlayback();
 }
 
 async function processTauriSelectedPath(selected) {
   if (!selected || typeof selected !== 'string') return;
-  const lower = selected.toLowerCase();
-  const baseName = selected.split(/[\\/]/).pop() || '本地曲目';
-  const title = baseName.replace(/\.[^.]+$/, '');
+  const decodedPath = decodeDisplayTitle(selected);
+  const lower = decodedPath.toLowerCase();
+  const baseName = decodedPath.split(/[\\/]/).pop() || '本地曲目';
+  let title = baseName.replace(/\.[^.]+$/, '');
 
   try {
-    // 0. One-click AI model / model-pack (.zip / .onnx) import via Drag & Drop or Import button!
+    // 0A. Friendly DRM encrypted audio interception by extension upfront
+    const drmExtMsg = detectDrmEncryptedNameOrBytes(baseName, null);
+    if (drmExtMsg) {
+      showToast(drmExtMsg, 5200);
+      return;
+    }
+
+    // 0B. One-click AI model / model-pack (.zip / .onnx) import via Drag & Drop or Import button!
     if (lower.endsWith('.onnx') || lower.endsWith('.zip')) {
       let modelTarget = selected;
       if (selected.startsWith('content://')) {
@@ -1389,42 +1767,30 @@ async function processTauriSelectedPath(selected) {
       return;
     }
 
-    // 1. Direct MIDI (.mid / .midi / .kar) handling inside Tauri (never send MIDI to Symphonia audio decoder!)
+    // 1. Direct MIDI (.mid / .midi / .kar) handling inside Tauri (never send MIDI to Symphonia or 4060!)
     if (lower.endsWith('.mid') || lower.endsWith('.midi') || lower.endsWith('.kar')) {
-      activeSongLoadToken++;
-      state.activeSongHash = null;
       const bytes = await window.__TAURI__.fs.readFile(selected);
-      const parsed = parseMidiFile(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
-      audio.audioBuffer = null;
-      audio.stemBuffers = null;
-      registerSessionSong({
-        title,
-        shortTag: 'MIDI',
-        notes: parsed,
-        duration: parsed.duration,
-        bpm: parsed.bpm,
-        sourceMode: 'synth',
-        badgeText: '本地 MIDI 9轨'
-      });
-      applyLoadedSong({
-        notes: parsed,
-        duration: parsed.duration,
-        bpm: parsed.bpm,
-        title,
-        sourceMode: 'synth',
-        badgeText: '本地 MIDI 9轨'
-      });
-      showToast(`已载入多轨 MIDI：${baseName}`);
-      togglePlay();
+      loadMidiBytesDirectly(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), title);
       return;
     }
 
-    showAnalyzeOverlay(`正在准备：${baseName}`, '读取音视频文件...', 4);
+    showAnalyzeOverlay(`正在准备：${title}`, '正在识别文件类型与读取音视频元数据...', 4);
 
     let targetPath = selected;
     if (selected.startsWith('content://')) {
-      els.analyzeDesc.textContent = '正在读取安卓媒体文件到本地缓存...';
+      els.analyzeDesc.textContent = '正在读取安卓媒体文件并检测格式魔数...';
       const bytes = await window.__TAURI__.fs.readFile(selected);
+      // Android SAF `content://` URIs often strip `.mid` extension! Detect `MThd` magic bytes BEFORE decoding!
+      if (hasMidiMagicBytes(bytes)) {
+        loadMidiBytesDirectly(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), title);
+        return;
+      }
+      const drmByteMsg = detectDrmEncryptedNameOrBytes(baseName, bytes);
+      if (drmByteMsg) {
+        hideAnalyzeOverlay();
+        showToast(drmByteMsg, 5200);
+        return;
+      }
       const BaseDir = (window.__TAURI__.fs && window.__TAURI__.fs.BaseDirectory)
         || (window.__TAURI__.path && window.__TAURI__.path.BaseDirectory);
       await window.__TAURI__.fs.writeFile('import_tmp.media', bytes, {
@@ -1433,14 +1799,42 @@ async function processTauriSelectedPath(selected) {
       targetPath = '__APPCACHE__/import_tmp.media';
     }
 
+    // Probe file magic header (`MThd` MIDI / DRM headers) and embedded ID3/MP4/FLAC Title+Artist in Rust!
+    try {
+      const probe = await window.__TAURI__.core.invoke('probe_media_info', {
+        filePath: targetPath,
+        rawName: baseName
+      });
+      if (probe) {
+        if (probe.is_midi) {
+          const rawBuf = await window.__TAURI__.core.invoke('read_media_binary', { filePath: targetPath });
+          loadMidiBytesDirectly(rawBuf, probe.clean_title || title);
+          return;
+        }
+        if (probe.drm_error) {
+          hideAnalyzeOverlay();
+          showToast(probe.drm_error, 5200);
+          return;
+        }
+        if (probe.clean_title) {
+          title = probe.clean_title;
+        }
+      }
+    } catch (_) {}
+
     // 2. Route to Remote RTX 4060 GPU Engine or Local Offline Engine
     if (state.computeMode === 'remote_gpu') {
       try {
         await runRemoteGpuAnalysis({ targetPath, browserFile: null, baseName, title });
       } catch (remoteErr) {
         hideAnalyzeOverlay();
+        const errMsg = String(remoteErr.message || remoteErr);
+        if (errMsg.includes('平台加密')) {
+          showToast(errMsg, 5200);
+          return;
+        }
         showRemoteErrorModal(
-          `${remoteErr.message || remoteErr}（目标：${normalizeRemoteUrl(state.remoteUrl) || '未填写'}）`,
+          `${errMsg}（目标：${normalizeRemoteUrl(state.remoteUrl) || '未填写'}）`,
           async () => {
             try {
               await runLocalTauriAnalysis(targetPath, baseName, title);
@@ -1489,43 +1883,33 @@ async function openTauriNativeImport() {
 async function handleBrowserImportedFile(file) {
   if (!file) return;
   state.playing = false;
-  audio.stopAllExternal(els.hiddenVideo);
+  audio.releaseAudioBuffers(els.hiddenVideo);
   updatePlayButtonUI();
 
-  const name = file.name.toLowerCase();
-  const title = file.name.replace(/\.[^.]+$/, '');
+  const decodedName = decodeDisplayTitle(file.name);
+  const name = decodedName.toLowerCase();
+  const title = decodedName.replace(/\.[^.]+$/, '');
   try {
-    if (name.endsWith('.mid') || name.endsWith('.midi') || name.endsWith('.kar')) {
+    // Check first 16 magic bytes BEFORE audio decoding (detects MThd MIDI & DRM headers!)
+    const headBuf = await file.slice(0, 16).arrayBuffer();
+    const headU8 = new Uint8Array(headBuf);
+
+    const drmMsg = detectDrmEncryptedNameOrBytes(decodedName, headU8);
+    if (drmMsg) {
+      showToast(drmMsg, 5200);
+      return;
+    }
+
+    if (name.endsWith('.mid') || name.endsWith('.midi') || name.endsWith('.kar') || hasMidiMagicBytes(headU8)) {
       const buf = await file.arrayBuffer();
-      const parsed = parseMidiFile(buf);
-      audio.audioBuffer = null;
-      audio.stemBuffers = null;
-      registerSessionSong({
-        title,
-        shortTag: 'MIDI',
-        notes: parsed,
-        duration: parsed.duration,
-        bpm: parsed.bpm,
-        sourceMode: 'synth',
-        badgeText: '本地 MIDI 9轨'
-      });
-      applyLoadedSong({
-        notes: parsed,
-        duration: parsed.duration,
-        bpm: parsed.bpm,
-        title,
-        sourceMode: 'synth',
-        badgeText: '本地 MIDI 9轨'
-      });
-      showToast(`已载入 MIDI：${file.name}`);
-      togglePlay();
+      loadMidiBytesDirectly(buf, title);
       return;
     }
 
     if (state.computeMode === 'remote_gpu') {
       try {
-        showAnalyzeOverlay(`远程 RTX 4060 解析：${file.name}`, '准备上传音视频至远程 GPU 服务...', 6);
-        await runRemoteGpuAnalysis({ targetPath: null, browserFile: file, baseName: file.name, title });
+        showAnalyzeOverlay(`远程 RTX 4060 解析：${decodedName}`, '准备上传音视频至远程 GPU 服务...', 6);
+        await runRemoteGpuAnalysis({ targetPath: null, browserFile: file, baseName: decodedName, title });
       } catch (remoteErr) {
         hideAnalyzeOverlay();
         showRemoteErrorModal(
@@ -1538,7 +1922,7 @@ async function handleBrowserImportedFile(file) {
       return;
     }
 
-    showAnalyzeOverlay(`正在本地解析：${file.name}`, '正在提取音频并执行 9 乐器端侧频谱分离与扒谱...', 12);
+    showAnalyzeOverlay(`正在本地解析：${decodedName}`, '正在提取音频并执行 9 乐器端侧频谱分离与扒谱...', 12);
     const ctx = audio.ensureCtx();
     const arrayBuf = await file.arrayBuffer();
     let decoded = null;
@@ -1546,6 +1930,12 @@ async function handleBrowserImportedFile(file) {
       decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
     } catch (_) {
       decoded = null;
+    }
+
+    if (decoded && decoded.sampleRate === 0) {
+      hideAnalyzeOverlay();
+      showToast('该文件采样率为 0，可能为平台加密格式或已损坏，请导入未加密的标准音视频', 5200);
+      return;
     }
 
     if (decoded) {
@@ -1568,19 +1958,20 @@ async function handleBrowserImportedFile(file) {
         notes: analyzed,
         duration: analyzed.duration,
         bpm: analyzed.bpm,
+        beatOffset: 0,
         title,
         sourceMode: 'audioBuffer',
         badgeText: '本地音频+9轨扒谱'
       });
       hideAnalyzeOverlay();
-      showToast(`解析完成：${file.name}（已拆分为 9 乐器轨道）`);
-      togglePlay();
+      showToast(`解析完成：${decodedName}（已拆分为 9 乐器轨道）`);
+      startPlayback();
     } else {
       const url = URL.createObjectURL(file);
       els.hiddenVideo.src = url;
       await new Promise((res, rej) => {
         els.hiddenVideo.onloadedmetadata = res;
-        els.hiddenVideo.onerror = () => rej(new Error('当前 WebView 无法解码该编码，建议桌面端安装 FFmpeg 或转为 MP3/MP4'));
+        els.hiddenVideo.onerror = () => rej(new Error('当前 WebView 无法解码该编码，若为平台加密音频请导入未加密的标准 MP3/FLAC/WAV/MP4'));
       });
       audio.attachVideoElement(els.hiddenVideo);
       audio.audioBuffer = null;
@@ -1589,13 +1980,14 @@ async function handleBrowserImportedFile(file) {
         notes: createEmptyNotes(),
         duration: els.hiddenVideo.duration || 60,
         bpm: 120,
+        beatOffset: 0,
         title,
         sourceMode: 'videoStream',
         badgeText: '视频流实时频谱'
       });
       hideAnalyzeOverlay();
-      showToast(`已载入视频流：${file.name}`);
-      togglePlay();
+      showToast(`已载入视频流：${decodedName}`);
+      startPlayback();
     }
   } catch (err) {
     hideAnalyzeOverlay();
@@ -1613,7 +2005,7 @@ async function exportCurrentSongToMidi() {
       showToast('当前没有可导出的音符轨道');
       return;
     }
-    const bytes = exportSongToMidiBytes(state.notes, state.bpm, state.title);
+    const bytes = exportSongToMidiBytes(state.notes, state.bpm, state.title, state.beatOffset || 0);
     const safeName = `${(state.title || 'aerostage_export').replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_${activeCount}tracks.mid`;
 
     if (isTauriApp && window.__TAURI__.dialog && window.__TAURI__.dialog.save) {
@@ -1667,22 +2059,75 @@ async function refreshRuntimeAndCacheUI() {
 
     els.cachedSongsList.innerHTML = '';
     for (const s of songs) {
-      const item = document.createElement('button');
-      item.type = 'button';
-      item.className = 'w-full text-left px-3 py-2 rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-slate-800 flex items-center justify-between gap-2 cursor-pointer transition';
+      const displayTitle = decodeDisplayTitle(s.title);
+      const row = document.createElement('div');
+      row.className = 'w-full px-2.5 py-2 rounded-xl bg-slate-900/80 hover:bg-slate-800/90 border border-slate-800 flex items-center justify-between gap-2 transition';
       const isGpuCached = (s.mode || '').startsWith('remote');
       const modeTag = isGpuCached
-        ? `4060 GPU · ${s.accelerator || '高精6轨'}`
+        ? `4060 · ${(s.accelerator || '').includes('RoFormer') ? 'RoFormer' : '高精6轨'}`
         : (s.mode === 'htdemucs_6s' ? 'AI 6轨' : 'DSP 6轨');
-      item.innerHTML = `
-        <div class="min-w-0">
-          <div class="text-xs font-medium text-slate-100 truncate">${s.title}</div>
-          <div class="text-[10px] text-slate-400">${formatTime(s.duration)} · ${Math.round(s.bpm)} BPM · ${modeTag} · ${s.note_count} 音符</div>
-        </div>
-        <span class="text-[10px] px-2 py-0.5 rounded-lg ${isGpuCached ? 'bg-fuchsia-500/20 text-fuchsia-200' : 'bg-cyan-500/20 text-cyan-300'} shrink-0">0秒秒开</span>
+
+      const mainBtn = document.createElement('button');
+      mainBtn.type = 'button';
+      mainBtn.className = 'flex-1 min-w-0 text-left cursor-pointer';
+      mainBtn.innerHTML = `
+        <div class="text-xs font-medium text-slate-100 truncate"></div>
+        <div class="text-[10px] text-slate-400 truncate">${formatTime(s.duration)} · ${Math.round(s.bpm)} BPM · ${modeTag} · ${s.note_count} 音符</div>
       `;
-      item.addEventListener('click', () => loadCachedSongByHash(s.song_hash, s.title));
-      els.cachedSongsList.appendChild(item);
+      mainBtn.firstElementChild.textContent = displayTitle;
+      mainBtn.addEventListener('click', () => loadCachedSongByHash(s.song_hash, displayTitle));
+
+      const actions = document.createElement('div');
+      actions.className = 'flex items-center gap-1 shrink-0';
+
+      const renameBtn = document.createElement('button');
+      renameBtn.type = 'button';
+      renameBtn.className = 'text-[10px] px-1.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer';
+      renameBtn.textContent = '重命名';
+      renameBtn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        const nextName = window.prompt('请输入新的曲目名称：', displayTitle);
+        if (!nextName || !nextName.trim() || nextName.trim() === displayTitle) return;
+        try {
+          const updated = await window.__TAURI__.core.invoke('rename_cached_song', {
+            songHash: s.song_hash,
+            newTitle: nextName.trim()
+          });
+          if (state.activeSongHash === s.song_hash) {
+            state.title = decodeDisplayTitle(updated.title);
+            syncMediaSession();
+          }
+          await refreshRuntimeAndCacheUI();
+          showToast(`已重命名为：${updated.title}`);
+        } catch (err) {
+          showToast(`重命名失败：${err}`);
+        }
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'text-[10px] px-1.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 border border-rose-500/35 cursor-pointer';
+      delBtn.textContent = '删除';
+      delBtn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        if (!window.confirm(`确定删除离线缓存「${displayTitle}」？`)) return;
+        try {
+          const freed = await window.__TAURI__.core.invoke('delete_cached_song', { songHash: s.song_hash });
+          if (state.activeSongHash === s.song_hash) {
+            loadDemo('cyber_rock');
+          }
+          await refreshRuntimeAndCacheUI();
+          showToast(`已删除「${displayTitle}」，释放 ${(freed / 1048576).toFixed(1)} MB`);
+        } catch (err) {
+          showToast(`删除缓存失败：${err}`);
+        }
+      });
+
+      actions.appendChild(renameBtn);
+      actions.appendChild(delBtn);
+      row.appendChild(mainBtn);
+      row.appendChild(actions);
+      els.cachedSongsList.appendChild(row);
     }
   } catch (err) {
     els.runtimeSummary.textContent = `状态读取失败：${err}`;
@@ -1720,6 +2165,7 @@ function syncDynamicLayoutMetrics() {
     }
   }
 
+  renderModeBadge();
   stage3d.resize();
   if (state.viewMode === '2d') daw2d.resize();
   if (state.viewMode === 'ripx') ripxView.resize();
@@ -1945,7 +2391,7 @@ if (els.ripxZoomYSlider) {
 if (els.ripxPartialsToggle) {
   els.ripxPartialsToggle.addEventListener('click', () => {
     state.ripx.showPartials = !state.ripx.showPartials;
-    els.ripxPartialsToggle.textContent = state.ripx.showPartials ? '全谐波: 开' : '全谐波: 关';
+    els.ripxPartialsToggle.textContent = state.ripx.showPartials ? '泛音细线: 开' : '泛音细线: 关';
     els.ripxPartialsToggle.className = state.ripx.showPartials
       ? 'pill-btn text-[11px] px-2 py-1 rounded-lg bg-fuchsia-500/20 text-fuchsia-200 border border-fuchsia-400/40 whitespace-nowrap cursor-pointer'
       : 'pill-btn text-[11px] px-2 py-1 rounded-lg bg-slate-800 text-slate-400 border border-slate-700 whitespace-nowrap cursor-pointer';
@@ -2025,6 +2471,10 @@ els.songSelect.addEventListener('change', async (e) => {
   if (val.startsWith('session:')) {
     activeSongLoadToken++;
     state.activeSongHash = null;
+    state.pendingDrumStemPaths = null;
+    state.drumSubStemsLoaded = false;
+    state.hasDrumSubStems = false;
+    audio.releaseAudioBuffers(els.hiddenVideo);
     const sid = val.slice(8);
     const item = (state.sessionSongs || []).find((s) => s.id === sid);
     if (item) {
@@ -2039,12 +2489,13 @@ els.songSelect.addEventListener('change', async (e) => {
         notes: cloned,
         duration: item.duration,
         bpm: item.bpm,
+        beatOffset: 0,
         title: item.title,
         sourceMode: item.sourceMode,
         badgeText: item.badgeText
       });
-      showToast(`已切换：${item.title}`);
-      togglePlay();
+      showToast(`已切换：${decodeDisplayTitle(item.title)}`);
+      startPlayback();
     }
     return;
   }
@@ -2091,6 +2542,7 @@ els.mixModeBtn.addEventListener('click', () => {
   const idx = MIX_MODES.indexOf(state.mixMode);
   state.mixMode = MIX_MODES[(idx + 1) % MIX_MODES.length];
   updateMixModeUI();
+  syncTrackButtonsUI();
   if (state.playing && state.sourceMode === 'tauriStems') {
     audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
   } else {
@@ -2163,11 +2615,42 @@ els.ecoToggle.addEventListener('click', () => {
 // Settings Modal
 els.settingsBtn.addEventListener('click', () => {
   syncEngineModeUI();
+  syncMobileSystemSettingsUI();
   els.settingsModal.classList.remove('hidden');
   els.settingsModal.classList.add('flex');
   refreshRuntimeAndCacheUI();
   refreshLocal4060HostUI();
 });
+
+// Mobile System Controls (Auto-Rotate / Background Auto-Pause / Battery Optimization)
+if (els.autoRotateToggle) {
+  els.autoRotateToggle.addEventListener('click', () => {
+    state.autoRotate = !state.autoRotate;
+    saveEngineConfig();
+    applyAutoRotateSetting(true);
+    syncMobileSystemSettingsUI();
+    showToast(state.autoRotate ? '已开启屏幕自动旋转（可自由切换横竖屏）' : '已锁定当前屏幕方向');
+  });
+}
+if (els.bgAutoPauseToggle) {
+  els.bgAutoPauseToggle.addEventListener('click', () => {
+    state.autoPauseOnBackground = !state.autoPauseOnBackground;
+    saveEngineConfig();
+    syncMobileSystemSettingsUI();
+    showToast(state.autoPauseOnBackground ? '已开启切后台自动暂停播放（更省电）' : '已允许切后台继续播放音乐');
+  });
+}
+if (els.batteryOptBtn) {
+  els.batteryOptBtn.addEventListener('click', () => {
+    const ab = getAndroidBridge();
+    if (ab && typeof ab.openBatteryOptimizationSettings === 'function') {
+      ab.openBatteryOptimizationSettings();
+      setTimeout(syncMobileSystemSettingsUI, 1500);
+    } else {
+      showToast('请在手机系统设置 → 应用电池管理中开启「无限制/允许后台运行」');
+    }
+  });
+}
 els.settingsCloseBtn.addEventListener('click', () => {
   els.settingsModal.classList.add('hidden');
   els.settingsModal.classList.remove('flex');
@@ -2433,9 +2916,10 @@ window.addEventListener('keydown', (e) => {
 });
 
 // =============================================================================
-// 10. MAIN ANIMATION LOOP
+// 10. MAIN ANIMATION LOOP + BACKGROUND LIFECYCLE + MEDIASESSION CONTROLS
 // =============================================================================
 let lastDrawTime = 0;
+let rafId = null;
 
 function onTriggerNote(instId, note) {
   const shouldPlaySynth = state.sourceMode === 'synth'
@@ -2450,8 +2934,70 @@ function onTriggerNote(instId, note) {
   audio.playNote(instId, note, (state.volumes[instId] ?? 1.0) * gainScale);
 }
 
+function stopAnimationLoop() {
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+}
+
+function startAnimationLoop() {
+  if (rafId !== null || document.hidden) return;
+  lastDrawTime = 0;
+  rafId = requestAnimationFrame(animate);
+}
+
+function switchPlaylistTrack(delta) {
+  const sel = els.songSelect;
+  if (!sel || sel.options.length === 0) return;
+  const idx = Math.max(0, sel.selectedIndex);
+  const nextIdx = (idx + delta + sel.options.length) % sel.options.length;
+  sel.selectedIndex = nextIdx;
+  sel.dispatchEvent(new Event('change'));
+}
+
+function handleMediaAction(action, value) {
+  if (action === 'play') startPlayback();
+  else if (action === 'pause') pausePlayback();
+  else if (action === 'prev') switchPlaylistTrack(-1);
+  else if (action === 'next') switchPlaylistTrack(1);
+  else if (action === 'seek' && typeof value === 'number' && Number.isFinite(value)) seekTo(value);
+}
+
+window.__AEROSTAGE_MEDIA_ACTION__ = handleMediaAction;
+
+if ('mediaSession' in navigator) {
+  try {
+    navigator.mediaSession.setActionHandler('play', () => handleMediaAction('play'));
+    navigator.mediaSession.setActionHandler('pause', () => handleMediaAction('pause'));
+    navigator.mediaSession.setActionHandler('previoustrack', () => handleMediaAction('prev'));
+    navigator.mediaSession.setActionHandler('nexttrack', () => handleMediaAction('next'));
+    navigator.mediaSession.setActionHandler('seekto', (details) => {
+      if (details && typeof details.seekTime === 'number') handleMediaAction('seek', details.seekTime);
+    });
+  } catch (_) {}
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    // Always suspend 3D/2D canvas rAF while in background to save battery & heat!
+    stopAnimationLoop();
+    // Auto-pause music playback if enabled (AI analysis stays 100% alive in Rust + KeepAliveService!)
+    if (state.autoPauseOnBackground && state.playing && !state.isAnalyzing) {
+      pausePlayback();
+    }
+  } else {
+    startAnimationLoop();
+    syncMobileSystemSettingsUI();
+  }
+});
+
 function animate(now) {
-  requestAnimationFrame(animate);
+  if (document.hidden) {
+    rafId = null;
+    return;
+  }
+  rafId = requestAnimationFrame(animate);
   if (state.ecoMode && now - lastDrawTime < 32) return;
   const dt = Math.min(0.05, (now - (lastDrawTime || now)) / 1000);
   lastDrawTime = now;
@@ -2477,9 +3023,7 @@ function animate(now) {
       seekTo(state.loopA);
     } else if (state.currentTime >= state.duration) {
       state.currentTime = state.duration;
-      state.playing = false;
-      audio.stopAllExternal(els.hiddenVideo);
-      updatePlayButtonUI();
+      pausePlayback();
     }
 
     els.seekSlider.value = state.currentTime;
@@ -2518,6 +3062,8 @@ function animate(now) {
 // =============================================================================
 buildInstrumentMixerUI();
 syncEngineModeUI();
+syncMobileSystemSettingsUI();
+applyAutoRotateSetting(false);
 loadDemo('cyber_rock');
 syncTrackButtonsUI();
 syncDynamicLayoutMetrics();
@@ -2525,4 +3071,4 @@ stage3d.applyCamera(1);
 if (isTauriApp) {
   refreshRuntimeAndCacheUI();
 }
-requestAnimationFrame(animate);
+startAnimationLoop();

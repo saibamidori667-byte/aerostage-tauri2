@@ -84,6 +84,9 @@ pub struct AnalysisResult {
     pub title: String,
     pub duration: f32,
     pub bpm: f32,
+    /// Beat 1 phase offset in seconds `[0, 60/bpm)` so exported MIDI lands squarely on DAW bar lines.
+    #[serde(default)]
+    pub beat_offset: f32,
     pub mode: String,        // "htdemucs_6s" | "fast_dsp" | "remote_gpu_bs_roformer"
     pub accelerator: String, // "DirectML" | "CoreML" | "NNAPI" | "CPU" | "Rust DSP"
     pub stems: StemPaths,
@@ -305,6 +308,28 @@ pub fn clear_song_cache(base_cache: &Path) -> Result<u64> {
     Ok(freed)
 }
 
+pub fn rename_cached_song(base_cache: &Path, cache_key: &str, new_title: &str) -> Result<AnalysisResult> {
+    let trimmed = new_title.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("歌曲名称不能为空");
+    }
+    let mut parsed = load_cached_result(base_cache, cache_key)
+        .ok_or_else(|| anyhow::anyhow!("未找到该曲目的离线缓存"))?;
+    parsed.title = trimmed.chars().take(120).collect();
+    save_cached_result(base_cache, &parsed)?;
+    Ok(parsed)
+}
+
+pub fn delete_cached_song(base_cache: &Path, cache_key: &str) -> Result<u64> {
+    let dir = song_cache_dir(base_cache, cache_key);
+    if !dir.exists() {
+        return Ok(0);
+    }
+    let freed = dir_size_bytes(&dir);
+    fs::remove_dir_all(&dir)?;
+    Ok(freed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +359,7 @@ mod tests {
             title: "RTX 4060 Studio Test".to_string(),
             duration: 120.0,
             bpm: 124.0,
+            beat_offset: 0.125,
             mode: "remote_gpu_bs_roformer".to_string(),
             accelerator: "RTX 4060 8GB (FP16)".to_string(),
             stems: StemPaths {

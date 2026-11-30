@@ -1,5 +1,16 @@
 import { INSTRUMENTS, BLACK_NOTE_SET, formatTime, midiToName } from './instruments.js';
 
+function lowerBoundBy(arr, target, key) {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid][key] < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 // Draw order: background pads/harmony first, lead guitar/piano/vocals on top
 const RIPX_DRAW_ORDER = ['strings', 'brass', 'woodwind', 'bass', 'synth', 'piano', 'guitar', 'vocals'];
 
@@ -157,22 +168,36 @@ export class RipxRibbonView {
 
   syncLayersPanel() {
     if (!this.layersList) return;
+    const isAiStemMode = this.state.sourceMode === 'tauriStems' && this.state.mixMode !== 'synth';
     for (const inst of INSTRUMENTS) {
       const cntEl = this.layersList.querySelector(`[data-ripx-cnt="${inst.id}"]`);
       const list = this.state.notes[inst.id] || [];
       if (cntEl) cntEl.textContent = `${list.length}`;
+      const isEmptyTrack = isAiStemMode && list.length === 0;
 
       const mBtn = this.layersList.querySelector(`[data-ripx-m="${inst.id}"]`);
       if (mBtn) {
-        mBtn.className = this.state.mute[inst.id]
-          ? 'w-5 h-5 rounded text-[10px] font-bold bg-rose-500 text-white cursor-pointer'
-          : 'w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer';
+        mBtn.disabled = isEmptyTrack;
+        mBtn.title = isEmptyTrack ? '空轨（0 音符）' : '静音';
+        if (isEmptyTrack) {
+          mBtn.className = 'w-5 h-5 rounded text-[10px] font-bold bg-slate-900/60 text-slate-600 opacity-35 cursor-not-allowed';
+        } else {
+          mBtn.className = this.state.mute[inst.id]
+            ? 'w-5 h-5 rounded text-[10px] font-bold bg-rose-500 text-white cursor-pointer'
+            : 'w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer';
+        }
       }
       const sBtn = this.layersList.querySelector(`[data-ripx-s="${inst.id}"]`);
       if (sBtn) {
-        sBtn.className = this.state.solo === inst.id
-          ? 'w-5 h-5 rounded text-[10px] font-bold bg-amber-400 text-slate-950 cursor-pointer'
-          : 'w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer';
+        sBtn.disabled = isEmptyTrack;
+        sBtn.title = isEmptyTrack ? '空轨（0 音符）' : '独奏';
+        if (isEmptyTrack) {
+          sBtn.className = 'w-5 h-5 rounded text-[10px] font-bold bg-slate-900/60 text-slate-600 opacity-35 cursor-not-allowed';
+        } else {
+          sBtn.className = this.state.solo === inst.id
+            ? 'w-5 h-5 rounded text-[10px] font-bold bg-amber-400 text-slate-950 cursor-pointer'
+            : 'w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer';
+        }
       }
       const row = this.layersList.querySelector(`[data-ripx-layer="${inst.id}"]`);
       if (row) {
@@ -483,15 +508,16 @@ export class RipxRibbonView {
     const visStartT = startSec - 1.5;
     const visEndT = endSec + 1.0;
 
-    // 4. Percussion Impulse Strips (Kick / Snare / Hi-Hat) respecting individual sub-layer M/S
+    // 4. Percussion Impulse Strips (O(log N) binary-search visible window)
     const drums = this.state.notes.drums || [];
     if (drums.length > 0) {
       const kickOn = this._isDrumPieceAudible('kick');
       const snareOn = this._isDrumPieceAudible('snare');
       const hatOn = this._isDrumPieceAudible('hihat');
-      for (let i = 0; i < drums.length; i++) {
+      const dStart = lowerBoundBy(drums, visStartT, 'time');
+      for (let i = dStart; i < drums.length; i++) {
         const d = drums[i];
-        if (d.time < visStartT || d.time > visEndT) continue;
+        if (d.time > visEndT) break;
         const x = keyW + d.time * pxPerSec - scrollX;
         const w = Math.max(4, Math.min(18, (d.duration || 0.1) * pxPerSec * 0.45));
         let y;
@@ -517,15 +543,20 @@ export class RipxRibbonView {
       ctx.globalAlpha = 1.0;
     }
 
-    // 5A. High-Density Loudness-Shaded Full-Harmonic Partial Tapestry (`state.ripxPartials`)
-    // "The brighter its color, the louder it is" — organic glides, overtones & ambient shadows!
+    // 5A. Read-Only Visual Harmonic Overtones (`state.ripxPartials`) — subtle translucent lines
+    // so clickable/draggable fundamental ribbons in 5B stand out cleanly with zero confusion!
     const partials = this.state.ripxPartials || [];
     if (this.state.ripx.showPartials && partials.length > 0) {
-      for (let i = 0; i < partials.length; i++) {
+      const pStart = lowerBoundBy(partials, visStartT - 12.0, 't');
+      for (let i = pStart; i < partials.length; i++) {
         const p = partials[i];
+        if (p.t > visEndT) break;
         const pEnd = p.t + p.d;
-        if (pEnd < visStartT || p.t > visEndT) continue;
+        if (pEnd < visStartT) continue;
         if (p.m < visMidiLo - 2 || p.m > visMidiHi + 2) continue;
+        // Strict empty-track guard: never render unclickable ghost partials for a 0-note track!
+        const instNotes = this.state.notes[p.inst];
+        if (!instNotes || instNotes.length === 0) continue;
         const inst = INST_BY_ID[p.inst];
         if (!inst) continue;
         const audible = isTrackAudible(p.inst);
@@ -534,9 +565,9 @@ export class RipxRibbonView {
 
         const loud = Math.max(0.08, Math.min(1.0, p.v || 0.5));
         const isHit = audible && t >= p.t && t <= pEnd;
-        // Loudness -> brightness curve: dim ghosts for soft overtones/reverb, luminous ribbons for strong leads
-        const fillAlpha = !audible ? 0.035 : Math.min(0.76, (0.08 + 0.52 * loud * loud) * (isHit ? 1.35 : 1.0));
-        const maxHalfH = Math.max(1.6, Math.min(rowH * 0.44, (0.14 + 0.28 * loud) * rowH));
+        // Lower translucent opacity & thinner stroke visually separates read-only overtones from clickable notes
+        const fillAlpha = !audible ? 0.02 : Math.min(0.32, (0.04 + 0.22 * loud * loud) * (isHit ? 1.25 : 1.0));
+        const maxHalfH = Math.max(1.0, Math.min(rowH * 0.24, (0.08 + 0.14 * loud) * rowH));
 
         ctx.globalAlpha = fillAlpha;
         ctx.fillStyle = isHit ? inst.glow : inst.color;
@@ -545,7 +576,7 @@ export class RipxRibbonView {
           const pt = pts[k];
           const px = keyW + (p.t + pt[0]) * pxPerSec - scrollX;
           const py = this._midiToY(pt[1], H);
-          const hh = Math.max(1.2, maxHalfH * (0.28 + 0.72 * pt[2]));
+          const hh = Math.max(0.8, maxHalfH * (0.30 + 0.70 * pt[2]));
           if (k === 0) ctx.moveTo(px, py - hh);
           else ctx.lineTo(px, py - hh);
         }
@@ -553,16 +584,16 @@ export class RipxRibbonView {
           const pt = pts[k];
           const px = keyW + (p.t + pt[0]) * pxPerSec - scrollX;
           const py = this._midiToY(pt[1], H);
-          const hh = Math.max(1.2, maxHalfH * (0.28 + 0.72 * pt[2]));
+          const hh = Math.max(0.8, maxHalfH * (0.30 + 0.70 * pt[2]));
           ctx.lineTo(px, py + hh);
         }
         ctx.closePath();
         ctx.fill();
 
-        if (audible && loud >= 0.30) {
-          ctx.globalAlpha = Math.min(0.88, 0.22 + 0.62 * loud);
+        if (audible && loud >= 0.35) {
+          ctx.globalAlpha = Math.min(0.36, 0.10 + 0.24 * loud);
           ctx.strokeStyle = isHit ? '#ffffff' : inst.glow;
-          ctx.lineWidth = isHit ? 1.5 : 0.9;
+          ctx.lineWidth = 0.75;
           ctx.beginPath();
           for (let k = 0; k < pts.length; k++) {
             const pt = pts[k];
@@ -577,10 +608,9 @@ export class RipxRibbonView {
       ctx.globalAlpha = 1.0;
     }
 
-    // 5B. Interactive Selectable Foreground Notes (Editable with Pitch-Drag / Harmonic Resynthesis)
+    // 5B. Interactive Selectable Foreground Fundamental Ribbons (O(log N) binary-search scan!)
     this._hitBoxes.length = 0;
     const activePianoKeys = new Map();
-    const hasPartialsLayer = this.state.ripx.showPartials && partials.length > 0;
 
     for (let li = 0; li < RIPX_DRAW_ORDER.length; li++) {
       const instId = RIPX_DRAW_ORDER[li];
@@ -589,12 +619,14 @@ export class RipxRibbonView {
       const notes = this.state.notes[instId] || [];
       if (notes.length === 0) continue;
       const audible = isTrackAudible(instId);
+      const nStart = lowerBoundBy(notes, visStartT - 8.5, 'time');
 
-      for (let i = 0; i < notes.length; i++) {
+      for (let i = nStart; i < notes.length; i++) {
         const n = notes[i];
+        if (n.time > visEndT) break;
         const dur = n.duration || 0.18;
         const nEnd = n.time + dur;
-        if (nEnd < visStartT || n.time > visEndT) continue;
+        if (nEnd < visStartT) continue;
         if (n.midi < visMidiLo - 2 || n.midi > visMidiHi + 2) continue;
 
         const x0 = keyW + n.time * pxPerSec - scrollX;
@@ -603,7 +635,7 @@ export class RipxRibbonView {
         const isHit = audible && t >= n.time && t <= nEnd;
         const isSel = this.selected && this.selected.note === n && this.selected.instId === instId;
         const vel = Math.max(0.25, Math.min(1.0, n.velocity || 0.75));
-        const maxHalfH = Math.max(2.4, Math.min(rowH * 0.46, (0.24 + 0.22 * vel) * rowH));
+        const maxHalfH = Math.max(2.6, Math.min(rowH * 0.48, (0.28 + 0.22 * vel) * rowH));
 
         if (isHit) activePianoKeys.set(n.midi, inst.color);
 
@@ -611,9 +643,9 @@ export class RipxRibbonView {
         let minY = yBase - maxHalfH;
         let maxY = yBase + maxHalfH;
 
-        // Slightly softer body when full-harmonic partials already illuminate the background
-        const baseAlpha = hasPartialsLayer ? (0.34 + 0.42 * vel) : (0.50 + 0.36 * vel);
-        ctx.globalAlpha = !audible ? 0.08 : (isHit || isSel ? 0.96 : baseAlpha);
+        // Crisp high-contrast fundamental ribbons clearly distinguishable from dim background partials
+        const baseAlpha = 0.64 + 0.30 * vel;
+        ctx.globalAlpha = !audible ? 0.08 : (isHit || isSel ? 0.98 : baseAlpha);
         ctx.fillStyle = isHit ? inst.glow : inst.color;
 
         if (curve && curve.length >= 2) {

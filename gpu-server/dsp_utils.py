@@ -345,20 +345,49 @@ def compute_rms(mono: np.ndarray) -> float:
     return val if math.isfinite(val) else 0.0
 
 
+def compute_p95_window_rms(mono: np.ndarray, sr: int = 44100) -> float:
+    """
+    Computes the 95th-percentile 1-second active-window RMS of a mono signal.
+    Prevents sparse bridge/intro instruments (e.g. a 12-second piano interlude in a 4-minute song)
+    from being falsely silenced by whole-song average RMS dilution.
+    """
+    if mono.size == 0:
+        return 0.0
+    clean = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0)
+    win = max(1, int(sr))
+    if clean.size < win * 2:
+        return compute_rms(clean)
+
+    n_full = clean.size // win
+    trimmed = clean[: n_full * win].reshape(n_full, win)
+    win_rms = np.sqrt(np.mean(trimmed.astype(np.float64) ** 2, axis=1))
+    rem = clean[n_full * win :]
+    if rem.size >= win // 4:
+        tail_r = float(np.sqrt(np.mean(rem.astype(np.float64) ** 2)))
+        win_rms = np.append(win_rms, tail_r)
+    win_rms = np.nan_to_num(win_rms, nan=0.0, posinf=0.0, neginf=0.0)
+    val = float(np.percentile(win_rms, 95))
+    return val if math.isfinite(val) else 0.0
+
+
 def prepare_gated_normalized_stem(
     mono: np.ndarray,
     mix_rms: float,
     hard_cutoff_db: float = -26.0,
     normalize_peak: bool = True,
     frame_gate_db: float = -35.0,
+    sr: int = 44100,
+    allow_short_solo: bool = True,
 ) -> Dict[str, Any]:
     """
     Stage 2 pre-conditioning:
-    1. Relative RMS gate vs whole-mix RMS (< hard_cutoff_db -> skip empty stem).
-    2. Dynamic frame noise gate (20ms frames with 1-frame holdover + 4ms smooth ramp;
-       -42 dB for high-dynamic-range piano so soft intro/verse piano isn't cut by loud chorus peaks).
+    1. Active-window P95 RMS gate (1-second windows) vs whole-mix P95 RMS:
+       an instrument audible for even a brief solo/bridge is kept intact, while true empty/bleed
+       stems (< hard_cutoff_db) are cleanly zeroed.
+    2. Dynamic 20ms frame noise gate (1-frame holdover + 4ms smooth ramp; -35 dB default,
+       -42 dB for high-dynamic-range piano so soft passages aren't cut by loud chorus peaks).
     3. Peak normalization to 0.92 for optimal neural transcriber SNR while retaining
-       unnormalized `gated_raw` for true physical-energy cross-track deduplication!
+       unnormalized `gated_raw` for true physical-energy cross-track deduplication.
     """
     if mono.size == 0 or mix_rms < 1e-6:
         empty = np.zeros(0, dtype=np.float32)
@@ -370,7 +399,18 @@ def prepare_gated_normalized_stem(
             "thresh_boost": 0.25,
         }
 
-    stem_rms = compute_rms(mono)
+    clean = np.nan_to_num(mono, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+    stem_rms = compute_p95_window_rms(clean, sr=sr)
+    # On long tracks (>60s), also rescue dedicated instrument solos lasting 3–10 seconds
+    # (which fall above the 95th percentile count) with a conservative -4 dB margin against bleed.
+    win_1s = max(1, int(sr))
+    if allow_short_solo and clean.size >= win_1s * 60:
+        n_full = clean.size // win_1s
+        w_rms = np.sqrt(np.mean(clean[: n_full * win_1s].reshape(n_full, win_1s).astype(np.float64) ** 2, axis=1))
+        if w_rms.size >= 3:
+            third_loudest = float(np.partition(w_rms, -3)[-3])
+            stem_rms = max(stem_rms, third_loudest * 0.631)  # -4 dB safety margin
+
     rel_db = 20.0 * math.log10((stem_rms + 1e-9) / (mix_rms + 1e-9))
     if stem_rms < 1e-4 or rel_db < hard_cutoff_db:
         empty = np.zeros(0, dtype=np.float32)
@@ -390,8 +430,8 @@ def prepare_gated_normalized_stem(
 
     # Dynamic 20ms frame noise gate
     win = 882  # 20ms @ 44.1 kHz
-    n_frames = (mono.size + win - 1) // win
-    padded = np.pad(mono, (0, n_frames * win - mono.size))
+    n_frames = (clean.size + win - 1) // win
+    padded = np.pad(clean, (0, n_frames * win - clean.size))
     frames = padded.reshape(n_frames, win)
     frame_rms = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
     peak_rms = float(np.max(frame_rms)) if frame_rms.size else 0.0
@@ -404,10 +444,10 @@ def prepare_gated_normalized_stem(
         active_dilated[:-1] |= active[1:]
         active = active_dilated
 
-    gain = np.repeat(active.astype(np.float32), win)[: mono.size]
+    gain = np.repeat(active.astype(np.float32), win)[: clean.size]
     kernel = np.ones(176, dtype=np.float32) / 176.0  # 4ms smooth ramp
     gain = np.convolve(gain, kernel, mode="same")
-    gated_raw = (mono * gain).astype(np.float32)
+    gated_raw = (clean * gain).astype(np.float32)
 
     if normalize_peak:
         peak = float(np.max(np.abs(gated_raw))) if gated_raw.size else 0.0

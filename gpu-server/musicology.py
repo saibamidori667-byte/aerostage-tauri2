@@ -205,31 +205,88 @@ def track_beats_and_bpm(
 
 
 # =============================================================================
-# 2. 1/16TH-NOTE GRID 75% SOFT QUANTIZATION
+# 2. BEAT-1 PHASE ALIGNMENT + 1/16TH-NOTE GRID 75% SOFT QUANTIZATION
 # =============================================================================
-def build_16th_grid(beat_times: np.ndarray, bpm: float, duration: float) -> np.ndarray:
-    """Builds a monotonically increasing 1/16th-note grid interpolated across tracked beats."""
+def compute_beat_offset(beat_times: np.ndarray, bpm: float) -> float:
+    """
+    Computes Beat 1 phase offset in [0, beat_sec) from tracked beats using circular mean
+    anchored to beat_times[0]. Aligning exported MIDI to this beat_offset eliminates the
+    ~0.25-beat bar-line drift when importing into FL Studio / Ableton Live.
+    """
+    raw_bpm = float(bpm) if (bpm is not None and math.isfinite(float(bpm)) and float(bpm) > 0) else 120.0
+    safe_bpm = max(50.0, min(220.0, raw_bpm))
+    beat_sec = 60.0 / safe_bpm
+    if beat_times is None:
+        return 0.0
+    beats = np.asarray(beat_times, dtype=np.float64)
+    if beats.size == 0:
+        return 0.0
+    beats = np.sort(beats[np.isfinite(beats) & (beats >= 0.0)])
+    if beats.size == 0:
+        return 0.0
+    if beats.size < 3:
+        return round(float(beats[0] % beat_sec), 4)
+    phases = np.mod(beats, beat_sec)
+    ang = 2.0 * np.pi * phases / beat_sec
+    s_mean = float(np.mean(np.sin(ang)))
+    c_mean = float(np.mean(np.cos(ang)))
+    if (s_mean * s_mean + c_mean * c_mean) < 0.04:
+        # Tempo drifted strongly; anchor directly to Beat 1 timestamp modulo beat_sec
+        return round(float(beats[0] % beat_sec), 4)
+    mean_ang = math.atan2(s_mean, c_mean)
+    if mean_ang < 0.0:
+        mean_ang += 2.0 * np.pi
+    offset = mean_ang * beat_sec / (2.0 * np.pi)
+    if offset >= beat_sec - 1e-4:
+        offset = 0.0
+    return round(float(offset), 4)
+
+
+def build_16th_grid(
+    beat_times: np.ndarray,
+    bpm: float,
+    duration: float,
+    beat_offset: float = 0.0,
+) -> np.ndarray:
+    """Builds a monotonically increasing 1/16th-note grid phase-aligned to Beat 1 (`beat_offset`)."""
     raw_bpm = float(bpm) if (bpm is not None and math.isfinite(float(bpm)) and float(bpm) > 0) else 120.0
     safe_bpm = max(50.0, min(220.0, raw_bpm))
     safe_dur = float(duration) if (duration is not None and math.isfinite(float(duration)) and float(duration) > 0) else 10.0
-    step_16th = 60.0 / safe_bpm / 4.0
+    beat_sec = 60.0 / safe_bpm
+    step_16th = beat_sec / 4.0
+    safe_off = float(beat_offset) % beat_sec if math.isfinite(float(beat_offset)) else 0.0
 
     if beat_times is None or beat_times.size < 2:
-        n = max(4, int(math.ceil((safe_dur + 1.0) / step_16th)) + 1)
-        return np.arange(n, dtype=np.float64) * step_16th
+        n = max(4, int(math.ceil((safe_dur + 1.0) / step_16th)) + 2)
+        grid = safe_off + np.arange(-4, n, dtype=np.float64) * step_16th
+        return np.unique(grid[grid >= 0.0])
 
     beats = np.asarray(beat_times, dtype=np.float64)
     beats = np.sort(beats[np.isfinite(beats)])
     if beats.size < 2:
-        n = max(4, int(math.ceil((safe_dur + 1.0) / step_16th)) + 1)
-        return np.arange(n, dtype=np.float64) * step_16th
+        n = max(4, int(math.ceil((safe_dur + 1.0) / step_16th)) + 2)
+        grid = safe_off + np.arange(-4, n, dtype=np.float64) * step_16th
+        return np.unique(grid[grid >= 0.0])
+
+    # Gently pull each beat point's fractional residual toward the coherent beat_offset phase
+    # when the track is steady-tempo (median IBI within +/- 4% of beat_sec), eliminating micro-jitter!
+    diffs = np.diff(beats)
+    if diffs.size >= 3 and abs(float(np.median(diffs)) - beat_sec) <= beat_sec * 0.04:
+        k_idx = np.round((beats - safe_off) / beat_sec)
+        ideal = safe_off + k_idx * beat_sec
+        err = ideal - beats
+        # Blend 65% toward steady-phase beat line when within 45ms so DAW bar lines stay razor-tight
+        close = np.abs(err) <= 0.045
+        beats = np.where(close, beats + 0.65 * err, beats)
+        beats = np.sort(beats)
+
     grid_pts: List[float] = []
 
-    # Extend backward to t = 0
+    # Extend backward while t >= 0.0 anchored strictly to beats[0] phase (never clamp negative ticks to 0.0!)
     t = float(beats[0]) - step_16th
     pre: List[float] = []
-    while t >= -step_16th * 0.5:
-        pre.append(max(0.0, t))
+    while t >= 0.0:
+        pre.append(t)
         t -= step_16th
     grid_pts.extend(reversed(pre))
 
@@ -245,7 +302,7 @@ def build_16th_grid(beat_times: np.ndarray, bpm: float, duration: float) -> np.n
 
     # Extend forward past end of track
     t = float(beats[-1])
-    end_limit = max(duration, t) + step_16th * 8.0
+    end_limit = max(safe_dur, t) + step_16th * 8.0
     while t <= end_limit:
         grid_pts.append(t)
         t += step_16th
@@ -332,6 +389,123 @@ def soft_quantize_drums_16th(
 # =============================================================================
 # 3. LEGATO MERGE + FAITHFUL 6-STEM ROUTING + CROSS-TRACK DEDUPLICATION
 # =============================================================================
+def enforce_piano_rearticulation_gap(
+    notes: List[Dict[str, Any]],
+    gap_sec: float = 0.014,
+    min_dur: float = 0.035,
+) -> List[Dict[str, Any]]:
+    """
+    Preserves crisp rapid repeated piano strikes (e.g. Rush E):
+    - NEVER merges consecutive same-pitch piano notes.
+    - If two adjacent same-pitch notes touch or overlap, trims the earlier note to leave a
+      clean 14ms key-rebound gap so 3D piano keys visibly bounce on every strike.
+    """
+    if not notes:
+        return []
+    ordered = sorted(notes, key=lambda n: (int(n["midi"]), float(n["time"]), -float(n["velocity"])))
+    cleaned: List[Dict[str, Any]] = []
+    for raw in ordered:
+        n = dict(raw)
+        if cleaned and int(cleaned[-1]["midi"]) == int(n["midi"]):
+            prev = cleaned[-1]
+            dt = float(n["time"]) - float(prev["time"])
+            # Collapse exact/sub-18ms duplicate triggers of the same strike
+            if dt <= gap_sec + 0.004:
+                if float(n["velocity"]) > float(prev["velocity"]):
+                    cleaned[-1] = n
+                continue
+            max_prev_dur = dt - gap_sec
+            if float(prev["duration"]) > max_prev_dur:
+                trimmed = max(min_dur, max_prev_dur)
+                if trimmed >= dt - 0.004:
+                    trimmed = max(0.018, dt - gap_sec)
+                prev["duration"] = round(trimmed, 4)
+                if prev.get("pitch_curve"):
+                    prev["pitch_curve"] = [
+                        pt for pt in prev["pitch_curve"] if float(pt[0]) <= trimmed + 0.005
+                    ] or prev["pitch_curve"][:1]
+        if float(n["duration"]) >= 0.032:
+            cleaned.append(n)
+    cleaned.sort(key=lambda x: float(x["time"]))
+    return cleaned
+
+
+def promote_sweep_partials_to_synth_notes(
+    synth_notes: List[Dict[str, Any]],
+    ripx_partials: Optional[List[Dict[str, Any]]],
+    max_promoted: int = 80,
+) -> List[Dict[str, Any]]:
+    """
+    Promotes strong continuous pitch-sweep / siren / glissando partials from `other` -> `synth`
+    into real clickable/editable `synth` NoteEvents (with full continuous pitch_curve) when
+    discrete pitch transcribers miss rapidly gliding non-diatonic sweeps.
+    """
+    if not ripx_partials:
+        return synth_notes
+
+    cands: List[Tuple[float, Dict[str, Any], float, float]] = []
+    for p in ripx_partials:
+        if p.get("inst") != "synth":
+            continue
+        pts = p.get("c") or []
+        dur = float(p.get("d", 0.0))
+        vel = float(p.get("v", 0.0))
+        if len(pts) < 4 or dur < 0.25 or vel < 0.35:
+            continue
+        pitches = [float(pt[1]) for pt in pts if len(pt) >= 3 and math.isfinite(float(pt[1]))]
+        if len(pitches) < 4:
+            continue
+        span = max(pitches) - min(pitches)
+        if span < 1.2:
+            continue
+        cands.append((vel * math.sqrt(dur) * min(3.0, span), p, pitches[0], span))
+
+    if not cands:
+        return synth_notes
+
+    cands.sort(key=lambda x: -x[0])
+    out = list(synth_notes)
+    promoted = 0
+    for _, p, start_m, _ in cands:
+        if promoted >= max_promoted:
+            break
+        t0 = float(p["t"])
+        dur = min(8.0, float(p["d"]))
+        midi = max(24, min(108, int(round(start_m))))
+        # Skip if synth already has a note overlapping this sweep region
+        overlap = any(
+            abs(float(n["midi"]) - midi) <= 3
+            and float(n["time"]) <= t0 + dur + 0.12
+            and float(n["time"]) + float(n["duration"]) >= t0 - 0.12
+            for n in out
+        )
+        if overlap:
+            continue
+        curve = [
+            [
+                round(float(pt[0]), 3),
+                round(float(pt[1]) - float(midi), 3),
+                round(max(0.18, min(1.0, float(pt[2]))), 2),
+            ]
+            for pt in p["c"]
+            if len(pt) >= 3
+        ]
+        out.append(
+            {
+                "midi": midi,
+                "time": round(t0, 4),
+                "duration": round(dur, 4),
+                "velocity": round(max(0.42, min(0.94, float(p["v"]) * 0.88)), 4),
+                "pitch_curve": curve,
+            }
+        )
+        promoted += 1
+
+    if promoted > 0:
+        out.sort(key=lambda x: float(x["time"]))
+    return out
+
+
 def merge_legato_notes(notes: List[Dict[str, Any]], max_gap_sec: float) -> List[Dict[str, Any]]:
     if len(notes) <= 1:
         return [n for n in notes if n["duration"] >= 0.085]
@@ -502,16 +676,27 @@ def filter_out_of_key_glitches(
 ) -> Tuple[List[Dict[str, Any]], int]:
     """
     Surgically removes ONLY short (< 120ms) AND weak (velocity < 0.45) out-of-key glitch artifacts.
-    Preserves ALL strong blue notes / chromatic passing tones / sustained non-diatonic notes!
+    Preserves ALL strong blue notes, chromatic passing tones, sustained non-diatonic notes,
+    and continuous pitch-sweep / glissando / siren contours!
     """
     if not notes or not scale_pcs:
         return notes, 0
     kept: List[Dict[str, Any]] = []
     removed = 0
     for n in notes:
+        # Never strip continuous pitch sweeps / sirens / expressive bends
+        curve = n.get("pitch_curve")
+        is_sweep = False
+        if curve and len(curve) >= 3:
+            offs = [float(pt[1]) for pt in curve if len(pt) >= 2]
+            if offs and (max(offs) - min(offs)) >= 1.0:
+                is_sweep = True
         in_key = (int(n["midi"]) % 12) in scale_pcs
-        is_short_weak_glitch = (not in_key) and (float(n["duration"]) < max_glitch_dur) and (
-            float(n["velocity"]) < max_glitch_vel
+        is_short_weak_glitch = (
+            (not is_sweep)
+            and (not in_key)
+            and (float(n["duration"]) < max_glitch_dur)
+            and (float(n["velocity"]) < max_glitch_vel)
         )
         if is_short_weak_glitch:
             removed += 1
@@ -530,16 +715,21 @@ def run_stage3_musicology(
     gated_raw_monos: Dict[str, np.ndarray],
     duration: float,
     on_progress: Callable[[float, str], None],
+    ripx_partials: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Full Stage 3 commercial musicology refinement:
-      1. Beat tracking & real BPM (`BeatNet` / `librosa.beat_track` / SciPy)
-      2. 1/16th-note grid 75% soft quantization
-      3. Same-pitch legato merge (100ms / 130ms) + faithful `other` -> synth/strings routing
-      4. 50ms cross-track same-MIDI deduplication
-      5. Krumhansl-Schmuckler key detection + surgical out-of-key weak-glitch removal
+      1. Beat tracking, real BPM & Beat-1 phase alignment (`beat_offset`)
+      2. 1/16th-note grid 75% soft quantization anchored to Beat 1
+      3. Instrument-specific articulation:
+         - Piano: NO same-pitch legato merge + strict 14ms key-rebound gap (preserves Rush E rapid strikes!)
+         - Guitar: tight <=30ms legato merge
+         - Bass / Vocals / Strings / Synth: smooth legato merge (100–130ms)
+      4. Promote strong continuous pitch-sweep/siren partials from `other` -> `synth`
+      5. 50ms cross-track same-MIDI deduplication
+      6. Krumhansl-Schmuckler key detection + surgical out-of-key weak-glitch removal
     """
-    on_progress(0.84, "阶段 3/4 · 节拍跟踪（BPM 与拍点网格）...")
+    on_progress(0.84, "阶段 3/4 · 节拍跟踪与第 1 拍相位对齐（BPM + Beat Offset）...")
     bpm, beat_times, beat_tracker_name = track_beats_and_bpm(
         mix_mono_44100,
         drums_mono_44100,
@@ -547,22 +737,30 @@ def run_stage3_musicology(
         duration,
         sr=44100,
     )
-    grid_16th = build_16th_grid(beat_times, bpm, duration)
+    beat_offset = compute_beat_offset(beat_times, bpm)
+    grid_16th = build_16th_grid(beat_times, bpm, duration, beat_offset=beat_offset)
 
-    on_progress(0.87, f"阶段 3/4 · 1/16 音符网格 75% 柔性量化 ({bpm:.1f} BPM) + 连音合并与跨轨去重...")
-    piano_q = soft_quantize_notes_16th(raw_tracks["piano"], grid_16th, strength=0.75)
-    guitar_q = soft_quantize_notes_16th(raw_tracks["guitar"], grid_16th, strength=0.75)
+    on_progress(0.87, f"阶段 3/4 · 1/16 音符网格 75% 柔性量化 ({bpm:.1f} BPM) + 钢琴防连击与跨轨去重...")
+    # Piano preserves crisp staccato strikes down to 40ms; other tracks keep >= 85ms floor
+    piano_q = soft_quantize_notes_16th(raw_tracks["piano"], grid_16th, strength=0.75, min_dur=0.040)
+    guitar_q = soft_quantize_notes_16th(raw_tracks["guitar"], grid_16th, strength=0.75, min_dur=0.075)
     bass_q = soft_quantize_notes_16th(raw_tracks["bass"], grid_16th, strength=0.75)
     vocals_q = soft_quantize_notes_16th(raw_tracks["vocals"], grid_16th, strength=0.75)
     other_q = soft_quantize_notes_16th(raw_tracks["other"], grid_16th, strength=0.75)
     drums_q = soft_quantize_drums_16th(raw_tracks["drums"], grid_16th, strength=0.75)
 
-    # Legato merge (100ms piano/synth, 115ms guitar riffs, 130ms bass/strings/vocals) + faithful 6-stem other routing
-    piano = merge_legato_notes(piano_q, 0.100)
-    guitar = merge_legato_notes(guitar_q, 0.115)
+    # Articulation rules:
+    # - Piano: ZERO same-pitch legato merge! Enforce 14ms key-rebound gap for fast repeated strikes.
+    # - Guitar: tight <= 30ms legato merge so strums & riffs stay punchy.
+    # - Bass / Vocals / Strings / Synth: legato merge enabled (100–130ms).
+    piano = enforce_piano_rearticulation_gap(piano_q, gap_sec=0.014, min_dur=0.035)
+    guitar = merge_legato_notes(guitar_q, 0.030)
     bass = merge_legato_notes(bass_q, 0.130)
     vocals = merge_legato_notes(vocals_q, 0.130)
     strings, synth = route_other_stem_notes(other_q)
+
+    # Promote strong continuous pitch-sweeps / sirens (other -> synth) into clickable RipX notes
+    synth = promote_sweep_partials_to_synth_notes(synth, ripx_partials)
 
     # 50ms Cross-Track Same-Pitch Deduplication
     piano, guitar, synth, strings = deduplicate_cross_track_notes(
@@ -597,9 +795,13 @@ def run_stage3_musicology(
         synth, r6 = filter_out_of_key_glitches(synth, scale_pcs)
         removed_total = r1 + r2 + r3 + r4 + r5 + r6
 
+    # Re-apply piano key-rebound gap after final filtering to guarantee crisp 14ms visual separation
+    piano = enforce_piano_rearticulation_gap(piano, gap_sec=0.014, min_dur=0.035)
+
     logger.info(
-        "Musicology done: BPM=%.1f (%s) | Key=%s (conf=%.2f, glitches_removed=%d)",
+        "Musicology done: BPM=%.1f (offset=%.3fs, %s) | Key=%s (conf=%.2f, glitches_removed=%d)",
         bpm,
+        beat_offset,
         beat_tracker_name,
         key_name,
         key_conf,
@@ -608,6 +810,7 @@ def run_stage3_musicology(
 
     return {
         "bpm": bpm,
+        "beat_offset": beat_offset,
         "key": key_name,
         "key_confidence": key_conf,
         "beat_tracker": beat_tracker_name,

@@ -95,9 +95,12 @@ Write-Host "`n[4/5] 正在安装 BS-RoFormer-SW / 字节钢琴 / librosa / FastA
 & $venvPy -m pip install -r (Join-Path $PSScriptRoot "requirements.txt")
 if ($LASTEXITCODE -ne 0) { throw "requirements.txt 依赖安装失败" }
 
-# 5. 校验 CUDA 与服务模块 + 尝试放行防火墙端口
+# 5. 校验 CUDA 与服务模块 + 透明打印当前已就绪模型 + 尝试放行防火墙端口
 Write-Host "`n[5/5] 正在校验 CUDA 显卡与四阶段模块..." -ForegroundColor Cyan
 & $venvPy -c "import torch, fastapi, librosa; print('PyTorch:', torch.__version__, '| CUDA:', torch.cuda.is_available(), '| GPU:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU')"
+& $venvPy -c "import sys; sys.path.insert(0, r'$PSScriptRoot'); from separators import get_separator_capabilities; from transcribers import get_transcriber_capabilities; s=get_separator_capabilities(); t=get_transcriber_capabilities(); print('分离引擎:', s['separator_model'], '| 鼓分离:', s['drum_separator_model']); print('转录引擎:', t['transcriber_models'])"
+Write-Host "  [说明] 字节钢琴模型(ByteDance Piano FP32)已随 requirements.txt 安装，首次解析自动下载 165MB 权重。" -ForegroundColor Gray
+Write-Host "  [可选] 如需启用 YourMT3+ 抗重失真转录，请参考 gpu-server/README.md 配置 AEROSTAGE_YOURMT3_DIR。" -ForegroundColor Gray
 & $venvPy (Join-Path $PSScriptRoot "test_pipeline.py")
 
 try {

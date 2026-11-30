@@ -1,5 +1,16 @@
 import { INSTRUMENTS, formatTime, midiToName } from './instruments.js';
 
+function lowerBoundTime(arr, target) {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid].time < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 export class Daw2DView {
   constructor(els, state, callbacks) {
     this.canvas = els.canvas;
@@ -50,17 +61,32 @@ export class Daw2DView {
   }
 
   syncHeaderButtons() {
+    const isAiStemMode = this.state.sourceMode === 'tauriStems' && this.state.mixMode !== 'synth';
     this.headerRows.querySelectorAll('.daw-m-btn').forEach((btn) => {
       const id = btn.getAttribute('data-daw-mute');
-      btn.className = this.state.mute[id]
-        ? 'daw-m-btn w-5 h-5 rounded text-[10px] font-bold bg-rose-500 text-white cursor-pointer'
-        : 'daw-m-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer';
+      const isEmpty = isAiStemMode && (!this.state.notes[id] || this.state.notes[id].length === 0);
+      btn.disabled = isEmpty;
+      btn.title = isEmpty ? '空轨（0 音符）' : '静音';
+      if (isEmpty) {
+        btn.className = 'daw-m-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-900/60 text-slate-600 opacity-40 cursor-not-allowed';
+      } else {
+        btn.className = this.state.mute[id]
+          ? 'daw-m-btn w-5 h-5 rounded text-[10px] font-bold bg-rose-500 text-white cursor-pointer'
+          : 'daw-m-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer';
+      }
     });
     this.headerRows.querySelectorAll('.daw-s-btn').forEach((btn) => {
       const id = btn.getAttribute('data-daw-solo');
-      btn.className = this.state.solo === id
-        ? 'daw-s-btn w-5 h-5 rounded text-[10px] font-bold bg-amber-400 text-slate-950 cursor-pointer'
-        : 'daw-s-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer';
+      const isEmpty = isAiStemMode && (!this.state.notes[id] || this.state.notes[id].length === 0);
+      btn.disabled = isEmpty;
+      btn.title = isEmpty ? '空轨（0 音符）' : '独奏';
+      if (isEmpty) {
+        btn.className = 'daw-s-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-900/60 text-slate-600 opacity-40 cursor-not-allowed';
+      } else {
+        btn.className = this.state.solo === id
+          ? 'daw-s-btn w-5 h-5 rounded text-[10px] font-bold bg-amber-400 text-slate-950 cursor-pointer'
+          : 'daw-s-btn w-5 h-5 rounded text-[10px] font-bold bg-slate-800 text-slate-300 hover:bg-slate-700 cursor-pointer';
+      }
     });
   }
 
@@ -274,10 +300,11 @@ export class Daw2DView {
       ctx.fillText(label, x + 4, this.RULER_H - 13);
     }
 
-    // 4. Draw Notes across all 9 lanes (batched per lane — zero per-note CanvasGradient allocations at 144 FPS!)
-    const visStartT = scrollX / pxPerSec - 2;
-    const visEndT = (scrollX + W) / pxPerSec + 1;
+    // 4. Draw Notes across all 9 lanes using O(log N) binary-search visible window + ZERO shadowBlur!
+    const visStartT = scrollX / pxPerSec - 0.5;
+    const visEndT = (scrollX + W) / pxPerSec + 0.5;
     const hitNotes = [];
+    const visBodies = [];
 
     for (let idx = 0; idx < laneCount; idx++) {
       const inst = INSTRUMENTS[idx];
@@ -293,18 +320,22 @@ export class Daw2DView {
       const midiSpan = Math.max(1, inst.maxMidi - inst.minMidi);
       const yRange = usableH - barH;
       hitNotes.length = 0;
+      visBodies.length = 0;
+
+      // Binary search jump straight to visible time window (max note dur <= 8.5s)
+      const startIdx = lowerBoundTime(notes, visStartT - 8.5);
 
       // Batch 1: main note bodies for this lane in a single path + fill
       ctx.globalAlpha = audible ? 0.85 : 0.16;
       ctx.fillStyle = inst.color;
       ctx.beginPath();
-      let drawnBody = false;
 
-      for (let i = 0; i < notes.length; i++) {
+      for (let i = startIdx; i < notes.length; i++) {
         const n = notes[i];
+        if (n.time > visEndT) break;
         const dur = n.duration || 0.16;
         const nEnd = n.time + dur;
-        if (nEnd < visStartT || n.time > visEndT) continue;
+        if (nEnd < visStartT) continue;
 
         const x = n.time * pxPerSec - scrollX;
         const w = Math.max(minW, dur * pxPerSec);
@@ -320,71 +351,62 @@ export class Daw2DView {
         } else {
           ctx.roundRect(x, y, w, barH, 2.5);
         }
-        drawnBody = true;
+        if (audible) visBodies.push(x, y, w);
       }
-      if (drawnBody) ctx.fill();
+      if (visBodies.length > 0 || (!audible && startIdx < notes.length)) ctx.fill();
 
-      // Subtle top neon highlight strip for non-hit notes when audible (also 1 batched fill)
-      if (audible && drawnBody) {
+      // Subtle top highlight strip for visible non-hit notes (zero extra note scan!)
+      if (audible && visBodies.length > 0) {
         ctx.globalAlpha = 0.42;
         ctx.fillStyle = inst.glow;
         ctx.beginPath();
-        for (let i = 0; i < notes.length; i++) {
-          const n = notes[i];
-          const dur = n.duration || 0.16;
-          const nEnd = n.time + dur;
-          if (nEnd < visStartT || n.time > visEndT) continue;
-          if (t >= n.time && t <= nEnd) continue;
-          const x = n.time * pxPerSec - scrollX;
-          const w = Math.max(minW, dur * pxPerSec);
-          const normPitch = Math.max(0, Math.min(1, (n.midi - inst.minMidi) / midiSpan));
-          const y = y0 + padY + (1 - normPitch) * yRange;
+        for (let k = 0; k < visBodies.length; k += 3) {
+          const x = visBodies[k];
+          const y = visBodies[k + 1];
+          const w = visBodies[k + 2];
           ctx.rect(x + 1, y, Math.max(2, w - 2), 1.6);
         }
         ctx.fill();
       }
 
-      // Active hit notes rendered on top with glow + pitch/drum tag
+      // Active hit notes rendered on top with layered translucent pseudo-glow (ZERO shadowBlur!)
       if (hitNotes.length > 0) {
-        ctx.save();
-        ctx.globalAlpha = 1.0;
         ctx.font = 'bold 9.5px ui-monospace, monospace';
+        // Outer soft halo layer
+        ctx.globalAlpha = 0.30;
+        ctx.fillStyle = inst.color;
+        ctx.beginPath();
+        for (let h = 0; h < hitNotes.length; h++) {
+          const { x, y, w } = hitNotes[h];
+          ctx.roundRect(x - 3, y - 3, w + 6, barH + 6, 4.5);
+        }
+        ctx.fill();
+
+        // Crisp white rim + bright core + pitch label
+        ctx.globalAlpha = 1.0;
         for (let h = 0; h < hitNotes.length; h++) {
           const { n, x, y, w } = hitNotes[h];
-          ctx.shadowColor = inst.color;
-          ctx.shadowBlur = 12;
           ctx.fillStyle = '#ffffff';
-          ctx.beginPath();
-          ctx.roundRect(x - 1, y - 1, w + 2, barH + 2, 3);
-          ctx.fill();
-
+          ctx.fillRect(x - 1, y - 1, w + 2, barH + 2);
           ctx.fillStyle = inst.glow;
-          ctx.beginPath();
-          ctx.roundRect(x, y, w, barH, 2.5);
-          ctx.fill();
-
-          ctx.shadowBlur = 0;
+          ctx.fillRect(x, y, w, barH);
           ctx.fillStyle = '#ffffff';
           const tag = inst.id === 'drums' ? (n.type || 'HIT').toUpperCase().replace('_', ' ') : midiToName(n.midi);
           ctx.fillText(tag, Math.max(4, x + w + 4), y + barH);
         }
-        ctx.restore();
       }
     }
     ctx.globalAlpha = 1.0;
 
-    // 5. Glowing Vertical Playhead Line
+    // 5. Layered Translucent Playhead Line (ZERO shadowBlur!)
     const playX = t * pxPerSec - scrollX;
-    if (playX >= -2 && playX <= W + 2) {
-      ctx.save();
-      ctx.shadowColor = '#38bdf8';
-      ctx.shadowBlur = 12;
-      ctx.strokeStyle = '#e0f2fe';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(playX, 0);
-      ctx.lineTo(playX, H);
-      ctx.stroke();
+    if (playX >= -4 && playX <= W + 4) {
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.22)';
+      ctx.fillRect(playX - 4, 0, 8, H);
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.45)';
+      ctx.fillRect(playX - 2, 0, 4, H);
+      ctx.fillStyle = '#e0f2fe';
+      ctx.fillRect(playX - 1, 0, 2, H);
 
       ctx.fillStyle = '#38bdf8';
       ctx.beginPath();
@@ -393,7 +415,6 @@ export class Daw2DView {
       ctx.lineTo(playX, 10);
       ctx.closePath();
       ctx.fill();
-      ctx.restore();
     }
   }
 }

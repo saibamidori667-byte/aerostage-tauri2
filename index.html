@@ -79,8 +79,8 @@
           <span class="text-[10px] text-slate-400 hidden sm:inline">纵</span>
           <input id="ripx-zoom-y-slider" type="range" min="8" max="28" step="1" value="14" class="w-12 sm:w-16 cursor-pointer" title="音高缩放" />
         </div>
-        <button id="ripx-partials-toggle" type="button" class="pill-btn text-[11px] px-2 py-1 rounded-lg bg-fuchsia-500/20 text-fuchsia-200 border border-fuchsia-400/40 whitespace-nowrap cursor-pointer" title="切换高密度全谐波丝带（亮度随真实响度渐变）">
-          全谐波: 开
+        <button id="ripx-partials-toggle" type="button" class="pill-btn text-[11px] px-2 py-1 rounded-lg bg-fuchsia-500/20 text-fuchsia-200 border border-fuchsia-400/40 whitespace-nowrap cursor-pointer" title="开关只读视觉泛音细线（关闭后仅显示可点击拖拽的基频音符条）">
+          泛音细线: 开
         </button>
         <button id="ripx-follow-toggle" type="button" class="pill-btn text-[11px] px-2 py-1 rounded-lg bg-cyan-500/20 text-cyan-300 border border-cyan-400/40 whitespace-nowrap cursor-pointer">
           跟随: 开
@@ -314,6 +314,40 @@
           <div id="volume-sliders-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2"></div>
         </div>
 
+        <!-- Mobile System Controls (Auto-Rotate / Background Pause / Battery Optimization) -->
+        <div class="space-y-2 pt-2 border-t border-slate-800/80">
+          <div class="text-[11px] font-semibold text-cyan-300 uppercase tracking-wider">系统播放与移动端后台体验</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div class="flex items-center justify-between gap-2 bg-slate-900/75 rounded-xl px-2.5 py-2 border border-slate-800">
+              <div class="min-w-0">
+                <div class="text-slate-200 font-medium">屏幕自动旋转</div>
+                <div class="text-[10px] text-slate-400">开启可横屏看 2D/RipX 宽轨</div>
+              </div>
+              <button id="auto-rotate-toggle" type="button" class="pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 whitespace-nowrap cursor-pointer">
+                开
+              </button>
+            </div>
+            <div class="flex items-center justify-between gap-2 bg-slate-900/75 rounded-xl px-2.5 py-2 border border-slate-800">
+              <div class="min-w-0">
+                <div class="text-slate-200 font-medium">切后台自动暂停</div>
+                <div class="text-[10px] text-slate-400">关闭可切后台继续听歌</div>
+              </div>
+              <button id="bg-auto-pause-toggle" type="button" class="pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 whitespace-nowrap cursor-pointer">
+                开
+              </button>
+            </div>
+          </div>
+          <div id="battery-opt-row" class="hidden items-center justify-between gap-2 bg-fuchsia-950/25 rounded-xl px-2.5 py-2 border border-fuchsia-500/35">
+            <div class="min-w-0">
+              <div class="text-fuchsia-200 font-medium">后台保活防杀（忽略电池优化）</div>
+              <div id="battery-opt-desc" class="text-[10px] text-slate-400">锁屏或切走时确保 4060 远程传输与本地 AI 解析持续运行</div>
+            </div>
+            <button id="battery-opt-btn" type="button" class="pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-fuchsia-500/25 hover:bg-fuchsia-500/35 text-fuchsia-100 border border-fuchsia-400/45 whitespace-nowrap cursor-pointer shrink-0">
+              去设置
+            </button>
+          </div>
+        </div>
+
         <!-- Local Cached Songs -->
         <div class="space-y-2 pt-2 border-t border-slate-800/80">
           <div class="flex items-center justify-between">
@@ -366,8 +400,8 @@
     </div>
   </div>
 
-  <!-- Toast Notification -->
-  <div id="toast-box" class="fixed left-1/2 -translate-x-1/2 z-40 glass-panel rounded-full px-4 py-2 text-xs text-cyan-200 border-cyan-400/30 opacity-0 pointer-events-none -translate-y-2 whitespace-nowrap max-w-[92vw] truncate">
+  <!-- Toast Notification (Never overflows left/right screen edge on narrow phones) -->
+  <div id="toast-box" class="fixed left-3 right-3 mx-auto w-fit max-w-[calc(100vw-24px)] z-40 glass-panel rounded-2xl px-3.5 py-2 text-xs text-cyan-200 border-cyan-400/30 opacity-0 pointer-events-none text-center break-words leading-snug">
     提示信息
   </div>
 
@@ -405,18 +439,18 @@
       <div id="mixer-row" class="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-slate-800/70">
         <div id="inst-pills-wrap" class="flex items-center gap-1 overflow-x-auto no-scrollbar max-w-full"></div>
 
-        <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <button id="mix-mode-btn" type="button" class="hidden pill-btn text-[11px] px-2 py-0.5 rounded-lg bg-indigo-500/20 text-indigo-200 border border-indigo-400/35 whitespace-nowrap cursor-pointer" title="切换 AI 原声分轨 / 9乐器合成 / 混合模式">
+        <div class="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 sm:flex-initial justify-end max-w-full overflow-hidden">
+          <button id="mix-mode-btn" type="button" class="hidden pill-btn text-[11px] px-2 py-0.5 rounded-lg bg-indigo-500/20 text-indigo-200 border border-indigo-400/35 whitespace-nowrap shrink-0 cursor-pointer" title="切换 AI 原声分轨 / 9乐器合成 / 混合模式">
             AI原声
           </button>
-          <button id="export-midi-btn" type="button" class="pill-btn text-[11px] px-2 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700 whitespace-nowrap cursor-pointer" title="导出 9 轨标准 MIDI 文件 (.mid)">
+          <button id="export-midi-btn" type="button" class="pill-btn text-[11px] px-2 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700 whitespace-nowrap shrink-0 cursor-pointer" title="导出 9 轨标准 MIDI 文件 (.mid)">
             导出MIDI
           </button>
-          <div id="speed-wrap" class="hidden md:flex items-center gap-1">
+          <div id="speed-wrap" class="hidden md:flex items-center gap-1 shrink-0">
             <span class="text-[11px] text-slate-400 whitespace-nowrap">下落</span>
             <input id="speed-slider" type="range" min="3" max="12" step="0.5" value="6.5" class="w-16 cursor-pointer" />
           </div>
-          <div id="mode-badge" class="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 whitespace-nowrap">
+          <div id="mode-badge" class="min-w-0 flex-1 sm:flex-initial truncate text-[10px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
             内置 9 轨合成
           </div>
         </div>

@@ -2,13 +2,15 @@ mod audio_decode;
 mod cache;
 mod local_gpu_server;
 mod model_pack;
+mod remote_gpu;
 mod resynth;
 mod separator;
 mod synth;
 mod transcriber;
 
 use cache::{
-    clear_song_cache, compute_fast_file_hash, list_cached_songs, load_cached_result,
+    clear_song_cache, compute_fast_file_hash, delete_cached_song as remove_cached_song_dir,
+    list_cached_songs, load_cached_result, rename_cached_song as update_cached_song_title,
     save_cached_result, song_cache_dir, write_bytes_atomic, AnalysisResult, CachedSongSummary,
     DrumEvent, NoteEvent, RipxPartial, CACHE_SCHEMA_VERSION,
 };
@@ -51,11 +53,12 @@ struct TranscribedTracks {
     drums: Vec<DrumEvent>,
     ripx_partials: Vec<RipxPartial>,
     bpm: f32,
+    beat_offset: f32,
     transcriber_tag: String,
     stem_rel_dbs: [(&'static str, f32, bool); 6],
 }
 
-/// Shared transcription + gating + 6-stem routing + legato merge + cross-track dedup pipeline
+/// Shared transcription + P95 active-window gating + 6-stem routing + articulation + cross-track dedup pipeline
 /// used identically by both Tauri IPC (`analyze_media_file`) and CLI verification (`analyze_cli`).
 fn run_transcription_pipeline<F>(
     mix_rms: f32,
@@ -66,14 +69,14 @@ fn run_transcription_pipeline<F>(
 where
     F: FnMut(f32, &str),
 {
-    // Fix 3: Whole-mix relative RMS gate (-26 dB hard cutoff; -22.5 dB for vocals to reject instrumental bleed)
-    // + borderline threshold boost + -35 dB frame silence gate
-    let g_piano = transcriber::prepare_gated_stem(&stems.piano, mix_rms, -26.0);
-    let g_guitar = transcriber::prepare_gated_stem(&stems.guitar, mix_rms, -26.0);
-    let g_bass = transcriber::prepare_gated_stem(&stems.bass, mix_rms, -26.0);
-    let g_vocals = transcriber::prepare_gated_stem(&stems.vocals, mix_rms, -22.5);
-    let g_other = transcriber::prepare_gated_stem(&stems.other, mix_rms, -26.0);
-    let g_drums = transcriber::prepare_gated_stem(&stems.drums, mix_rms, -26.0);
+    // Active-window 1-second P95 RMS gate (-26 dB instruments / -22.5 dB vocals)
+    // + borderline threshold boost + per-stem dynamic frame silence gate (-42 dB for piano)
+    let g_piano = transcriber::prepare_gated_stem_ex(&stems.piano, mix_rms, -26.0, -42.0, true);
+    let g_guitar = transcriber::prepare_gated_stem_ex(&stems.guitar, mix_rms, -26.0, -35.0, true);
+    let g_bass = transcriber::prepare_gated_stem_ex(&stems.bass, mix_rms, -26.0, -35.0, true);
+    let g_vocals = transcriber::prepare_gated_stem_ex(&stems.vocals, mix_rms, -22.5, -35.0, false);
+    let g_other = transcriber::prepare_gated_stem_ex(&stems.other, mix_rms, -26.0, -35.0, true);
+    let g_drums = transcriber::prepare_gated_stem_ex(&stems.drums, mix_rms, -26.0, -35.0, true);
 
     let stem_rel_dbs = [
         ("drums", g_drums.rel_db, g_drums.is_silent),
@@ -92,7 +95,8 @@ where
                           base_frame: f32,
                           poly: usize,
                           suppress_harm: bool,
-                          vibrato: bool|
+                          vibrato: bool,
+                          piano_strict: bool|
      -> Vec<NoteEvent> {
         if gated.is_silent || gated.audio.len() < 4096 {
             return Vec::new();
@@ -100,7 +104,7 @@ where
         let onset = (base_onset + gated.thresh_boost).min(0.84);
         let frame = (base_frame + gated.thresh_boost * 0.85).min(0.74);
         if let Some(sess) = bp.as_deref_mut() {
-            sess.transcribe_stem(&gated.audio, min_m, max_m, onset, frame, poly)
+            sess.transcribe_stem(&gated.audio, min_m, max_m, onset, frame, poly, piano_strict)
                 .unwrap_or_else(|_| {
                     transcriber::transcribe_clean_stem(
                         &gated.audio,
@@ -127,26 +131,35 @@ where
         emit_p(
             0.82,
             &format!(
-                "正在使用 Basic Pitch 神经网络（{}）+ 能量门限提取主干音轨...",
+                "正在使用 Basic Pitch 神经网络（{}）+ P95 活跃窗口门限提取主干音轨...",
                 sess.accelerator
             ),
         );
         format!(" + BasicPitch ({})", sess.accelerator)
     } else {
-        emit_p(0.82, "正在执行 8192点 FFT + 能量门限音轨扒谱...");
+        emit_p(0.82, "正在执行 8192点 FFT + P95 活跃窗口门限音轨扒谱...");
         String::new()
     };
 
     // Transcribe the 5 harmonic/melodic physical stems.
-    // When guitar is a primary loud stem (rel_db >= -13 dB, e.g. rock/metal riffs with heavy distortion
-    // compressing attack transients), lower Basic Pitch onset/frame thresholds so power chords & chugs
-    // aren't missed; when guitar is quiet bleed (e.g. EDM), keep stricter thresholds so synth wins cleanly.
     let (guitar_onset, guitar_frame) = if g_guitar.rel_db >= -13.0 {
         (0.37, 0.26)
     } else {
         (0.49, 0.34)
     };
-    let mut piano = transcribe_one(&mut bp_session, &g_piano, 36, 96, 0.42, 0.28, 6, false, false);
+    // Piano uses strict onset splitting (`piano_strict = true`) & higher polyphony for rapid strikes (e.g. Rush E)
+    let mut piano = transcribe_one(
+        &mut bp_session,
+        &g_piano,
+        36,
+        96,
+        0.40,
+        0.27,
+        8,
+        false,
+        false,
+        true,
+    );
     emit_p(0.86, "正在提取电吉他（含 HPSS 回流谐波）与贝斯音符...");
     let mut guitar = transcribe_one(
         &mut bp_session,
@@ -158,25 +171,66 @@ where
         5,
         true,
         false,
+        false,
     );
-    let bass_raw = transcribe_one(&mut bp_session, &g_bass, 28, 60, 0.46, 0.32, 2, false, false);
+    let bass_raw = transcribe_one(
+        &mut bp_session,
+        &g_bass,
+        28,
+        60,
+        0.46,
+        0.32,
+        2,
+        false,
+        false,
+        false,
+    );
     emit_p(0.90, "正在提取人声与合成器/弦乐铺底音符...");
-    // Slightly stricter onset on vocals to reject instrumental bleed in rock/metal mixes
-    let vocals_raw = transcribe_one(&mut bp_session, &g_vocals, 48, 88, 0.52, 0.36, 2, false, true);
-    // Keep `other` responsive so EDM synth leads & pads stay rich and never lose to bleed tracks
-    let other_raw = transcribe_one(&mut bp_session, &g_other, 45, 96, 0.42, 0.30, 6, false, false);
+    let vocals_raw = transcribe_one(
+        &mut bp_session,
+        &g_vocals,
+        48,
+        88,
+        0.52,
+        0.36,
+        2,
+        false,
+        true,
+        false,
+    );
+    let other_raw = transcribe_one(
+        &mut bp_session,
+        &g_other,
+        45,
+        96,
+        0.42,
+        0.30,
+        6,
+        false,
+        false,
+        false,
+    );
 
-    // Fix 4A: Same-pitch short-gap Legato Merge
-    piano = transcriber::merge_legato_notes(piano, 0.100);
-    guitar = transcriber::merge_legato_notes(guitar, 0.100);
+    // Articulation rules:
+    // - Piano: ZERO same-pitch legato merge! Enforce 14ms key-rebound gap for rapid repeated strikes.
+    // - Guitar: tight <= 30ms legato merge so strums & fast riffs stay crisp.
+    // - Bass / Vocals / Strings / Synth: smooth legato merge enabled (100–130ms).
+    piano = transcriber::enforce_piano_rearticulation_gap(piano, 0.014, 0.035);
+    guitar = transcriber::merge_legato_notes(guitar, 0.030);
     let bass = transcriber::merge_legato_notes(bass_raw, 0.130);
     let vocals = transcriber::merge_legato_notes(vocals_raw, 0.130);
 
-    // Fix 3: Faithful 6-stem routing for `other` -> synth (<450ms) & strings (>=450ms); brass/woodwind empty!
+    // Faithful 6-stem routing for `other` -> synth (<450ms) & strings (>=450ms); brass/woodwind empty!
     let mut other_split = transcriber::route_other_stem_notes(other_raw);
 
-    // Fix 4B: Cross-Track Same-Pitch Deduplication (50ms window across piano/guitar/synth/strings)
-    emit_p(0.95, "正在执行连音合并、跨轨去重与自适应鼓点动态映射...");
+    // Extract RipX harmonic partials first so strong continuous pitch sweeps / sirens (other -> synth)
+    // can be promoted into real clickable synth notes before cross-track deduplication!
+    let mut ripx_partials =
+        transcriber::extract_all_ripx_partials(&g_piano, &g_guitar, &g_bass, &g_vocals, &g_other);
+    transcriber::promote_sweep_partials_to_synth_notes(&mut other_split.synth, &ripx_partials);
+
+    // Cross-Track Same-Pitch Deduplication (50ms window across piano/guitar/synth/strings)
+    emit_p(0.95, "正在执行钢琴回弹切分、跨轨去重与重拍鼓点动态映射...");
     transcriber::deduplicate_cross_track_notes(
         &mut piano,
         &mut guitar,
@@ -186,16 +240,31 @@ where
         &g_guitar.audio,
         &g_other.audio,
     );
+    // Guarantee final piano notes still respect 14ms key rebound gap
+    piano = transcriber::enforce_piano_rearticulation_gap(piano, 0.014, 0.035);
 
-    // Fix 2: Anti-spam, SFM-filtered, locally-adaptive drum extraction with 52–116 dynamic velocity mapping
+    // Strict empty-track RipX partials synchronization: never emit unclickable ghost harmonic lines
+    // for any track whose final note count is 0!
+    ripx_partials.retain(|p| match p.inst.as_str() {
+        "piano" => !piano.is_empty(),
+        "guitar" => !guitar.is_empty(),
+        "bass" => !bass.is_empty(),
+        "vocals" => !vocals.is_empty(),
+        "strings" => !other_split.strings.is_empty(),
+        "brass" => !other_split.brass.is_empty(),
+        "woodwind" => !other_split.woodwind.is_empty(),
+        "synth" => !other_split.synth.is_empty(),
+        _ => false,
+    });
+
+    // Anti-spam, SFM-filtered, locally-adaptive drum extraction (Kick/Snare 75–115 dynamic range)
     let drums = if g_drums.is_silent {
         Vec::new()
     } else {
         transcriber::extract_drum_events(&g_drums.audio)
     };
     let bpm = transcriber::estimate_bpm(&drums, &stems.drums);
-    let ripx_partials =
-        transcriber::extract_all_ripx_partials(&g_piano, &g_guitar, &g_bass, &g_vocals, &g_other);
+    let beat_offset = transcriber::estimate_beat_offset(&drums, bpm);
 
     TranscribedTracks {
         piano,
@@ -209,6 +278,7 @@ where
         drums,
         ripx_partials,
         bpm,
+        beat_offset,
         transcriber_tag,
         stem_rel_dbs,
     }
@@ -323,6 +393,135 @@ async fn clear_cache(app: AppHandle) -> Result<u64, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn rename_cached_song(
+    app: AppHandle,
+    song_hash: String,
+    new_title: String,
+) -> Result<AnalysisResult, String> {
+    let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let safe_hash = sanitize_cache_token(&song_hash)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        update_cached_song_title(&cache_root, &safe_hash, &new_title).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn delete_cached_song(app: AppHandle, song_hash: String) -> Result<u64, String> {
+    let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let safe_hash = sanitize_cache_token(&song_hash)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        remove_cached_song_dir(&cache_root, &safe_hash).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Clone, Serialize)]
+struct MediaProbeInfo {
+    is_midi: bool,
+    drm_error: Option<String>,
+    metadata_title: Option<String>,
+    clean_title: String,
+}
+
+#[tauri::command]
+async fn probe_media_info(
+    app: AppHandle,
+    file_path: String,
+    raw_name: Option<String>,
+) -> Result<MediaProbeInfo, String> {
+    let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let path = if let Some(rel) = file_path.strip_prefix("__APPCACHE__/") {
+        cache_root.join(rel)
+    } else {
+        PathBuf::from(&file_path)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let is_midi = audio_decode::is_midi_file_header(&path);
+        let drm_error = audio_decode::detect_drm_encrypted_file(&path).map(|label| {
+            format!("该文件为平台加密格式（{label}），请导入未加密的标准音视频（如 MP3 / FLAC / WAV / M4A / MP4）。")
+        });
+        let metadata_title = if !is_midi && drm_error.is_none() {
+            audio_decode::extract_media_title_artist(&path)
+        } else {
+            None
+        };
+        let clean_title = if is_midi {
+            let base = raw_name
+                .as_deref()
+                .map(audio_decode::decode_percent_title)
+                .unwrap_or_else(|| {
+                    path.file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(audio_decode::decode_percent_title)
+                        .unwrap_or_else(|| "MIDI 乐谱".to_string())
+                });
+            PathBuf::from(&base)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&base)
+                .to_string()
+        } else {
+            audio_decode::resolve_clean_display_title(&path, raw_name.as_deref())
+        };
+        Ok(MediaProbeInfo {
+            is_midi,
+            drm_error,
+            metadata_title,
+            clean_title,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn analyze_remote_gpu_native(
+    app: AppHandle,
+    file_path: String,
+    base_url: String,
+    token: Option<String>,
+    stem_format: Option<String>,
+    display_title: Option<String>,
+) -> Result<AnalysisResult, String> {
+    let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let is_tmp_upload = file_path.starts_with("__APPCACHE__/remote_upload_")
+        || file_path.starts_with("__APPCACHE__/local_import_");
+    let path = if let Some(rel) = file_path.strip_prefix("__APPCACHE__/") {
+        cache_root.join(rel)
+    } else {
+        PathBuf::from(&file_path)
+    };
+    let app_clone = app.clone();
+    let res = remote_gpu::run_remote_gpu_pipeline(
+        &cache_root,
+        &path,
+        &base_url,
+        token.as_deref().unwrap_or(""),
+        stem_format.as_deref().unwrap_or("mp3"),
+        display_title.as_deref(),
+        move |p, msg| {
+            let _ = app_clone.emit(
+                "analysis-progress",
+                ProgressPayload {
+                    progress: p,
+                    message: msg.to_string(),
+                },
+            );
+        },
+    )
+    .await
+    .map_err(|e| e.to_string());
+
+    if is_tmp_upload {
+        let _ = std::fs::remove_file(&path);
+    }
+    res
 }
 
 #[derive(Clone, Serialize)]
@@ -686,6 +885,12 @@ async fn analyze_media_file(
         PathBuf::from(&file_path)
     };
 
+    if let Some(drm_label) = audio_decode::detect_drm_encrypted_file(&path) {
+        return Err(format!(
+            "该文件为平台加密格式（{drm_label}），请导入未加密的标准音视频（如 MP3 / FLAC / WAV / M4A / MP4）。"
+        ));
+    }
+
     let (model_path, search_dirs) = resolve_model_and_search_dirs(&app)?;
     let requested_engine = engine_mode.unwrap_or_else(|| "auto".into());
     let thermal = thermal_mode.unwrap_or_else(|| "balanced".into());
@@ -714,12 +919,7 @@ async fn analyze_media_file(
         return Ok(cached);
     }
 
-    let title = display_title.unwrap_or_else(|| {
-        path.file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("本地曲目")
-            .to_string()
-    });
+    let title = audio_decode::resolve_clean_display_title(&path, display_title.as_deref());
 
     let bp_model_path = resolve_basic_pitch_path(&app);
     let app_clone = app.clone();
@@ -739,7 +939,7 @@ async fn analyze_media_file(
         let audio =
             audio_decode::decode_media_to_44100_stereo(&path).map_err(|e| e.to_string())?;
         let duration = audio.left.len() as f32 / audio.sample_rate as f32;
-        let mix_rms = transcriber::compute_mix_rms(&audio.left, &audio.right);
+        let mix_rms = transcriber::compute_mix_p95_rms(&audio.left, &audio.right);
 
         let profile = ThermalProfile::from_name(&thermal);
 
@@ -808,6 +1008,7 @@ async fn analyze_media_file(
             title,
             duration,
             bpm: tracks.bpm,
+            beat_offset: tracks.beat_offset,
             mode: stems.mode,
             accelerator: format!("{}{}", stems.accelerator, tracks.transcriber_tag),
             stems: stems.paths,
@@ -842,7 +1043,7 @@ pub fn debug_decode_and_analyze(
     let audio = audio_decode::decode_media_to_44100_stereo(input_path).map_err(|e| e.to_string())?;
     let decode_s = t0.elapsed().as_secs_f32();
     let duration = audio.left.len() as f32 / audio.sample_rate as f32;
-    let mix_rms = transcriber::compute_mix_rms(&audio.left, &audio.right);
+    let mix_rms = transcriber::compute_mix_p95_rms(&audio.left, &audio.right);
     let peak_l = audio.left.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
     let peak_r = audio.right.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
 
@@ -1024,6 +1225,8 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .invoke_handler(tauri::generate_handler![
             analyze_media_file,
+            analyze_remote_gpu_native,
+            probe_media_info,
             prepare_remote_cache_check,
             read_media_binary,
             save_remote_stem_atomic,
@@ -1035,6 +1238,8 @@ pub fn run() {
             get_runtime_status,
             get_cached_songs,
             load_cached_song,
+            rename_cached_song,
+            delete_cached_song,
             clear_cache,
             import_model_file,
             apply_ripx_note_edit,

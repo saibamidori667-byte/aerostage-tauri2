@@ -1,10 +1,22 @@
 import * as THREE from 'three';
 import { MIDI_MIN, MIDI_MAX, BLACK_NOTE_SET } from './instruments.js';
 
+function lowerBoundNoteTime(arr, target) {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid].time < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 export class Stage3D {
   constructor(container, onManualKeyPress) {
     this.container = container;
     this.onManualKeyPress = onManualKeyPress;
+    this.contextLost = false;
 
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x070912);
@@ -17,6 +29,16 @@ export class Stage3D {
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.18;
     container.appendChild(this.renderer.domElement);
+
+    // WebGL context loss protection (prevents black-screen crash on Android background/memory pressure)
+    this.renderer.domElement.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+    }, false);
+    this.renderer.domElement.addEventListener('webglcontextrestored', () => {
+      this.contextLost = false;
+      this.resize();
+    }, false);
 
     this.dummyObj = new THREE.Object3D();
     this.initColor = new THREE.Color(0x38bdf8);
@@ -149,44 +171,45 @@ export class Stage3D {
     let wIdx = 0;
     for (let m = MIDI_MIN; m <= MIDI_MAX; m++) {
       const isBlack = BLACK_NOTE_SET.has(m % 12);
+      const colHex = this._getPianoBarColor(m);
       const pivot = new THREE.Group();
       if (!isBlack) {
         const x = pianoStartX + wIdx * whiteKeyStep;
         pivot.position.set(x, 0.06, -1.0);
         const mesh = new THREE.Mesh(
           whiteGeo,
-          new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.25, metalness: 0.08, emissive: 0x000000, emissiveIntensity: 0 })
+          new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.25, metalness: 0.08, emissive: colHex, emissiveIntensity: 0 })
         );
         mesh.userData = { midi: m };
         pivot.add(mesh);
         this.whiteKeyMeshes.push(mesh);
         const gMesh = new THREE.Mesh(
           glowRingGeo,
-          new THREE.MeshBasicMaterial({ map: this.glowTex, color: 0x38bdf8, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false })
+          new THREE.MeshBasicMaterial({ map: this.glowTex, color: colHex, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false })
         );
         gMesh.rotation.x = -Math.PI / 2;
         gMesh.position.set(x, 0.09, -0.8);
         pianoGroup.add(gMesh);
-        this.keyMap.set(m, { pivot, mesh, isBlack: false, x, pressAmt: 0, targetPress: 0, manualHold: false, glowMesh: gMesh });
+        this.keyMap.set(m, { pivot, mesh, isBlack: false, x, pressAmt: 0, lastPressAmt: 0, targetPress: 0, manualHold: false, glowMesh: gMesh });
         wIdx++;
       } else {
         const x = pianoStartX + (wIdx - 0.5) * whiteKeyStep;
         pivot.position.set(x, 0.19, -1.0);
         const mesh = new THREE.Mesh(
           blackGeo,
-          new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.25, emissive: 0x000000, emissiveIntensity: 0 })
+          new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.25, emissive: colHex, emissiveIntensity: 0 })
         );
         mesh.userData = { midi: m };
         pivot.add(mesh);
         this.blackKeyMeshes.push(mesh);
         const gMesh = new THREE.Mesh(
           glowRingGeo,
-          new THREE.MeshBasicMaterial({ map: this.glowTex, color: 0xe879f9, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false })
+          new THREE.MeshBasicMaterial({ map: this.glowTex, color: colHex, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false })
         );
         gMesh.rotation.x = -Math.PI / 2;
         gMesh.position.set(x, 0.22, -0.8);
         pianoGroup.add(gMesh);
-        this.keyMap.set(m, { pivot, mesh, isBlack: true, x, pressAmt: 0, targetPress: 0, manualHold: false, glowMesh: gMesh });
+        this.keyMap.set(m, { pivot, mesh, isBlack: true, x, pressAmt: 0, lastPressAmt: 0, targetPress: 0, manualHold: false, glowMesh: gMesh });
       }
       pianoGroup.add(pivot);
     }
@@ -696,11 +719,13 @@ export class Stage3D {
   _updateFretboardRig(rig, notesList, audible, state, t, gSpeed, now, dt, triggerAudio) {
     let barCount = 0;
     let hitNow = false;
-    if (audible) {
-      for (let i = 0; i < notesList.length; i++) {
+    if (audible && notesList.length > 0) {
+      const startIdx = lowerBoundNoteTime(notesList, t - 8.5);
+      for (let i = startIdx; i < notesList.length; i++) {
         const n = notesList[i];
+        if (n.time > t + 3.0) break;
         const endT = n.time + (n.duration || 0.2);
-        if (endT < t - 0.05 || n.time > t + 3.0) continue;
+        if (endT < t - 0.05) continue;
         if (state.playing && !n.played && t >= n.time) {
           n.played = true;
           triggerAudio(n);
@@ -788,15 +813,18 @@ export class Stage3D {
       }
     }
 
-    // 1. Piano
+    // 1. Piano (O(log N) binary-search window)
     let pBarCount = 0;
     const lookAhead = 15.0 / speed;
     const keyHitY = 0.25;
-    if (isTrackAudible('piano')) {
-      for (let i = 0; i < state.notes.piano.length; i++) {
-        const n = state.notes.piano[i];
+    if (isTrackAudible('piano') && state.notes.piano.length > 0) {
+      const pNotes = state.notes.piano;
+      const pStart = lowerBoundNoteTime(pNotes, t - 8.5);
+      for (let i = pStart; i < pNotes.length; i++) {
+        const n = pNotes[i];
+        if (n.time > t + lookAhead) break;
         const endT = n.time + (n.duration || 0.2);
-        if (endT < t - 0.05 || n.time > t + lookAhead) continue;
+        if (endT < t - 0.05) continue;
         if (state.playing && !n.played && t >= n.time) {
           n.played = true;
           onTriggerNote('piano', n);
@@ -832,11 +860,13 @@ export class Stage3D {
     hitFlags.bass = this._updateFretboardRig(this.bassRig, state.notes.bass, isTrackAudible('bass'), state, t, speed * 0.65, now, dt, (n) => onTriggerNote('bass', n));
 
     // 4. Vocals
-    if (isTrackAudible('vocals')) {
-      for (let i = 0; i < state.notes.vocals.length; i++) {
-        const n = state.notes.vocals[i];
+    if (isTrackAudible('vocals') && state.notes.vocals.length > 0) {
+      const vNotes = state.notes.vocals;
+      for (let i = lowerBoundNoteTime(vNotes, t - 8.5); i < vNotes.length; i++) {
+        const n = vNotes[i];
+        if (n.time > t + 0.15) break;
         const endT = n.time + (n.duration || 0.25);
-        if (endT < t - 0.05 || n.time > t + 0.15) continue;
+        if (endT < t - 0.05) continue;
         if (state.playing && !n.played && t >= n.time) {
           n.played = true;
           onTriggerNote('vocals', n);
@@ -855,11 +885,13 @@ export class Stage3D {
     }
 
     // 5. Strings
-    if (isTrackAudible('strings')) {
-      for (let i = 0; i < state.notes.strings.length; i++) {
-        const n = state.notes.strings[i];
+    if (isTrackAudible('strings') && state.notes.strings.length > 0) {
+      const sNotes = state.notes.strings;
+      for (let i = lowerBoundNoteTime(sNotes, t - 8.5); i < sNotes.length; i++) {
+        const n = sNotes[i];
+        if (n.time > t + 0.15) break;
         const endT = n.time + (n.duration || 0.3);
-        if (endT < t - 0.05 || n.time > t + 0.15) continue;
+        if (endT < t - 0.05) continue;
         if (state.playing && !n.played && t >= n.time) {
           n.played = true;
           onTriggerNote('strings', n);
@@ -873,11 +905,13 @@ export class Stage3D {
     }
 
     // 6. Brass
-    if (isTrackAudible('brass')) {
-      for (let i = 0; i < state.notes.brass.length; i++) {
-        const n = state.notes.brass[i];
+    if (isTrackAudible('brass') && state.notes.brass.length > 0) {
+      const bNotes = state.notes.brass;
+      for (let i = lowerBoundNoteTime(bNotes, t - 8.5); i < bNotes.length; i++) {
+        const n = bNotes[i];
+        if (n.time > t + 0.15) break;
         const endT = n.time + (n.duration || 0.25);
-        if (endT < t - 0.05 || n.time > t + 0.15) continue;
+        if (endT < t - 0.05) continue;
         if (state.playing && !n.played && t >= n.time) {
           n.played = true;
           onTriggerNote('brass', n);
@@ -891,11 +925,13 @@ export class Stage3D {
     }
 
     // 7. Woodwind / Flute
-    if (isTrackAudible('woodwind')) {
-      for (let i = 0; i < state.notes.woodwind.length; i++) {
-        const n = state.notes.woodwind[i];
+    if (isTrackAudible('woodwind') && state.notes.woodwind.length > 0) {
+      const wNotes = state.notes.woodwind;
+      for (let i = lowerBoundNoteTime(wNotes, t - 8.5); i < wNotes.length; i++) {
+        const n = wNotes[i];
+        if (n.time > t + 0.15) break;
         const endT = n.time + (n.duration || 0.25);
-        if (endT < t - 0.05 || n.time > t + 0.15) continue;
+        if (endT < t - 0.05) continue;
         if (state.playing && !n.played && t >= n.time) {
           n.played = true;
           onTriggerNote('woodwind', n);
@@ -909,11 +945,13 @@ export class Stage3D {
     }
 
     // 8. Synth Lead
-    if (isTrackAudible('synth')) {
-      for (let i = 0; i < state.notes.synth.length; i++) {
-        const n = state.notes.synth[i];
+    if (isTrackAudible('synth') && state.notes.synth.length > 0) {
+      const syNotes = state.notes.synth;
+      for (let i = lowerBoundNoteTime(syNotes, t - 8.5); i < syNotes.length; i++) {
+        const n = syNotes[i];
+        if (n.time > t + 0.15) break;
         const endT = n.time + (n.duration || 0.25);
-        if (endT < t - 0.05 || n.time > t + 0.15) continue;
+        if (endT < t - 0.05) continue;
         if (state.playing && !n.played && t >= n.time) {
           n.played = true;
           onTriggerNote('synth', n);
@@ -926,10 +964,12 @@ export class Stage3D {
       }
     }
 
-    // 9. Drums (7-piece kit)
-    if (isTrackAudible('drums')) {
-      for (let i = 0; i < state.notes.drums.length; i++) {
-        const d = state.notes.drums[i];
+    // 9. Drums (7-piece kit, O(log N) binary-search window)
+    if (isTrackAudible('drums') && state.notes.drums.length > 0) {
+      const dNotes = state.notes.drums;
+      for (let i = lowerBoundNoteTime(dNotes, t - 0.22); i < dNotes.length; i++) {
+        const d = dNotes[i];
+        if (d.time > t + 0.05) break;
         if (state.playing && !d.played && t >= d.time && t <= d.time + 0.18) {
           d.played = true;
           onTriggerNote('drums', d);
@@ -940,7 +980,7 @@ export class Stage3D {
       }
     }
 
-    if (state.viewMode !== '3d') return hitFlags;
+    if (state.viewMode !== '3d' || this.contextLost) return hitFlags;
 
     // --- 3D Visual Updates ---
     this.dummyObj.scale.set(0, 0, 0);
@@ -949,15 +989,23 @@ export class Stage3D {
     this.pianoBarsInst.instanceMatrix.needsUpdate = true;
     if (this.pianoBarsInst.instanceColor) this.pianoBarsInst.instanceColor.needsUpdate = true;
 
-    for (const [m, k] of this.keyMap.entries()) {
-      k.pressAmt += (k.targetPress - k.pressAmt) * Math.min(1, dt * 22);
-      k.pivot.rotation.x = k.pressAmt * (k.isBlack ? 0.085 : 0.072);
-      const colHex = this._getPianoBarColor(m);
-      k.mesh.material.emissive.setHex(colHex);
-      k.mesh.material.emissiveIntensity = k.pressAmt * 0.9;
-      k.glowMesh.material.color.setHex(colHex);
-      k.glowMesh.material.opacity = k.pressAmt * 0.9;
-      k.glowMesh.scale.setScalar(0.8 + k.pressAmt * 0.7);
+    // Dirty-checked piano keys: skip material/transform writes for idle keys!
+    const keyLerp = Math.min(1, dt * 24);
+    for (const k of this.keyMap.values()) {
+      if (k.targetPress === 0 && k.pressAmt === 0 && k.lastPressAmt === 0) continue;
+      let next = k.pressAmt + (k.targetPress - k.pressAmt) * keyLerp;
+      if (k.targetPress === 0 && next < 0.002) next = 0;
+      else if (k.targetPress === 1 && next > 0.998) next = 1;
+      if (Math.abs(next - k.lastPressAmt) < 0.001) {
+        k.pressAmt = next;
+        continue;
+      }
+      k.pressAmt = next;
+      k.lastPressAmt = next;
+      k.pivot.rotation.x = next * (k.isBlack ? 0.085 : 0.072);
+      k.mesh.material.emissiveIntensity = next * 0.9;
+      k.glowMesh.material.opacity = next * 0.9;
+      k.glowMesh.scale.setScalar(0.8 + next * 0.7);
     }
 
     // Vocals animation

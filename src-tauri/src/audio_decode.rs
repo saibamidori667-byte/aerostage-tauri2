@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Result};
 use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use symphonia::core::audio::GenericAudioBufferRef;
 use symphonia::core::codecs::audio::AudioDecoderOptions;
@@ -9,12 +10,240 @@ use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::probe::Hint;
 use symphonia::core::formats::{FormatOptions, TrackType};
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, RawValue, StandardTag};
 
 pub struct DecodedStereoAudio {
     pub sample_rate: u32,
     pub left: Vec<f32>,
     pub right: Vec<f32>,
+}
+
+/// Detects known Chinese / streaming platform DRM-encrypted audio files by extension or magic header.
+pub fn detect_drm_encrypted_file(path: &Path) -> Option<&'static str> {
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if lower.starts_with("mflac") || lower.starts_with("mgg") || lower.starts_with("qmc") {
+            return Some("QQ音乐加密格式");
+        }
+        if matches!(lower.as_str(), "ncm") {
+            return Some("网易云音乐 NCM 加密格式");
+        }
+        if matches!(lower.as_str(), "kgm" | "kgma" | "vpr") {
+            return Some("酷狗音乐加密格式");
+        }
+        if matches!(lower.as_str(), "kwm") {
+            return Some("酷我音乐加密格式");
+        }
+        if matches!(lower.as_str(), "tm0" | "tm2" | "tm3" | "tm6") {
+            return Some("QQ音乐 TM 加密格式");
+        }
+    }
+
+    if let Ok(mut f) = File::open(path) {
+        let mut head = [0u8; 16];
+        if let Ok(n) = f.read(&mut head) {
+            if n >= 8 && &head[..8] == b"CTENFDAM" {
+                return Some("网易云音乐 NCM 加密格式");
+            }
+            if n >= 4 && &head[..4] == &[0x7C, 0xD5, 0x32, 0xEB] {
+                return Some("酷狗音乐 KGM 加密格式");
+            }
+            if n >= 4 && &head[..4] == &[0x05, 0x28, 0xBC, 0x96] {
+                return Some("酷狗音乐 VPR 加密格式");
+            }
+            if n >= 12 && &head[..12] == b"yeelion-kuwo" {
+                return Some("酷我音乐 KWM 加密格式");
+            }
+        }
+    }
+    None
+}
+
+/// Returns true if the file begins with Standard MIDI (`MThd`) or RIFF-MIDI (`RIFF....RMID`) magic bytes.
+pub fn is_midi_file_header(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 12];
+    let Ok(n) = f.read(&mut head) else {
+        return false;
+    };
+    if n >= 4 && &head[..4] == b"MThd" {
+        return true;
+    }
+    n >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"RMID"
+}
+
+/// Safely decodes URL percent-encoded strings (`%20`, `%3A`, UTF-8 `%E4%B8%AD`, etc.).
+pub fn decode_percent_title(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+}
+
+/// Returns true if a filename stem looks like an opaque Android Document/MediaStore ID
+/// (e.g. `audio:1000003594`, `msf:1000003610`, `primary:Music/...`, `imported_media`, or pure digits).
+pub fn is_opaque_android_title(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("audio:")
+        || lower.starts_with("msf:")
+        || lower.starts_with("document:")
+        || lower.starts_with("media:")
+        || lower.starts_with("video:")
+        || lower.starts_with("raw:")
+        || lower.starts_with("content:")
+        || lower.starts_with("imported_media")
+        || lower.starts_with("remote_upload_")
+        || lower.starts_with("local_import_")
+        || lower == "track"
+        || lower == "unknown"
+    {
+        return true;
+    }
+    // Pure numeric IDs (e.g. Android MediaStore IDs "1000003594")
+    if s.len() >= 5 && s.chars().all(|c| c.is_ascii_digit() || c == '-' || c == '_') {
+        return true;
+    }
+    false
+}
+
+/// Reads embedded ID3 / MP4 / FLAC / Vorbis Title + Artist metadata via pure-Rust Symphonia 0.6.
+pub fn extract_media_title_artist(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        let lower = ext.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "mp4" | "m4a" | "m4b" | "m4v" | "mov" | "3gp" | "mp3" | "mp2" | "mp1"
+                | "wav" | "wave" | "flac" | "ogg" | "oga" | "opus" | "webm" | "mkv"
+                | "mka" | "aac" | "alac" | "aiff" | "aif" | "caf"
+        ) {
+            hint.with_extension(&lower);
+        }
+    }
+
+    let mut format = symphonia::default::get_probe()
+        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
+        .ok()?;
+
+    let mut title: Option<String> = None;
+    let mut artist: Option<String> = None;
+
+    let mut meta = format.metadata();
+    loop {
+        if let Some(rev) = meta.current() {
+            for tag in &rev.media.tags {
+                match &tag.std {
+                    Some(StandardTag::TrackTitle(s)) => {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            title = Some(t.to_string());
+                        }
+                    }
+                    Some(StandardTag::Artist(s)) | Some(StandardTag::AlbumArtist(s)) => {
+                        let a = s.trim();
+                        if !a.is_empty() && artist.is_none() {
+                            artist = Some(a.to_string());
+                        }
+                    }
+                    _ => {
+                        let k = tag.raw.key.to_ascii_lowercase();
+                        if let RawValue::String(val) = &tag.raw.value {
+                            let v = val.trim();
+                            if v.is_empty() {
+                                continue;
+                            }
+                            if title.is_none() && matches!(k.as_str(), "title" | "tit2" | "©nam" | "inam") {
+                                title = Some(v.to_string());
+                            } else if artist.is_none()
+                                && matches!(k.as_str(), "artist" | "tpe1" | "©art" | "iart" | "author")
+                            {
+                                artist = Some(v.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if meta.pop().is_none() {
+            break;
+        }
+    }
+
+    let title = title?;
+    if let Some(a) = artist {
+        if !title.to_lowercase().contains(&a.to_lowercase()) {
+            return Some(format!("{title} - {a}"));
+        }
+    }
+    Some(title)
+}
+
+/// Resolves the cleanest human-readable display title for an imported media file.
+pub fn resolve_clean_display_title(path: &Path, provided_title: Option<&str>) -> String {
+    let meta_title = extract_media_title_artist(path);
+    let raw_candidate = provided_title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("本地曲目")
+                .to_string()
+        });
+    let decoded = decode_percent_title(&raw_candidate);
+    // Strip trailing file extension if user passed a full filename
+    let stripped = Path::new(&decoded)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && !decoded.contains(':'))
+        .unwrap_or(&decoded)
+        .trim()
+        .to_string();
+
+    if let Some(mt) = meta_title {
+        // Always prefer embedded ID3/MP4/FLAC Title+Artist when filename is an Android content ID
+        // or numeric hash/ID (e.g. `audio:1000003594`, `msf:1000003610`, `30999906638-1-192`)
+        if is_opaque_android_title(&stripped) || is_opaque_android_title(&decoded) {
+            return mt;
+        }
+        // Even for regular files, if metadata has real title and filename has no spaces/letters (e.g. "01"), prefer metadata
+        if stripped.chars().all(|c| c.is_ascii_digit() || c == '_' || c == '-' || c == '.') {
+            return mt;
+        }
+    }
+    if !stripped.is_empty() {
+        stripped
+    } else {
+        "本地曲目".to_string()
+    }
 }
 
 /// Resolves `ffmpeg` executable on desktop, including newly WinGet-installed paths not yet in inherited PATH.
@@ -104,6 +333,11 @@ pub fn check_ffmpeg_available() -> bool {
 /// 1. Pure-Rust Symphonia 0.6 + symphonia-opus (MP3/WAV/FLAC/OGG/OPUS/M4A/AAC/ALAC/AIFF/CAF/MP4/MOV/MKV/WebM/3GP)
 /// 2. Desktop automatic FFmpeg fallback for exotic containers/codecs (AVI/WMV/FLV/TS/AC3/DTS/WMA/AMR/APE/WV/RMVB)
 pub fn decode_media_to_44100_stereo(path: &Path) -> Result<DecodedStereoAudio> {
+    if let Some(drm_label) = detect_drm_encrypted_file(path) {
+        return Err(anyhow!(
+            "该文件为平台加密格式（{drm_label}），请导入未加密的标准音视频（如 MP3 / FLAC / WAV / M4A / MP4）。"
+        ));
+    }
     match decode_with_symphonia(path) {
         Ok(audio) if !audio.left.is_empty() => Ok(audio),
         Ok(_) => {
@@ -114,6 +348,10 @@ pub fn decode_media_to_44100_stereo(path: &Path) -> Result<DecodedStereoAudio> {
             Err(anyhow!("媒体文件中未提取到有效音频样本"))
         }
         Err(sym_err) => {
+            let err_text = sym_err.to_string();
+            if err_text.contains("采样率为 0") || err_text.contains("平台加密") {
+                return Err(sym_err);
+            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Ok(audio) = decode_with_ffmpeg_fallback(path) {
                 return Ok(audio);
@@ -252,6 +490,11 @@ fn decode_with_symphonia(path: &Path) -> Result<DecodedStereoAudio> {
 
     if left.is_empty() {
         return Err(anyhow!("音频解码完成但未产出样本数据"));
+    }
+    if src_sr == 0 {
+        return Err(anyhow!(
+            "检测到音频采样率为 0，该文件可能为平台加密格式或已损坏，请导入未加密的标准音视频。"
+        ));
     }
 
     if src_sr != 44100 {

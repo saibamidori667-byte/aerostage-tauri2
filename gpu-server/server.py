@@ -44,6 +44,7 @@ if str(SERVER_DIR) not in sys.path:
 
 from dsp_utils import (
     STEM_ORDER,
+    compute_p95_window_rms,
     compute_rms,
     decode_to_wav_44100_stereo,
     detect_gpu_info,
@@ -67,7 +68,7 @@ logger = logging.getLogger("aerostage-gpu-server")
 # =============================================================================
 # 1. SERVER CONFIGURATION
 # =============================================================================
-SERVER_VERSION = "2.2.0-pro"
+SERVER_VERSION = "2.4.0-pro"
 SERVER_HOST = os.environ.get("AEROSTAGE_HOST", "0.0.0.0")
 SERVER_PORT = int(os.environ.get("AEROSTAGE_PORT", "8765"))
 API_TOKEN = os.environ.get("AEROSTAGE_API_TOKEN", "").strip()
@@ -168,7 +169,7 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
 
     duration = float(stereo.shape[1]) / float(sr)
     mix_mono = 0.5 * (stereo[0] + stereo[1])
-    mix_rms = compute_rms(mix_mono)
+    mix_rms = compute_p95_window_rms(mix_mono, sr=sr)
 
     # -------------------------------------------------------------------------
     # Stage 1: SOTA 6-Stem Separation (BS-RoFormer-SW -> htdemucs_6s fallback)
@@ -200,6 +201,7 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
     #          -> Krumhansl-Schmuckler Key Detection & Out-of-Key Glitch Filtering
     # -------------------------------------------------------------------------
     drums_mono = 0.5 * (stems["drums"][0] + stems["drums"][1])
+    raw_ripx_partials = stage2_extras.get("ripx_partials") or []
     music = run_stage3_musicology(
         mix_mono,
         drums_mono,
@@ -207,8 +209,18 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
         gated_raw_monos,
         duration,
         set_progress,
+        ripx_partials=raw_ripx_partials,
     )
     release_gpu_memory()
+
+    # Strict empty-track partials synchronization: never emit unclickable ghost harmonic lines
+    # for any instrument whose final note count is 0!
+    active_insts = {
+        inst
+        for inst in ("piano", "guitar", "bass", "vocals", "strings", "brass", "woodwind", "synth")
+        if len(music.get(inst) or []) > 0
+    }
+    filtered_ripx_partials = [p for p in raw_ripx_partials if p.get("inst") in active_insts]
 
     # -------------------------------------------------------------------------
     # Stage 4: FFmpeg 192kbps MP3/OGG Stem Export & Result Assembly
@@ -256,13 +268,14 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
     tr_label = " + ".join(tr_tags) if tr_tags else "High-Res FFT"
     accelerator_str = f"{sep_label} + {tr_label} ({gpu_tag})"
 
-    # Backward-compatible AnalysisResult JSON + `drum_stems`, `ripx_partials`, `key` & `beat_tracker`
+    # Backward-compatible AnalysisResult JSON + `beat_offset`, `drum_stems`, `ripx_partials`, `key` & `beat_tracker`
     job.result = {
         "schema_version": 3,
         "song_hash": song_hash,
         "title": job.title,
         "duration": round(duration, 3),
         "bpm": music["bpm"],
+        "beat_offset": music.get("beat_offset", 0.0),
         "key": music["key"],
         "key_confidence": music["key_confidence"],
         "beat_tracker": music["beat_tracker"],
@@ -270,7 +283,7 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
         "accelerator": accelerator_str,
         "stems": stem_urls,
         "drum_stems": drum_stem_urls,
-        "ripx_partials": stage2_extras.get("ripx_partials") or [],
+        "ripx_partials": filtered_ripx_partials,
         "piano": music["piano"],
         "guitar": music["guitar"],
         "bass": music["bass"],
@@ -353,6 +366,16 @@ async def health() -> Dict[str, Any]:
     else:
         pipeline_tier = "fallback"
 
+    sep_short = "RoFormer" if "RoFormer" in sep_caps["separator_model"] else (
+        "Demucs" if "htdemucs" in sep_caps["separator_model"].lower() else "DSP"
+    )
+    piano_short = "ByteDance" if tr_caps.get("has_bytedance_piano") else "BasicPitch"
+    mel_short = "YourMT3+" if tr_caps.get("has_yourmt3") else (
+        "BasicPitch" if tr_caps.get("has_basic_pitch") else "FFT"
+    )
+    active_models_badge = f"{sep_caps['separator_model']} · Piano:{piano_short} / Melodic:{mel_short}"
+    active_models_short = f"4060 · {sep_short}"
+
     return {
         "status": "ok",
         "version": SERVER_VERSION,
@@ -368,6 +391,12 @@ async def health() -> Dict[str, Any]:
         "transcriber_model": tr_caps["transcriber_model"],
         "transcriber_tier": tr_caps["transcriber_tier"],
         "transcriber_models": tr_models,
+        "has_bytedance_piano": tr_caps.get("has_bytedance_piano", False),
+        "bytedance_checkpoint_ready": tr_caps.get("bytedance_checkpoint_ready", False),
+        "has_yourmt3": tr_caps.get("has_yourmt3", False),
+        "has_basic_pitch": tr_caps.get("has_basic_pitch", False),
+        "active_models_badge": active_models_badge,
+        "active_models_short": active_models_short,
         "beat_tracker": beat_cap,
         "busy": JOB_LOCK.locked(),
         "active_job_id": ACTIVE_JOB_ID,

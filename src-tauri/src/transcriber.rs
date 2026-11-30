@@ -34,6 +34,58 @@ pub fn compute_rms(samples: &[f32]) -> f32 {
     (sum_sq / samples.len() as f64).sqrt() as f32
 }
 
+/// Computes 95th-percentile 1-second active-window RMS of a 44.1 kHz mono signal.
+/// Ensures instruments audible only during an intro/bridge aren't diluted into silence by long quiet sections.
+pub fn compute_p95_window_rms(samples: &[f32]) -> f32 {
+    const WIN: usize = 44100;
+    if samples.len() < WIN * 2 {
+        return compute_rms(samples);
+    }
+    let mut win_rms: Vec<f32> = Vec::with_capacity(samples.len() / WIN + 1);
+    for chunk in samples.chunks(WIN) {
+        if chunk.len() >= WIN / 4 {
+            win_rms.push(compute_rms(chunk));
+        }
+    }
+    if win_rms.is_empty() {
+        return compute_rms(samples);
+    }
+    win_rms.sort_by(|a, b| a.total_cmp(b));
+    percentile_sorted(&win_rms, 0.95)
+}
+
+/// Computes mono mix P95 active-window RMS from stereo L/R audio (44.1 kHz)
+pub fn compute_mix_p95_rms(left: &[f32], right: &[f32]) -> f32 {
+    const WIN: usize = 44100;
+    let n = left.len().min(right.len());
+    if n < WIN * 2 {
+        return compute_mix_rms(left, right);
+    }
+    let mut win_rms: Vec<f32> = Vec::with_capacity(n / WIN + 1);
+    let mut pos = 0usize;
+    while pos < n {
+        let end = (pos + WIN).min(n);
+        let len = end - pos;
+        if len >= WIN / 4 {
+            let sum_sq: f64 = left[pos..end]
+                .iter()
+                .zip(&right[pos..end])
+                .map(|(&l, &r)| {
+                    let m = 0.5 * (l as f64 + r as f64);
+                    m * m
+                })
+                .sum();
+            win_rms.push((sum_sq / len as f64).sqrt() as f32);
+        }
+        pos = end;
+    }
+    if win_rms.is_empty() {
+        return compute_mix_rms(left, right);
+    }
+    win_rms.sort_by(|a, b| a.total_cmp(b));
+    percentile_sorted(&win_rms, 0.95)
+}
+
 /// Computes mono mix RMS from stereo L/R audio
 pub fn compute_mix_rms(left: &[f32], right: &[f32]) -> f32 {
     let n = left.len().min(right.len());
@@ -63,12 +115,23 @@ fn local_stem_rms(stem: &[f32], start_sec: f32, dur_sec: f32) -> f32 {
     compute_rms(&stem[s0..s1])
 }
 
-/// Fix 3: Per-stem relative RMS gate (-26 dB hard cutoff, borderline boost below -18 dB)
-/// + frame-level -35 dB quiet bleed zeroing (with smooth 4ms ramps to avoid click transients).
+/// Per-stem active-window P95 RMS gate (-26 dB hard cutoff, borderline boost below -17 dB)
+/// + frame-level silence/bleed zeroing (-35 dB default / -42 dB for piano, with smooth 4ms ramps).
+#[allow(dead_code)]
 pub fn prepare_gated_stem(
     stem_mono: &[f32],
     mix_rms: f32,
     hard_cutoff_db: f32,
+) -> GatedStem {
+    prepare_gated_stem_ex(stem_mono, mix_rms, hard_cutoff_db, -35.0, true)
+}
+
+pub fn prepare_gated_stem_ex(
+    stem_mono: &[f32],
+    mix_rms: f32,
+    hard_cutoff_db: f32,
+    frame_gate_db: f32,
+    allow_short_solo: bool,
 ) -> GatedStem {
     if stem_mono.is_empty() || mix_rms < 1e-6 {
         return GatedStem {
@@ -79,7 +142,20 @@ pub fn prepare_gated_stem(
         };
     }
 
-    let stem_rms = compute_rms(stem_mono);
+    let mut stem_rms = compute_p95_window_rms(stem_mono);
+    // On tracks >= 60s, also rescue dedicated instrument solos lasting 3–10 seconds with a -4 dB margin
+    const WIN_1S: usize = 44100;
+    if allow_short_solo && stem_mono.len() >= WIN_1S * 60 {
+        let mut wins: Vec<f32> = stem_mono
+            .chunks_exact(WIN_1S)
+            .map(compute_rms)
+            .collect();
+        if wins.len() >= 3 {
+            wins.sort_by(|a, b| a.total_cmp(b));
+            let third_loudest = wins[wins.len() - 3];
+            stem_rms = stem_rms.max(third_loudest * 0.631);
+        }
+    }
     let rel_db = 20.0 * ((stem_rms + 1e-9) / (mix_rms + 1e-9)).log10();
 
     if stem_rms < 1e-4 || rel_db < hard_cutoff_db {
@@ -99,7 +175,7 @@ pub fn prepare_gated_stem(
         0.0
     };
 
-    // Frame-level -35 dB silence/bleed gate (20ms frames = 882 samples @ 44.1kHz)
+    // Frame-level silence/bleed gate (20ms frames = 882 samples @ 44.1kHz)
     let win = 882usize;
     let n_frames = stem_mono.len().div_ceil(win);
     let mut frame_rms = vec![0.0f32; n_frames];
@@ -112,9 +188,9 @@ pub fn prepare_gated_stem(
         }
     }
 
-    // -35 dB relative to this stem's own peak RMS (and floor relative to whole mix -45 dB)
-    let floor_self = peak_frame_rms * 10.0f32.powf(-35.0 / 20.0); // ~0.01778 * peak
-    let floor_mix = mix_rms * 10.0f32.powf(-45.0 / 20.0);
+    // Relative to this stem's own peak RMS (and floor relative to whole mix -48 dB)
+    let floor_self = peak_frame_rms * 10.0f32.powf(frame_gate_db / 20.0);
+    let floor_mix = mix_rms * 10.0f32.powf(-48.0 / 20.0);
     let frame_gate = floor_self.max(floor_mix);
 
     // Small 1-frame holdover prevents abrupt mid-sustain chopping
@@ -227,6 +303,7 @@ impl BasicPitchSession {
     }
 
     /// Runs batched Basic Pitch inference on a 44.1 kHz mono stem and returns decoded polyphonic NoteEvents.
+    #[allow(clippy::too_many_arguments)]
     pub fn transcribe_stem(
         &mut self,
         mono_44100: &[f32],
@@ -235,6 +312,7 @@ impl BasicPitchSession {
         onset_thresh: f32,
         frame_thresh: f32,
         max_polyphony: usize,
+        piano_strict_onset: bool,
     ) -> Result<Vec<NoteEvent>> {
         if mono_44100.len() < 4096 {
             return Ok(Vec::new());
@@ -406,6 +484,7 @@ impl BasicPitchSession {
             onset_thresh,
             frame_thresh,
             max_polyphony,
+            piano_strict_onset,
         ))
     }
 }
@@ -496,6 +575,7 @@ fn decode_basic_pitch_posteriorgrams(
     onset_thresh: f32,
     frame_thresh: f32,
     max_polyphony: usize,
+    piano_strict_onset: bool,
 ) -> Vec<NoteEvent> {
     let n_frames = note_frames.len();
     if n_frames < 4 {
@@ -504,10 +584,9 @@ fn decode_basic_pitch_posteriorgrams(
 
     let p_min = min_midi.saturating_sub(21).min(87) as usize;
     let p_max = max_midi.saturating_sub(21).min(87) as usize;
-    let min_note_frames = 8usize; // ~93 ms (eliminates tiny 80ms distortion/bleed blips)
-    // Tolerate short sidechain/distortion dips (~70ms) before closing a sustained note
-    let energy_tol = 6usize;
-    // Schmitt-trigger hysteresis: once a note starts above onset/legato threshold, sustain down to 72% of frame_thresh
+    // Piano rapid repeated strikes (e.g. Rush E) allow crisp 46ms notes and strict onset splitting
+    let min_note_frames = if piano_strict_onset { 4usize } else { 8usize };
+    let energy_tol = if piano_strict_onset { 4usize } else { 6usize };
     let sustain_thresh = (frame_thresh * 0.72).max(0.16);
 
     let mut used = vec![vec![false; 88]; n_frames];
@@ -529,11 +608,24 @@ fn decode_basic_pitch_posteriorgrams(
             let mut end = t + 1;
             let mut misses = 0usize;
             let mut peak_vel = ov.max(note_frames[t][p]);
+            let re_thresh = if piano_strict_onset {
+                (onset_thresh * 1.05).min(0.82)
+            } else {
+                (onset_thresh * 1.25).min(0.90)
+            };
             while end < n_frames {
-                // Only split on a clearly stronger re-articulation onset after >= 80ms with an actual dip
-                if end > t + 7
-                    && onset_frames[end][p] >= (onset_thresh * 1.25).min(0.90)
-                    && onset_frames[end][p] >= onset_frames[end - 1][p]
+                let cur_on = onset_frames[end][p];
+                if piano_strict_onset {
+                    if end > t + 3
+                        && cur_on >= re_thresh
+                        && cur_on >= onset_frames[end - 1][p]
+                        && (end + 1 >= n_frames || cur_on >= onset_frames[end + 1][p])
+                    {
+                        break;
+                    }
+                } else if end > t + 7
+                    && cur_on >= re_thresh
+                    && cur_on >= onset_frames[end - 1][p]
                     && note_frames[end - 1][p] < sustain_thresh * 1.15
                 {
                     break;
@@ -590,6 +682,15 @@ fn decode_basic_pitch_posteriorgrams(
             let mut misses = 0usize;
             let mut peak_vel = note_frames[t][p];
             while end < n_frames && !used[end][p] {
+                if piano_strict_onset && end > t + 3 {
+                    let cur_on = onset_frames[end][p];
+                    if cur_on >= onset_thresh
+                        && cur_on >= onset_frames[end - 1][p]
+                        && (end + 1 >= n_frames || cur_on >= onset_frames[end + 1][p])
+                    {
+                        break;
+                    }
+                }
                 let nv = note_frames[end][p];
                 if nv >= sustain_thresh {
                     peak_vel = peak_vel.max(nv);
@@ -644,6 +745,128 @@ fn decode_basic_pitch_posteriorgrams(
     }
 
     filtered
+}
+
+/// Preserves rapid repeated piano strikes (e.g. Rush E):
+/// Never merges same-pitch piano notes; instead trims any overlapping/touching predecessor
+/// to maintain a clean 14ms key-rebound gap so 3D piano keys bounce clearly on every hit.
+pub fn enforce_piano_rearticulation_gap(
+    mut notes: Vec<NoteEvent>,
+    gap_sec: f32,
+    min_dur: f32,
+) -> Vec<NoteEvent> {
+    if notes.is_empty() {
+        return notes;
+    }
+    notes.sort_by(|a, b| {
+        a.midi
+            .cmp(&b.midi)
+            .then_with(|| a.time.total_cmp(&b.time))
+            .then_with(|| b.velocity.total_cmp(&a.velocity))
+    });
+
+    let mut cleaned: Vec<NoteEvent> = Vec::with_capacity(notes.len());
+    for n in notes {
+        if let Some(prev) = cleaned.last_mut() {
+            if prev.midi == n.midi {
+                let dt = n.time - prev.time;
+                // Collapse exact/sub-18ms duplicate triggers on the same hammer strike
+                if dt <= gap_sec + 0.004 {
+                    if n.velocity > prev.velocity {
+                        *prev = n;
+                    }
+                    continue;
+                }
+                let max_prev_dur = dt - gap_sec;
+                if prev.duration > max_prev_dur {
+                    let mut trimmed = max_prev_dur.max(min_dur);
+                    if trimmed >= dt - 0.004 {
+                        trimmed = (dt - gap_sec).max(0.018);
+                    }
+                    prev.duration = trimmed;
+                    if let Some(curve) = prev.pitch_curve.as_mut() {
+                        curve.retain(|pt| pt[0] <= trimmed + 0.005);
+                    }
+                }
+            }
+        }
+        if n.duration >= 0.032 {
+            cleaned.push(n);
+        }
+    }
+    cleaned.sort_by(|a, b| a.time.total_cmp(&b.time));
+    cleaned
+}
+
+/// Promotes strong continuous pitch-sweep / siren / glissando partials from `other` -> `synth`
+/// into real clickable/editable `synth` NoteEvents (with full continuous pitch_curve).
+pub fn promote_sweep_partials_to_synth_notes(
+    synth: &mut Vec<NoteEvent>,
+    ripx_partials: &[crate::cache::RipxPartial],
+) {
+    let mut cands: Vec<(f32, &crate::cache::RipxPartial, f32)> = Vec::new();
+    for p in ripx_partials {
+        if p.inst != "synth" || p.c.len() < 4 || p.d < 0.25 || p.v < 0.35 {
+            continue;
+        }
+        let mut min_m = f32::INFINITY;
+        let mut max_m = f32::NEG_INFINITY;
+        for pt in &p.c {
+            if pt[1].is_finite() {
+                min_m = min_m.min(pt[1]);
+                max_m = max_m.max(pt[1]);
+            }
+        }
+        let span = max_m - min_m;
+        if span >= 1.2 && min_m.is_finite() {
+            let score = p.v * p.d.sqrt() * span.min(3.0);
+            cands.push((score, p, p.c[0][1]));
+        }
+    }
+    if cands.is_empty() {
+        return;
+    }
+    cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut promoted = 0usize;
+    for (_, p, start_m) in cands {
+        if promoted >= 80 {
+            break;
+        }
+        let midi = start_m.round().clamp(24.0, 108.0) as u8;
+        let t0 = p.t;
+        let dur = p.d.min(8.0);
+        let overlap = synth.iter().any(|n| {
+            (n.midi as i16 - midi as i16).abs() <= 3
+                && n.time <= t0 + dur + 0.12
+                && n.time + n.duration >= t0 - 0.12
+        });
+        if overlap {
+            continue;
+        }
+        let curve: Vec<[f32; 3]> = p
+            .c
+            .iter()
+            .map(|pt| {
+                [
+                    (pt[0] * 1000.0).round() / 1000.0,
+                    ((pt[1] - midi as f32) * 1000.0).round() / 1000.0,
+                    pt[2].clamp(0.18, 1.0),
+                ]
+            })
+            .collect();
+        synth.push(NoteEvent {
+            midi,
+            time: t0,
+            duration: dur,
+            velocity: (p.v * 0.88).clamp(0.42, 0.94),
+            pitch_curve: Some(curve),
+        });
+        promoted += 1;
+    }
+    if promoted > 0 {
+        synth.sort_by(|a, b| a.time.total_cmp(&b.time));
+    }
 }
 
 /// Fix 4A: Same-pitch short-gap Legato Merge.
@@ -1046,13 +1269,15 @@ pub fn extract_ripx_partials_for_stem(
             continue;
         }
 
+        let is_other = inst_name == "other";
+        let max_track_hz = if is_other { 6000.0f32 } else { 4600.0f32 };
         let local_floor = frame_max * 0.06;
         let mut peaks: Vec<(f32, f32)> = Vec::new();
         for b in b_lo..=b_hi {
             let v = mags[b];
             if v > local_floor && v >= mags[b - 1] && v >= mags[b + 1] {
                 let hz = peak_freq_interpolated(&mags, b, bin_hz);
-                if hz >= 30.0 && hz <= 4600.0 {
+                if hz >= 30.0 && hz <= max_track_hz {
                     let midi = 69.0 + 12.0 * (hz / 440.0).log2();
                     if midi >= min_midi && midi <= max_midi {
                         peaks.push((midi, v));
@@ -1073,6 +1298,7 @@ pub fn extract_ripx_partials_for_stem(
         t_start: f32,
         last_t: f32,
         last_midi: f32,
+        slope: f32,
         peak_amp: f32,
         misses: u8,
         pts: Vec<[f32; 3]>, // [dt, midi, amp]
@@ -1081,11 +1307,22 @@ pub fn extract_ripx_partials_for_stem(
     let mut active: Vec<Track> = Vec::new();
     let mut finished: Vec<crate::cache::RipxPartial> = Vec::new();
     let frame_sec = hop as f32 / sr;
+    let is_other = inst_name == "other";
+    let max_glide_jump = if is_other { 1.35f32 } else { 0.58f32 };
 
     let finalize_track = |tr: Track, out: &mut Vec<crate::cache::RipxPartial>| {
         let dur = (tr.last_t - tr.t_start + frame_sec).min(12.0);
         if tr.pts.len() >= 2 && dur >= 0.08 && tr.peak_amp >= 0.04 {
-            let mean_m = tr.pts.iter().map(|p| p[1]).sum::<f32>() / tr.pts.len() as f32;
+            let mut min_m = f32::INFINITY;
+            let mut max_m = f32::NEG_INFINITY;
+            let mut sum_m = 0.0f32;
+            for p in &tr.pts {
+                min_m = min_m.min(p[1]);
+                max_m = max_m.max(p[1]);
+                sum_m += p[1];
+            }
+            let mean_m = sum_m / tr.pts.len() as f32;
+            let pitch_span = max_m - min_m;
             // Compact curve to <= 44 pts
             let step = ((tr.pts.len() as f32 / 42.0).ceil() as usize).max(1);
             let mut c: Vec<[f32; 3]> = tr.pts.iter().step_by(step).copied().collect();
@@ -1094,8 +1331,13 @@ pub fn extract_ripx_partials_for_stem(
                     c.push(lp);
                 }
             }
-            let routed_inst = if inst_name == "other" {
-                if dur >= 0.45 { "strings" } else { "synth" }
+            let routed_inst = if is_other {
+                // Continuous sirens / pitch sweeps (>= 1.2 semitones) ALWAYS route to `synth`
+                if pitch_span >= 1.2 || dur < 0.45 {
+                    "synth"
+                } else {
+                    "strings"
+                }
             } else {
                 inst_name
             };
@@ -1114,12 +1356,17 @@ pub fn extract_ripx_partials_for_stem(
         let mut used_peak = vec![false; peaks.len()];
         for tr in active.iter_mut() {
             let mut best_idx: Option<usize> = None;
-            let mut best_dist = 0.58f32; // allow smooth cross-semitone vibrato/glides!
+            let mut best_dist = max_glide_jump;
+            let pred_m = if is_other {
+                tr.last_midi + 0.5 * tr.slope
+            } else {
+                tr.last_midi
+            };
             for (pi, &(pm, pv)) in peaks.iter().enumerate() {
                 if used_peak[pi] || pv < abs_floor {
                     continue;
                 }
-                let dist = (pm - tr.last_midi).abs();
+                let dist = (pm - tr.last_midi).abs().min((pm - pred_m).abs());
                 if dist < best_dist {
                     best_dist = dist;
                     best_idx = Some(pi);
@@ -1136,6 +1383,7 @@ pub fn extract_ripx_partials_for_stem(
                     (pm * 100.0).round() / 100.0,
                     (loud * 100.0).round() / 100.0,
                 ]);
+                tr.slope = (pm - tr.last_midi).clamp(-1.2, 1.2);
                 tr.last_midi = pm;
                 tr.last_t = t;
                 tr.peak_amp = tr.peak_amp.max(norm_a);
@@ -1167,6 +1415,7 @@ pub fn extract_ripx_partials_for_stem(
                 t_start: t,
                 last_t: t,
                 last_midi: pm,
+                slope: 0.0,
                 peak_amp: norm_a,
                 misses: 0,
                 pts: vec![[0.0, (pm * 100.0).round() / 100.0, (loud * 100.0).round() / 100.0]],
@@ -1194,7 +1443,7 @@ pub fn extract_all_ripx_partials(
         (g_guitar, "guitar", 36.0, 90.0, 7),
         (g_piano, "piano", 33.0, 98.0, 7),
         (g_bass, "bass", 28.0, 62.0, 4),
-        (g_other, "other", 42.0, 98.0, 7),
+        (g_other, "other", 32.0, 108.0, 8),
     ];
     for (g, name, lo, hi, k) in specs {
         if !g.is_silent && !g.audio.is_empty() {
@@ -1379,17 +1628,18 @@ pub fn extract_drum_events(drums_mono_44100: &[f32]) -> Vec<DrumEvent> {
         let (min_abs, p95_ratio) = match c {
             0 => (4.5, 0.30),  // kick
             2 => (8.0, 0.42),  // snare (strict against distorted guitar chugs)
-            4 => (4.2, 0.28),  // hihat
+            4 => (5.6, 0.35),  // hihat (moderated so cymbals don't overpower kick/snare)
+            5 => (8.2, 0.45),  // ride (distinct metallic ping)
             6 => (20.0, 0.64), // crash (genuine big cymbal accents only)
-            _ => (6.5, 0.38),  // toms / ride
+            _ => (6.5, 0.38),  // toms
         };
         global_floor[c] = (p75 * 1.55).max(p95 * p95_ratio).max(min_abs);
     }
 
     // Pass 2: Sliding local adaptive threshold (`local_mean + k * local_std`) + SFM filtering + Cooldowns
     const WIN_HALF: usize = 35; // +/- 0.40s local window
-    let cooldowns = [0.150f32, 0.220, 0.165, 0.220, 0.115, 0.220, 0.850];
-    let std_mult = [2.05f32, 2.35, 2.40, 2.35, 2.05, 2.35, 2.65];
+    let cooldowns = [0.150f32, 0.220, 0.165, 0.220, 0.130, 0.250, 0.850];
+    let std_mult = [2.05f32, 2.35, 2.40, 2.35, 2.30, 2.55, 2.65];
     let mut last_t = [-10.0f32; 7];
 
     #[derive(Clone)]
@@ -1541,38 +1791,38 @@ pub fn extract_drum_events(drums_mono_44100: &[f32]) -> Vec<DrumEvent> {
             }
         }
 
-        // 4. Hi-Hat (cooldown >= 110ms, SFM >= 0.18 + sharp crest rejects EDM white-noise risers)
+        // 4. Hi-Hat (cooldown >= 130ms, slightly stricter SFM & crest to avoid cymbal dominance)
         if !crashed_here && is_peak(4) && t - last_t[4] >= cooldowns[4] {
             let v = flux[fi][4];
             let th = local_thresh(4, fi);
             let crest = v / (band_energy[fi][4] + 1e-4);
-            if v > th && sfm_hat[fi] >= 0.18 && crest >= 0.24 {
+            if v > th && sfm_hat[fi] >= 0.20 && crest >= 0.28 {
                 raw_hits.push(RawHit {
                     kind: "hihat",
                     midi: 42,
                     time: t,
                     duration: 0.10,
                     strength: v / p95_flux[4],
-                    norm_priority: (v / th) * 1.02,
+                    norm_priority: (v / th) * 0.90,
                     is_core: false,
                 });
                 last_t[4] = t;
             }
         }
 
-        // 5. Ride (cooldown >= 220ms, metallic mid-high ping distinct from hi-hat)
+        // 5. Ride (cooldown >= 250ms, metallic mid-high ping distinct from hi-hat)
         if !crashed_here && is_peak(5) && t - last_t[5] >= cooldowns[5] && t - last_t[4] >= 0.035 {
             let v = flux[fi][5];
             let th = local_thresh(5, fi);
             let crest = v / (band_energy[fi][5] + 1e-4);
-            if v > th && v > flux[fi][4] * 1.30 && sfm_snare[fi] >= 0.18 && crest >= 0.25 {
+            if v > th && v > flux[fi][4] * 1.35 && sfm_snare[fi] >= 0.20 && crest >= 0.30 {
                 raw_hits.push(RawHit {
                     kind: "ride",
                     midi: 51,
                     time: t,
                     duration: 0.22,
                     strength: v / p95_flux[5],
-                    norm_priority: (v / th) * 0.88,
+                    norm_priority: (v / th) * 0.80,
                     is_core: false,
                 });
                 last_t[5] = t;
@@ -1610,7 +1860,9 @@ pub fn extract_drum_events(drums_mono_44100: &[f32]) -> Vec<DrumEvent> {
         kept = core;
     }
 
-    // Pass 5: True dynamic velocity mapping via 10%–95% quantiles -> MIDI 52–116 (accents up to 120)
+    // Pass 5: Tiered dynamic velocity mapping via 10%–95% quantiles:
+    // - Backbeat core (Kick 36 / Snare 38): MIDI 75–115 (heavy accents up to 120)
+    // - Cymbals & Toms: MIDI 48–96 (accents up to 108) for punchy groove contrast
     let mut strengths: Vec<f32> = kept.iter().map(|h| h.strength).collect();
     strengths.sort_by(|a, b| a.total_cmp(b));
     let q10 = percentile_sorted(&strengths, 0.10);
@@ -1620,14 +1872,20 @@ pub fn extract_drum_events(drums_mono_44100: &[f32]) -> Vec<DrumEvent> {
     let mut events: Vec<DrumEvent> = kept
         .into_iter()
         .map(|h| {
+            let is_backbeat = h.midi == 36 || h.midi == 38;
+            let (lo_v, hi_v, top_v) = if is_backbeat {
+                (75.0f32, 115.0f32, 120.0f32)
+            } else {
+                (48.0f32, 96.0f32, 108.0f32)
+            };
             let midi_vel = if h.strength <= q95 {
                 let t = ((h.strength - q10) / (q95 - q10)).clamp(0.0, 1.0);
-                52.0 + t * (116.0 - 52.0)
+                lo_v + t * (hi_v - lo_v)
             } else {
                 let t = ((h.strength - q95) / (q995 - q95)).clamp(0.0, 1.0);
-                116.0 + t * (120.0 - 116.0)
+                hi_v + t * (top_v - hi_v)
             };
-            let vel_norm = (midi_vel.clamp(48.0, 120.0)) / 127.0;
+            let vel_norm = (midi_vel.clamp(46.0, 120.0)) / 127.0;
             DrumEvent {
                 kind: h.kind.into(),
                 midi: h.midi,
@@ -1725,6 +1983,44 @@ pub fn estimate_bpm(drums: &[DrumEvent], fallback_audio: &[f32]) -> f32 {
         .max_by(|a, b| a.1.total_cmp(b.1))
         .unwrap_or((55, &0.0));
     (best_idx + 65) as f32
+}
+
+/// Computes Beat 1 phase offset in seconds `[0, 60/bpm)` from kick/snare hits using circular mean,
+/// ensuring exported MIDI aligns tightly to DAW bar lines.
+pub fn estimate_beat_offset(drums: &[DrumEvent], bpm: f32) -> f32 {
+    let beat_sec = 60.0 / bpm.clamp(50.0, 220.0);
+    let anchors: Vec<f32> = drums
+        .iter()
+        .filter(|d| d.kind == "kick" || d.kind == "snare")
+        .map(|d| d.time)
+        .collect();
+    if anchors.is_empty() {
+        return 0.0;
+    }
+    let mut sin_s = 0.0f64;
+    let mut cos_s = 0.0f64;
+    for &t in &anchors {
+        let phase = (t as f64).rem_euclid(beat_sec as f64);
+        let ang = 2.0 * std::f64::consts::PI * phase / beat_sec as f64;
+        sin_s += ang.sin();
+        cos_s += ang.cos();
+    }
+    let n = anchors.len() as f64;
+    let s_mean = sin_s / n;
+    let c_mean = cos_s / n;
+    if s_mean * s_mean + c_mean * c_mean < 0.04 {
+        return ((anchors[0] as f64).rem_euclid(beat_sec as f64) as f32 * 10000.0).round() / 10000.0;
+    }
+    let mut mean_ang = s_mean.atan2(c_mean);
+    if mean_ang < 0.0 {
+        mean_ang += 2.0 * std::f64::consts::PI;
+    }
+    let off = (mean_ang * beat_sec as f64 / (2.0 * std::f64::consts::PI)) as f32;
+    if off >= beat_sec - 1e-4 {
+        0.0
+    } else {
+        (off * 10000.0).round() / 10000.0
+    }
 }
 
 #[cfg(test)]
@@ -1856,6 +2152,62 @@ mod tests {
         let quiet_vocals = sine_wave(440.0, 0.5, 0.01); // RMS ~0.007 vs mix 0.25 -> -31 dB
         let gated = prepare_gated_stem(&quiet_vocals, 0.25, -26.0);
         assert!(gated.is_silent, "expected -31dB bleed to be silenced, rel_db={}", gated.rel_db);
+    }
+
+    #[test]
+    fn p95_rms_gate_keeps_short_bridge_piano_active() {
+        // 15s silence + 2s active piano (0.18 amp, RMS ~0.127) vs mix P95 0.25 -> -5.9 dB active!
+        // Whole-song average RMS would be diluted badly, but 1-second P95 RMS keeps it cleanly active.
+        let mut piano = vec![0.0f32; 44100 * 15];
+        piano.extend(sine_wave(523.25, 2.0, 0.18));
+        let gated = prepare_gated_stem_ex(&piano, 0.25, -26.0, -42.0, true);
+        assert!(
+            !gated.is_silent,
+            "expected 2s bridge piano to survive P95 active-window gate, rel_db={}",
+            gated.rel_db
+        );
+    }
+
+    #[test]
+    fn piano_rearticulation_gap_keeps_rush_e_repeated_strikes_separated() {
+        let strikes = vec![
+            NoteEvent { midi: 64, time: 1.000, duration: 0.095, velocity: 0.85, pitch_curve: None },
+            NoteEvent { midi: 64, time: 1.080, duration: 0.090, velocity: 0.88, pitch_curve: None },
+            NoteEvent { midi: 64, time: 1.160, duration: 0.090, velocity: 0.92, pitch_curve: None },
+        ];
+        let out = enforce_piano_rearticulation_gap(strikes, 0.014, 0.035);
+        assert_eq!(out.len(), 3, "rapid piano strikes must never merge into a single held note");
+        let gap01 = out[1].time - (out[0].time + out[0].duration);
+        let gap12 = out[2].time - (out[1].time + out[1].duration);
+        assert!(gap01 >= 0.013, "expected >=13ms key rebound gap, got {gap01}");
+        assert!(gap12 >= 0.013, "expected >=13ms key rebound gap, got {gap12}");
+    }
+
+    #[test]
+    fn sweep_partial_promoted_to_clickable_synth_note() {
+        // 1.2s siren chirp gliding from MIDI 65 -> 77 (12 semitones!) in `other` stem
+        let sr = 44100.0f32;
+        let len = (sr * 1.2) as usize;
+        let mut phase = 0.0f64;
+        let mut wave = vec![0.0f32; len];
+        for i in 0..len {
+            let frac = i as f32 / len as f32;
+            let midi = 65.0 + 12.0 * frac;
+            let hz = 440.0 * 2.0f32.powf((midi - 69.0) / 12.0);
+            phase += 2.0 * std::f64::consts::PI * hz as f64 / sr as f64;
+            wave[i] = 0.7 * (phase.sin() as f32);
+        }
+        let partials = extract_ripx_partials_for_stem(&wave, "other", 32.0, 108.0, 8);
+        assert!(
+            partials.iter().any(|p| p.inst == "synth" && p.d >= 0.6),
+            "expected sweeping other partial routed to synth, got: {partials:?}"
+        );
+        let mut synth = Vec::new();
+        promote_sweep_partials_to_synth_notes(&mut synth, &partials);
+        assert!(
+            !synth.is_empty() && synth[0].pitch_curve.as_ref().map(|c| c.len()).unwrap_or(0) >= 4,
+            "expected siren sweep promoted into clickable synth note with continuous pitch_curve"
+        );
     }
 
     #[test]

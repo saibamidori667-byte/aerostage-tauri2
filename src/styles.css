@@ -182,12 +182,20 @@ body.hud-hidden #hud-restore-btn {
     top: calc(var(--safe-top) + 6px);
     left: calc(var(--safe-left) + 8px);
     right: calc(var(--safe-right) + 8px);
-    gap: 6px;
+    gap: 5px;
   }
 
   #app-header .header-panel {
+    width: 100%;
+    justify-content: space-between;
     padding: 5px 8px;
     border-radius: 14px;
+  }
+
+  #song-select {
+    flex: 1 1 auto;
+    min-width: 0;
+    max-width: none !important;
   }
 
   #app-footer {
