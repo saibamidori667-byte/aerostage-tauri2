@@ -103,6 +103,60 @@ def _match_stem_key(filename: str) -> Optional[str]:
     return None
 
 
+from contextlib import contextmanager
+import time
+
+
+@contextmanager
+def _capture_tqdm_progress(
+    p_start: float,
+    p_end: float,
+    prefix: str,
+    on_progress: Callable[[float, str], None],
+):
+    """
+    Safely hooks `tqdm.tqdm` during `audio-separator` chunk loops so the client displays
+    real chunk-by-chunk progress (e.g. `推理分块 14/36 (39%)`) instead of appearing frozen!
+    """
+    try:
+        import tqdm as tqdm_mod
+        import tqdm.auto as tqdm_auto
+    except Exception:
+        yield
+        return
+
+    orig_tqdm = tqdm_mod.tqdm
+    orig_auto = tqdm_auto.tqdm
+    state = {"last_emit": 0.0}
+
+    class _ProgressHookTqdm(orig_tqdm):  # type: ignore
+        def update(self, n=1):
+            res = super().update(n)
+            try:
+                tot = self.total
+                cur = self.n
+                now = time.monotonic()
+                if tot and tot >= 2 and (cur >= tot or now - state["last_emit"] >= 0.35):
+                    state["last_emit"] = now
+                    frac = max(0.0, min(1.0, float(cur) / float(tot)))
+                    pct = int(round(frac * 100))
+                    on_progress(
+                        p_start + (p_end - p_start) * frac,
+                        f"{prefix}：推理分块 {int(cur)}/{int(tot)} ({pct}%)...",
+                    )
+            except Exception:
+                pass
+            return res
+
+    tqdm_mod.tqdm = _ProgressHookTqdm
+    tqdm_auto.tqdm = _ProgressHookTqdm
+    try:
+        yield
+    finally:
+        tqdm_mod.tqdm = orig_tqdm
+        tqdm_auto.tqdm = orig_auto
+
+
 def separate_with_bs_roformer_audio_separator(
     wav_path: Path,
     work_dir: Path,
@@ -132,11 +186,10 @@ def separate_with_bs_roformer_audio_separator(
         sep = Separator(**kw)
         try:
             sep.load_model(model_filename=BS_ROFORMER_MODEL)
-            on_progress(
-                0.24,
-                f"阶段 1/4 · BS-RoFormer-SW 6轨分离：RTX 4060 {'FP16' if use_amp else 'FP32'} 录音室级推理中...",
-            )
-            return sep.separate(str(wav_path))
+            label = f"阶段 1/4 · BS-RoFormer-SW 6轨分离 ({'FP16' if use_amp else 'FP32'})"
+            on_progress(0.20, f"{label}：开始 4060 音频分块推理...")
+            with _capture_tqdm_progress(0.20, 0.42, label, on_progress):
+                return sep.separate(str(wav_path))
         finally:
             del sep
             release_gpu_memory()
@@ -408,7 +461,8 @@ def separate_drum_sub_stems(
     separator = Separator(**sep_kwargs)
     try:
         separator.load_model(model_filename=DRUMSEP_MODEL)
-        files = separator.separate(str(drum_wav))
+        with _capture_tqdm_progress(0.75, 0.80, "阶段 2C/4 · DrumSep 鼓件细分", on_progress):
+            files = separator.separate(str(drum_wav))
     except Exception as exc:
         logger.warning("DrumSep 鼓件细分失败，自动切回 SFM 多频段自适应检测: %s", exc)
         shutil.rmtree(drum_dir, ignore_errors=True)

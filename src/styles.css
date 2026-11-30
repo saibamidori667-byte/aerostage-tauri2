@@ -119,6 +119,16 @@ input[type="range"]::-moz-range-thumb {
 .no-scrollbar::-webkit-scrollbar {
   display: none;
 }
+
+@keyframes progress-shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.progress-shimmer {
+  background-size: 200% 100%;
+  animation: progress-shimmer 2.1s linear infinite;
+}
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;

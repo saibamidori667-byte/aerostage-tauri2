@@ -1510,15 +1510,18 @@ def run_stage2_transcription(
 
     try:
         if piano_raw is None:
+            on_progress(0.56, "阶段 2B/4 · 正在转录钢琴音轨 (1/5)...")
             piano_raw = tr_melodic(g_piano, "piano", 24, 103, 0.40, 0.27, 8, piano_strict=True)
 
-        on_progress(0.62, "阶段 2B/4 · 正在转录电吉他（含 HPSS 回流谐波）与贝斯...")
+        on_progress(0.60, "阶段 2B/4 · 正在转录电吉他音轨 (2/5 · 含 HPSS 回流谐波)...")
         g_on, g_fr = (0.37, 0.26) if g_guitar["rel_db"] >= -13.0 else (0.49, 0.34)
         guitar_raw = tr_melodic(g_guitar, "guitar", 36, 86, g_on, g_fr, 5)
+        on_progress(0.64, "阶段 2B/4 · 正在转录贝斯低音轨 (3/5)...")
         bass_raw = tr_melodic(g_bass, "bass", 28, 60, 0.46, 0.32, 2)
 
-        on_progress(0.70, "阶段 2B/4 · 正在转录人声与合成器/弦乐铺底...")
+        on_progress(0.68, "阶段 2B/4 · 正在转录人声主旋律 (4/5)...")
         vocals_raw = tr_melodic(g_vocals, "vocals", 48, 88, 0.52, 0.36, 2)
+        on_progress(0.72, "阶段 2B/4 · 正在转录弦乐/合成器铺底 (5/5)...")
         other_raw = tr_melodic(g_other, "other", 33, 96, 0.42, 0.30, 6)
     finally:
         if ymt3 is not None:

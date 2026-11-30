@@ -337,6 +337,15 @@
               </select>
             </label>
           </div>
+          <!-- Prominent Share & Export Row inside Settings (mirrors footer buttons) -->
+          <div class="grid grid-cols-2 gap-2 pt-1">
+            <button id="settings-export-wav-btn" type="button" class="pill-btn px-2.5 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/45 text-[11px] font-semibold cursor-pointer">
+              导出立体声 WAV（当前混音）
+            </button>
+            <button id="settings-export-midi-btn" type="button" class="pill-btn px-2.5 py-1.5 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 border border-cyan-400/35 text-[11px] font-semibold cursor-pointer">
+              导出多轨 MIDI（含弯音）
+            </button>
+          </div>
         </div>
 
         <!-- 9-Instrument Fine Volume Sliders -->
@@ -422,14 +431,52 @@
     </div>
   </div>
 
-  <!-- Analyzing Overlay -->
-  <div id="analyze-overlay" class="fixed inset-0 z-30 bg-slate-950/78 backdrop-blur-md hidden items-center justify-center p-4">
-    <div class="glass-panel rounded-2xl p-6 max-w-sm w-full text-center space-y-3">
-      <div class="w-10 h-10 mx-auto rounded-full border-2 border-cyan-400 border-t-transparent animate-spin"></div>
-      <div id="analyze-title" class="text-sm font-semibold text-white">正在本地提取音轨与 9 乐器音符...</div>
-      <div id="analyze-desc" class="text-xs text-slate-400">端侧高精度频谱分轨与 9 乐器音色归类</div>
-      <div class="w-full h-2 bg-slate-800 rounded-full overflow-hidden">
-        <div id="analyze-bar" class="h-full bg-gradient-to-r from-cyan-400 to-fuchsia-500 transition-all duration-150" style="width: 10%"></div>
+  <!-- Analyzing / Exporting Live Dual-Bar Progress Overlay -->
+  <div id="analyze-overlay" class="fixed inset-0 z-30 bg-slate-950/80 backdrop-blur-md hidden items-center justify-center p-4">
+    <div class="glass-panel rounded-2xl p-5 max-w-md w-full space-y-3 border border-cyan-500/25">
+      <div class="flex items-center gap-3">
+        <div class="w-9 h-9 rounded-full border-2 border-cyan-400 border-t-transparent animate-spin shrink-0"></div>
+        <div class="min-w-0 flex-1 text-left">
+          <div id="analyze-title" class="text-sm font-semibold text-white truncate">正在提取音轨与 9 乐器音符...</div>
+          <div class="flex items-center gap-2 mt-0.5 text-[11px] font-mono text-slate-400">
+            <span id="analyze-elapsed">已用 0:00</span>
+            <span class="text-slate-600">·</span>
+            <span id="analyze-heartbeat" class="text-emerald-300">实时运行中</span>
+          </div>
+        </div>
+        <div id="analyze-pct" class="text-base font-mono font-bold text-cyan-300 shrink-0">0%</div>
+      </div>
+
+      <!-- 5-Stage Pipeline Pills -->
+      <div id="analyze-stages" class="grid grid-cols-5 gap-1 text-[10px] font-medium text-center">
+        <div data-stage="0" class="rounded-lg py-1 px-1 bg-slate-900/90 border border-slate-800 text-slate-400 truncate">1.准备</div>
+        <div data-stage="1" class="rounded-lg py-1 px-1 bg-slate-900/90 border border-slate-800 text-slate-400 truncate">2.AI分轨</div>
+        <div data-stage="2" class="rounded-lg py-1 px-1 bg-slate-900/90 border border-slate-800 text-slate-400 truncate">3.扒谱</div>
+        <div data-stage="3" class="rounded-lg py-1 px-1 bg-slate-900/90 border border-slate-800 text-slate-400 truncate">4.精修</div>
+        <div data-stage="4" class="rounded-lg py-1 px-1 bg-slate-900/90 border border-slate-800 text-slate-400 truncate">5.加载</div>
+      </div>
+
+      <!-- Overall Progress Bar -->
+      <div class="space-y-1">
+        <div class="flex items-center justify-between text-[10px] text-slate-400">
+          <span>总体进度</span>
+          <span id="analyze-overall-sub" class="font-mono text-slate-300">0%</span>
+        </div>
+        <div class="w-full h-2.5 bg-slate-800/95 rounded-full overflow-hidden">
+          <div id="analyze-bar" class="h-full progress-shimmer bg-gradient-to-r from-cyan-400 via-fuchsia-500 to-cyan-400 transition-all duration-200 rounded-full" style="width: 8%"></div>
+        </div>
+      </div>
+
+      <!-- Current Step Sub-Progress Bar -->
+      <div class="rounded-xl bg-slate-900/85 border border-slate-800/90 px-3 py-2 space-y-1.5 text-left">
+        <div class="flex items-center justify-between gap-2 text-[11px]">
+          <span id="analyze-step-label" class="text-cyan-200 font-medium truncate">当前步骤</span>
+          <span id="analyze-step-pct" class="font-mono text-fuchsia-300 shrink-0">0%</span>
+        </div>
+        <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+          <div id="analyze-step-bar" class="h-full progress-shimmer bg-gradient-to-r from-emerald-400 via-cyan-400 to-emerald-400 transition-all duration-200 rounded-full" style="width: 5%"></div>
+        </div>
+        <div id="analyze-desc" class="text-[11px] text-slate-400 leading-snug break-words">端侧高精度频谱分轨与 9 乐器音色归类</div>
       </div>
     </div>
   </div>
@@ -473,7 +520,7 @@
       <div id="mixer-row" class="flex flex-wrap items-center justify-between gap-1.5 pt-1 border-t border-slate-800/70">
         <div id="inst-pills-wrap" class="flex items-center gap-1 overflow-x-auto no-scrollbar max-w-full"></div>
 
-        <div class="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 sm:flex-initial justify-end max-w-full overflow-hidden">
+        <div class="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 sm:flex-initial justify-end max-w-full overflow-x-auto no-scrollbar">
           <button id="mix-mode-btn" type="button" class="hidden pill-btn text-[11px] px-2 py-0.5 rounded-lg bg-indigo-500/20 text-indigo-200 border border-indigo-400/35 whitespace-nowrap shrink-0 cursor-pointer" title="切换 AI 原声分轨 / 9乐器合成 / 混合模式">
             AI原声
           </button>

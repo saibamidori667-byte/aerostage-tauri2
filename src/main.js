@@ -334,6 +334,16 @@ const els = {
   analyzeTitle: $('analyze-title'),
   analyzeDesc: $('analyze-desc'),
   analyzeBar: $('analyze-bar'),
+  analyzePct: $('analyze-pct'),
+  analyzeOverallSub: $('analyze-overall-sub'),
+  analyzeElapsed: $('analyze-elapsed'),
+  analyzeHeartbeat: $('analyze-heartbeat'),
+  analyzeStages: $('analyze-stages'),
+  analyzeStepLabel: $('analyze-step-label'),
+  analyzeStepPct: $('analyze-step-pct'),
+  analyzeStepBar: $('analyze-step-bar'),
+  settingsExportWavBtn: $('settings-export-wav-btn'),
+  settingsExportMidiBtn: $('settings-export-midi-btn'),
   toastBox: $('toast-box'),
   hiddenVideo: $('hidden-video')
 };
@@ -469,15 +479,133 @@ function syncMediaSession() {
   }
 }
 
+const ANALYZE_STAGE_META = [
+  { label: '步骤 1/5 · 准备与上传', min: 0, max: 14 },
+  { label: '步骤 2/5 · AI 6轨分离', min: 14, max: 46 },
+  { label: '步骤 3/5 · 多乐器高精扒谱', min: 46, max: 79 },
+  { label: '步骤 4/5 · 乐理网格精修', min: 79, max: 91 },
+  { label: '步骤 5/5 · 回传与解码加载', min: 91, max: 100 }
+];
+
+let analyzeTimerId = null;
+let analyzeStartMs = 0;
+let analyzeLastTickMs = 0;
+let analyzeCurPct = 0;
+let analyzeStepPctVal = 0;
+let analyzeCurStage = 0;
+
+function inferAnalyzeStageAndStep(pct, desc) {
+  const s = String(desc || '');
+  let stage = 0;
+  if (/阶段\s*1|RoFormer|htdemucs|分离|HPSS|频谱分轨/.test(s)) stage = 1;
+  else if (/阶段\s*2|扒谱|转录|钢琴|吉他|贝斯|人声|DrumSep|鼓件|RipX/.test(s)) stage = 2;
+  else if (/阶段\s*3|节拍|BPM|量化|调性|去重|乐理/.test(s)) stage = 3;
+  else if (/阶段\s*4|回传|解码|缓存|封装|提交|完成|母带|SoundFont/.test(s)) stage = 4;
+  else if (pct >= 90) stage = 4;
+  else if (pct >= 79) stage = 3;
+  else if (pct >= 46) stage = 2;
+  else if (pct >= 14) stage = 1;
+  else stage = 0;
+
+  // Prefer explicit sub-progress from backend text like "(39%)" or "14/36" or "(3/6)"
+  let stepPct = null;
+  const pctMatch = s.match(/\((\d{1,3})%\)/);
+  if (pctMatch) {
+    stepPct = Math.max(0, Math.min(100, parseInt(pctMatch[1], 10)));
+  } else {
+    const fracMatch = s.match(/(?:分块|第|\()\s*(\d+)\s*\/\s*(\d+)/);
+    if (fracMatch) {
+      const a = parseInt(fracMatch[1], 10);
+      const b = parseInt(fracMatch[2], 10);
+      if (b > 1 && a <= b && !/阶段\s*\d+\s*\/\s*4/.test(fracMatch[0])) {
+        stepPct = Math.round((a / b) * 100);
+      }
+    }
+  }
+  if (stepPct === null) {
+    const meta = ANALYZE_STAGE_META[stage];
+    const span = Math.max(1, meta.max - meta.min);
+    stepPct = Math.max(5, Math.min(99, Math.round(((pct - meta.min) / span) * 100)));
+  }
+  if (pct >= 100) stepPct = 100;
+  return { stage, stepPct };
+}
+
+function renderAnalyzeStagePills(activeStage) {
+  if (!els.analyzeStages) return;
+  const pills = els.analyzeStages.querySelectorAll('[data-stage]');
+  pills.forEach((el) => {
+    const idx = parseInt(el.getAttribute('data-stage'), 10);
+    if (idx < activeStage) {
+      el.className = 'rounded-lg py-1 px-1 bg-emerald-500/20 border border-emerald-400/45 text-emerald-200 truncate';
+    } else if (idx === activeStage) {
+      el.className = 'rounded-lg py-1 px-1 bg-cyan-500/25 border border-cyan-400/70 text-cyan-100 font-semibold truncate animate-pulse';
+    } else {
+      el.className = 'rounded-lg py-1 px-1 bg-slate-900/90 border border-slate-800 text-slate-500 truncate';
+    }
+  });
+}
+
+function updateAnalyzeProgress(pct, desc = null) {
+  const safePct = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+  analyzeCurPct = safePct;
+  analyzeLastTickMs = performance.now();
+  if (desc !== null && desc !== undefined && els.analyzeDesc) {
+    els.analyzeDesc.textContent = String(desc);
+  }
+  const curDesc = els.analyzeDesc ? els.analyzeDesc.textContent : '';
+  const { stage, stepPct } = inferAnalyzeStageAndStep(safePct, curDesc);
+  analyzeCurStage = stage;
+  analyzeStepPctVal = stepPct;
+
+  if (els.analyzeBar) els.analyzeBar.style.width = `${safePct}%`;
+  if (els.analyzePct) els.analyzePct.textContent = `${safePct}%`;
+  if (els.analyzeOverallSub) els.analyzeOverallSub.textContent = `${safePct}%`;
+  if (els.analyzeStepLabel) els.analyzeStepLabel.textContent = ANALYZE_STAGE_META[stage].label;
+  if (els.analyzeStepPct) els.analyzeStepPct.textContent = `${stepPct}%`;
+  if (els.analyzeStepBar) els.analyzeStepBar.style.width = `${stepPct}%`;
+  renderAnalyzeStagePills(stage);
+}
+
 function showAnalyzeOverlay(title, desc, pct = 8) {
   els.analyzeOverlay.classList.remove('hidden');
   els.analyzeOverlay.classList.add('flex');
   els.analyzeTitle.textContent = title;
-  els.analyzeDesc.textContent = desc;
-  els.analyzeBar.style.width = `${pct}%`;
+  analyzeStartMs = performance.now();
+  analyzeLastTickMs = analyzeStartMs;
+  if (els.analyzeElapsed) els.analyzeElapsed.textContent = '已用 0:00';
+  if (els.analyzeHeartbeat) els.analyzeHeartbeat.textContent = '实时运行中';
+  updateAnalyzeProgress(pct, desc);
+
+  if (analyzeTimerId) clearInterval(analyzeTimerId);
+  let dotPhase = 0;
+  analyzeTimerId = setInterval(() => {
+    const now = performance.now();
+    const sec = Math.max(0, Math.floor((now - analyzeStartMs) / 1000));
+    const m = Math.floor(sec / 60);
+    const r = sec % 60;
+    if (els.analyzeElapsed) {
+      els.analyzeElapsed.textContent = `已用 ${m}:${r < 10 ? '0' : ''}${r}`;
+    }
+    dotPhase = (dotPhase + 1) % 4;
+    if (els.analyzeHeartbeat) {
+      els.analyzeHeartbeat.textContent = `实时运行中${'.'.repeat(dotPhase)}`;
+    }
+    // Smooth asymptotic sub-step crawl during long blocking GPU/render ops so it never looks frozen
+    if (now - analyzeLastTickMs > 1400 && analyzeStepPctVal < 93 && analyzeCurPct < 99) {
+      analyzeStepPctVal = Math.min(93, analyzeStepPctVal + Math.max(0.4, (94 - analyzeStepPctVal) * 0.045));
+      const shown = Math.round(analyzeStepPctVal);
+      if (els.analyzeStepPct) els.analyzeStepPct.textContent = `${shown}%`;
+      if (els.analyzeStepBar) els.analyzeStepBar.style.width = `${shown}%`;
+    }
+  }, 450);
 }
 
 function hideAnalyzeOverlay() {
+  if (analyzeTimerId) {
+    clearInterval(analyzeTimerId);
+    analyzeTimerId = null;
+  }
   els.analyzeOverlay.classList.add('hidden');
   els.analyzeOverlay.classList.remove('flex');
 }
@@ -919,8 +1047,7 @@ const isTauriApp = typeof window !== 'undefined' && !!window.__TAURI__;
 if (isTauriApp && window.__TAURI__.event) {
   window.__TAURI__.event.listen('analysis-progress', (ev) => {
     const { progress, message } = ev.payload || {};
-    els.analyzeBar.style.width = `${Math.round((progress || 0) * 100)}%`;
-    if (message) els.analyzeDesc.textContent = message;
+    updateAnalyzeProgress(Math.round((progress || 0) * 100), message || null);
     updateAnalysisKeepAlive(message || '正在后台解析...', progress || 0);
   });
 }
@@ -1040,8 +1167,10 @@ async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) 
     if (loadToken !== activeSongLoadToken) return false;
     const [k, p] = entries[i];
     if (!els.analyzeOverlay.classList.contains('hidden')) {
-      els.analyzeDesc.textContent = `正在顺序解码分轨 (${i + 1}/${entries.length}：${k})...`;
-      els.analyzeBar.style.width = `${Math.round(68 + ((i + 1) / Math.max(1, entries.length)) * 30)}%`;
+      updateAnalyzeProgress(
+        Math.round(68 + ((i + 1) / Math.max(1, entries.length)) * 30),
+        `正在顺序解码分轨 (${i + 1}/${entries.length}：${k})...`
+      );
     }
     const url = window.__TAURI__.core.convertFileSrc(p);
     const r = await fetchWithTimeout(url, {}, 25000);
@@ -1434,8 +1563,7 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
     // Runs completely outside Android WebView JS — locking screen or switching apps NEVER interrupts!
     if (isTauriApp && targetPath && !browserFile && baseUrl.toLowerCase().startsWith('http://')) {
       els.analyzeTitle.textContent = `远程 RTX 4060 高精解析：${cleanTitle}`;
-      els.analyzeDesc.textContent = '正在通过 Rust 后台保活线程上传并轮询 4060 GPU...';
-      els.analyzeBar.style.width = '6%';
+      updateAnalyzeProgress(6, '正在通过 Rust 后台保活线程上传并轮询 4060 GPU...');
 
       const committed = await window.__TAURI__.core.invoke('analyze_remote_gpu_native', {
         filePath: targetPath,
@@ -1457,8 +1585,7 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
         const check = await window.__TAURI__.core.invoke('prepare_remote_cache_check', { filePath: targetPath });
         songHash = check.song_hash;
         if (check.cached) {
-          els.analyzeBar.style.width = '100%';
-          els.analyzeDesc.textContent = '命中本地 4060 高精离线缓存，0 秒直接开播！';
+          updateAnalyzeProgress(100, '命中本地 4060 高精离线缓存，0 秒直接开播！');
           await applyTauriAnalysisResult(check.cached, { skipCacheRefresh: true });
           hideAnalyzeOverlay();
           showToast(`离线缓存秒播（RTX 4060 高精版）：${decodeDisplayTitle(check.cached.title)}`);
@@ -1468,8 +1595,7 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
     }
 
     els.analyzeTitle.textContent = `远程 RTX 4060 高精解析：${cleanTitle}`;
-    els.analyzeDesc.textContent = `正在上传音视频至 ${baseUrl} ...`;
-    els.analyzeBar.style.width = '8%';
+    updateAnalyzeProgress(8, `正在上传音视频至 ${baseUrl} ...`);
 
     let uploadBlob;
     if (browserFile) {
@@ -1524,8 +1650,7 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
         lastProgressTs = Date.now();
       }
       const mappedP = 0.12 + pct * 0.68;
-      els.analyzeBar.style.width = `${Math.round(mappedP * 100)}%`;
-      if (job.message) els.analyzeDesc.textContent = job.message;
+      updateAnalyzeProgress(Math.round(mappedP * 100), job.message || null);
       updateAnalysisKeepAlive(job.message || '4060 解析中...', mappedP);
 
       if (job.status === 'completed' && job.result) {
@@ -1570,8 +1695,10 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
       const savedPaths = {};
       for (let i = 0; i < stemNames.length; i++) {
         const sName = stemNames[i];
-        els.analyzeDesc.textContent = `正在回传并原子缓存第 ${i + 1}/6 条高精分轨（${sName}.${stemExt}）...`;
-        els.analyzeBar.style.width = `${Math.round(80 + ((i + 1) / stemNames.length) * 16)}%`;
+        updateAnalyzeProgress(
+          Math.round(80 + ((i + 1) / stemNames.length) * 16),
+          `正在回传并原子缓存第 ${i + 1}/6 条高精分轨（${sName}.${stemExt}）...`
+        );
 
         const stemResp = await fetchWithTimeout(
           `${baseUrl}/api/files/${encodeURIComponent(jobId)}/${encodeURIComponent(sName)}`,
@@ -1614,8 +1741,7 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
         }
       }
 
-      els.analyzeDesc.textContent = '正在原子写入多轨乐谱至手机离线缓存...';
-      els.analyzeBar.style.width = '98%';
+      updateAnalyzeProgress(98, '正在原子写入多轨乐谱至手机离线缓存...');
 
       const payload = {
         schema_version: 3,
@@ -1651,8 +1777,10 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
       const stemBuffers = {};
       for (let i = 0; i < stemNames.length; i++) {
         const sName = stemNames[i];
-        els.analyzeDesc.textContent = `正在下载并顺序解码第 ${i + 1}/6 条远程分轨（${sName}）...`;
-        els.analyzeBar.style.width = `${Math.round(80 + ((i + 1) / stemNames.length) * 18)}%`;
+        updateAnalyzeProgress(
+          Math.round(80 + ((i + 1) / stemNames.length) * 18),
+          `正在下载并顺序解码第 ${i + 1}/6 条远程分轨（${sName}）...`
+        );
         const stemResp = await fetchWithTimeout(
           `${baseUrl}/api/files/${encodeURIComponent(jobId)}/${encodeURIComponent(sName)}`,
           { method: 'GET', headers: buildRemoteHeaders() },
@@ -1970,7 +2098,7 @@ async function handleBrowserImportedFile(file) {
 
     if (decoded) {
       const analyzed = await analyzeAudioBufferLocal(decoded, (p) => {
-        els.analyzeBar.style.width = `${Math.round(p * 100)}%`;
+        updateAnalyzeProgress(Math.round(p * 100));
       });
       audio.audioBuffer = decoded;
       audio.stemBuffers = null;
@@ -2084,8 +2212,7 @@ async function exportCurrentMixToWav() {
 
     showAnalyzeOverlay('正在离线母带导出 WAV 音频', '应用当前静音/独奏/音量推子与 4×12 箱体效果链...', 15);
     const wavBytes = await audio.renderMixdownToWavBytes(state, isTrackAudible, (p, msg) => {
-      if (els.analyzeDesc) els.analyzeDesc.textContent = msg;
-      if (els.analyzeBar) els.analyzeBar.style.width = `${Math.round(p * 100)}%`;
+      updateAnalyzeProgress(Math.round(p * 100), msg);
     });
     hideAnalyzeOverlay();
 
@@ -2637,6 +2764,20 @@ els.mixModeBtn.addEventListener('click', () => {
 els.exportMidiBtn.addEventListener('click', exportCurrentSongToMidi);
 if (els.exportWavBtn) {
   els.exportWavBtn.addEventListener('click', exportCurrentMixToWav);
+}
+if (els.settingsExportWavBtn) {
+  els.settingsExportWavBtn.addEventListener('click', () => {
+    els.settingsModal.classList.add('hidden');
+    els.settingsModal.classList.remove('flex');
+    exportCurrentMixToWav();
+  });
+}
+if (els.settingsExportMidiBtn) {
+  els.settingsExportMidiBtn.addEventListener('click', () => {
+    els.settingsModal.classList.add('hidden');
+    els.settingsModal.classList.remove('flex');
+    exportCurrentSongToMidi();
+  });
 }
 if (els.guitarToneSelect) {
   els.guitarToneSelect.addEventListener('change', (e) => {

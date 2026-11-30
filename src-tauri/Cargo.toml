@@ -1,6 +1,6 @@
 [package]
 name = "aerostage-tauri2"
-version = "2.5.0"
+version = "2.5.1"
 description = "Offline 9-instrument 3D/2D music visualizer powered by Tauri 2 + ONNX Runtime"
 edition = "2021"
 
