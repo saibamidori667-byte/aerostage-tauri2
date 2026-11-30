@@ -160,7 +160,10 @@ pub async fn http_request(
         stream.flush().await?;
 
         let mut raw = Vec::with_capacity(8192);
-        let mut tmp = [0u8; 32768];
+        // MUST be heap-allocated (Vec) instead of `[0u8; 32768]` on the stack!
+        // A 32 KB array inside an `async fn` inflates every caller's Future state machine
+        // (and Tauri's `invoke_handler` on Windows' 1 MB UI thread stack) -> 0xc00000fd stack overflow!
+        let mut tmp = vec![0u8; 32768];
         let mut header_end: Option<usize> = None;
         let mut content_len: Option<usize> = None;
 
@@ -243,7 +246,13 @@ fn build_multipart_upload(
 ) -> Vec<u8> {
     let safe_fname: String = filename
         .chars()
-        .map(|c| if c == '"' || c == '\r' || c == '\n' { '_' } else { c })
+        .map(|c| {
+            if matches!(c, '"' | '\r' | '\n' | '/' | '\\') {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let mut out = Vec::with_capacity(file_bytes.len() + 1024);
 
@@ -654,5 +663,25 @@ mod tests {
         let raw = b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
         let decoded = decode_chunked_body(raw).unwrap();
         assert_eq!(decoded, b"hello world");
+    }
+
+    #[test]
+    fn async_futures_stay_small_for_windows_ui_stack() {
+        let u = parse_http_url("http://127.0.0.1:8765").unwrap();
+        let req_fut = http_request(&u, "GET", "/health", &[], None, Duration::from_secs(5));
+        let pipe_fut = run_remote_gpu_pipeline(
+            Path::new("."),
+            Path::new("a.mp3"),
+            "http://127.0.0.1:8765",
+            "",
+            "mp3",
+            None,
+            |_, _| {},
+        );
+        let req_sz = std::mem::size_of_val(&req_fut);
+        let pipe_sz = std::mem::size_of_val(&pipe_fut);
+        eprintln!("http_request future = {req_sz} bytes, run_remote_gpu_pipeline future = {pipe_sz} bytes");
+        assert!(req_sz <= 4096, "http_request future too large: {req_sz} bytes");
+        assert!(pipe_sz <= 8192, "run_remote_gpu_pipeline future too large: {pipe_sz} bytes");
     }
 }

@@ -498,29 +498,37 @@ async fn analyze_remote_gpu_native(
         PathBuf::from(&file_path)
     };
     let app_clone = app.clone();
-    let res = remote_gpu::run_remote_gpu_pipeline(
-        &cache_root,
-        &path,
-        &base_url,
-        token.as_deref().unwrap_or(""),
-        stem_format.as_deref().unwrap_or("mp3"),
-        display_title.as_deref(),
-        move |p, msg| {
-            let _ = app_clone.emit(
-                "analysis-progress",
-                ProgressPayload {
-                    progress: p,
-                    message: msg.to_string(),
-                },
-            );
-        },
-    )
-    .await
-    .map_err(|e| e.to_string());
+    // Spawn on Tokio's worker pool inside a boxed future so `tauri::generate_handler!` on Windows'
+    // 1 MB main UI thread stack NEVER holds the remote pipeline state machine on its stack!
+    let res = tauri::async_runtime::spawn(Box::pin(async move {
+        let out = remote_gpu::run_remote_gpu_pipeline(
+            &cache_root,
+            &path,
+            &base_url,
+            token.as_deref().unwrap_or(""),
+            stem_format.as_deref().unwrap_or("mp3"),
+            display_title.as_deref(),
+            move |p, msg| {
+                let _ = app_clone.emit(
+                    "analysis-progress",
+                    ProgressPayload {
+                        progress: p,
+                        message: msg.to_string(),
+                    },
+                );
+            },
+        )
+        .await
+        .map_err(|e| e.to_string());
 
-    if is_tmp_upload {
-        let _ = std::fs::remove_file(&path);
-    }
+        if is_tmp_upload {
+            let _ = std::fs::remove_file(&path);
+        }
+        out
+    }))
+    .await
+    .map_err(|e| format!("后台远程解析任务异常中止: {e}"))?;
+
     res
 }
 
