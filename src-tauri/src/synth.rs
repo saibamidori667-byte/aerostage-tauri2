@@ -20,6 +20,116 @@ pub struct SynthRenderSong {
     pub woodwind: Vec<NoteEvent>,
     pub synth: Vec<NoteEvent>,
     pub drums: Vec<DrumEvent>,
+    #[serde(default)]
+    pub guitar_program: Option<i32>,
+    #[serde(default)]
+    pub bass_program: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MidiEvKind {
+    NoteOff = 0,
+    PitchBend = 1,
+    NoteOn = 2,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScheduledMidiEvent {
+    sample: usize,
+    kind: MidiEvKind,
+    ch: i32,
+    d1: i32,
+    d2: i32,
+}
+
+fn semitones_to_pitch_bend(semis: f32, range_semi: f32) -> (i32, i32) {
+    let clamped = semis.clamp(-range_semi, range_semi);
+    let val = (8192.0 + (clamped / range_semi) * 8191.0)
+        .round()
+        .clamp(0.0, 16383.0) as i32;
+    (val & 0x7f, (val >> 7) & 0x7f)
+}
+
+fn schedule_track_events(
+    events: &mut Vec<ScheduledMidiEvent>,
+    ch: i32,
+    notes: &[NoteEvent],
+    sr: usize,
+    allow_pitch_bend: bool,
+) {
+    for (i, n) in notes.iter().enumerate() {
+        let st = n.time.max(0.0);
+        let dur = n.duration.max(0.05);
+        let end = st + dur;
+        let on_s = (st * sr as f32) as usize;
+        let off_s = (end * sr as f32) as usize;
+        let vel = ((n.velocity * 127.0).round() as i32).clamp(18, 127);
+
+        events.push(ScheduledMidiEvent {
+            sample: on_s,
+            kind: MidiEvKind::NoteOn,
+            ch,
+            d1: n.midi as i32,
+            d2: vel,
+        });
+        events.push(ScheduledMidiEvent {
+            sample: off_s,
+            kind: MidiEvKind::NoteOff,
+            ch,
+            d1: n.midi as i32,
+            d2: 0,
+        });
+
+        if !allow_pitch_bend {
+            continue;
+        }
+        let Some(curve) = n.pitch_curve.as_ref().filter(|c| c.len() >= 2) else {
+            continue;
+        };
+        let max_off = curve.iter().fold(0.0f32, |m, pt| m.max(pt[1].abs()));
+        if max_off < 0.08 {
+            continue;
+        }
+        // Only emit channel Pitch Bend on monophonic passages so polyphonic chords never detune!
+        let overlaps_chord = notes.iter().enumerate().any(|(j, other)| {
+            if i == j {
+                return false;
+            }
+            let o_st = other.time.max(0.0);
+            let o_end = o_st + other.duration.max(0.05);
+            o_st < end - 0.025 && o_end > st + 0.025
+        });
+        if overlaps_chord {
+            continue;
+        }
+
+        let mut last_val = 8192i32;
+        for (k, pt) in curve.iter().enumerate() {
+            let dt = pt[0].clamp(0.0, dur);
+            let s = ((st + dt) * sr as f32) as usize;
+            let (lsb, msb) = semitones_to_pitch_bend(pt[1], 2.0);
+            let val = lsb | (msb << 7);
+            if (val - last_val).abs() >= 48 || (k == 0 && val != 8192) {
+                events.push(ScheduledMidiEvent {
+                    sample: s.min(off_s.saturating_sub(1)),
+                    kind: MidiEvKind::PitchBend,
+                    ch,
+                    d1: lsb,
+                    d2: msb,
+                });
+                last_val = val;
+            }
+        }
+        if last_val != 8192 {
+            events.push(ScheduledMidiEvent {
+                sample: off_s,
+                kind: MidiEvKind::PitchBend,
+                ch,
+                d1: 0x00,
+                d2: 0x40,
+            });
+        }
+    }
 }
 
 /// Offline GM SoundFont2 (.sf2) synthesizer wrapper for high-realism 9-instrument rendering
@@ -36,27 +146,29 @@ impl OfflineSf2Synth {
         Ok(Self { synth })
     }
 
-    /// 9-instrument General MIDI program + studio pan / reverb / chorus / volume staging:
-    /// Ch 0: Acoustic Grand Piano (0)
-    /// Ch 1: Overdriven Guitar (29)
-    /// Ch 2: Electric Bass Finger (33)
-    /// Ch 3: Choir Aahs / Vocals (52)
-    /// Ch 4: String Ensemble 1 (48)
-    /// Ch 5: Brass Section (61)
-    /// Ch 6: Flute / Woodwind (73)
-    /// Ch 7: Synth Saw Lead (81)
-    /// Ch 9: GM Percussion (standard channel 10)
+    /// 9-instrument General MIDI program + studio pan / reverb / chorus / RPN pitch-bend setup.
+    #[allow(dead_code)]
     pub fn setup_9_instrument_band(&mut self) {
+        self.setup_9_instrument_band_ex(None, None);
+    }
+
+    pub fn setup_9_instrument_band_ex(
+        &mut self,
+        guitar_program: Option<i32>,
+        bass_program: Option<i32>,
+    ) {
+        let g_prog = guitar_program.unwrap_or(29).clamp(0, 127);
+        let b_prog = bass_program.unwrap_or(33).clamp(0, 127);
         // (channel, gm_program, pan_0_127, vol_0_127, reverb_cc91, chorus_cc93)
         let melodic = [
-            (0, 0, 58, 108, 42, 12),   // Piano: slightly left-center, hall depth
-            (1, 29, 42, 98, 28, 22),   // Electric Guitar: left stage, subtle stereo chorus
-            (2, 33, 64, 112, 8, 4),    // Bass: dead center, tight & dry
-            (3, 52, 64, 100, 52, 28),  // Vocals: center, airy plate reverb
-            (4, 48, 84, 90, 68, 48),   // Strings: wide right, lush hall + chorus
-            (5, 61, 76, 96, 46, 16),   // Brass: right-center, punchy
-            (6, 73, 50, 96, 54, 14),   // Woodwind/Flute: left-center, airy
-            (7, 81, 88, 96, 48, 56),   // Synth Lead: wide right, lush chorus shimmer
+            (0, 0, 58, 108, 42, 12),      // Piano: slightly left-center, hall depth
+            (1, g_prog, 42, 102, 28, 22), // Electric Guitar: user-selected Clean(27)/Crunch(29)/Distortion(30)
+            (2, b_prog, 64, 112, 8, 4),   // Bass: user-selected Finger(33)/Picked(34)/SynthDrive(38)
+            (3, 52, 64, 100, 52, 28),     // Vocals: center, airy plate reverb
+            (4, 48, 84, 90, 68, 48),      // Strings: wide right, lush hall + chorus
+            (5, 61, 76, 96, 46, 16),      // Brass: right-center, punchy
+            (6, 73, 50, 96, 54, 14),      // Woodwind/Flute: left-center, airy
+            (7, 81, 88, 96, 48, 56),      // Synth Lead: wide right, lush chorus shimmer
         ];
         for (ch, prog, pan, vol, rev, cho) in melodic {
             self.synth.process_midi_message(ch, 0xC0, prog, 0);
@@ -64,6 +176,14 @@ impl OfflineSf2Synth {
             self.synth.process_midi_message(ch, 0xB0, 7, vol);  // CC 7: Channel Volume
             self.synth.process_midi_message(ch, 0xB0, 91, rev); // CC 91: Reverb Send
             self.synth.process_midi_message(ch, 0xB0, 93, cho); // CC 93: Chorus Send
+            // RPN 0,0 Pitch Bend Sensitivity = +/- 2 semitones + center wheel
+            self.synth.process_midi_message(ch, 0xB0, 101, 0);
+            self.synth.process_midi_message(ch, 0xB0, 100, 0);
+            self.synth.process_midi_message(ch, 0xB0, 6, 2);
+            self.synth.process_midi_message(ch, 0xB0, 38, 0);
+            self.synth.process_midi_message(ch, 0xB0, 101, 127);
+            self.synth.process_midi_message(ch, 0xB0, 100, 127);
+            self.synth.process_midi_message(ch, 0xE0, 0x00, 0x40);
         }
         // Ch 9: GM Drums (tight studio room)
         self.synth.process_midi_message(9, 0xB0, 10, 64);
@@ -74,36 +194,38 @@ impl OfflineSf2Synth {
     pub fn render_song_to_wav(&mut self, song: &SynthRenderSong, out_wav: &Path) -> Result<()> {
         let sr = 44100usize;
         let total_samples = (((song.duration + 1.5).clamp(2.0, 900.0)) * sr as f32) as usize;
-        let mut events: Vec<(usize, bool, i32, i32, i32)> = Vec::new();
+        let mut events: Vec<ScheduledMidiEvent> = Vec::new();
 
-        let mut push_track = |ch: i32, notes: &[NoteEvent]| {
-            for n in notes {
-                let on_s = (n.time.max(0.0) * sr as f32) as usize;
-                let off_s = ((n.time + n.duration.max(0.05)) * sr as f32) as usize;
-                let vel = ((n.velocity * 127.0).round() as i32).clamp(18, 127);
-                events.push((on_s, true, ch, n.midi as i32, vel));
-                events.push((off_s, false, ch, n.midi as i32, 0));
-            }
-        };
-
-        push_track(0, &song.piano);
-        push_track(1, &song.guitar);
-        push_track(2, &song.bass);
-        push_track(3, &song.vocals);
-        push_track(4, &song.strings);
-        push_track(5, &song.brass);
-        push_track(6, &song.woodwind);
-        push_track(7, &song.synth);
+        schedule_track_events(&mut events, 0, &song.piano, sr, false);
+        schedule_track_events(&mut events, 1, &song.guitar, sr, true);
+        schedule_track_events(&mut events, 2, &song.bass, sr, true);
+        schedule_track_events(&mut events, 3, &song.vocals, sr, true);
+        schedule_track_events(&mut events, 4, &song.strings, sr, true);
+        schedule_track_events(&mut events, 5, &song.brass, sr, true);
+        schedule_track_events(&mut events, 6, &song.woodwind, sr, true);
+        schedule_track_events(&mut events, 7, &song.synth, sr, true);
 
         for d in &song.drums {
             let on_s = (d.time.max(0.0) * sr as f32) as usize;
             let off_s = ((d.time + d.duration.max(0.08)) * sr as f32) as usize;
             let vel = ((d.velocity * 127.0).round() as i32).clamp(24, 127);
-            events.push((on_s, true, 9, d.midi as i32, vel));
-            events.push((off_s, false, 9, d.midi as i32, 0));
+            events.push(ScheduledMidiEvent {
+                sample: on_s,
+                kind: MidiEvKind::NoteOn,
+                ch: 9,
+                d1: d.midi as i32,
+                d2: vel,
+            });
+            events.push(ScheduledMidiEvent {
+                sample: off_s,
+                kind: MidiEvKind::NoteOff,
+                ch: 9,
+                d1: d.midi as i32,
+                d2: 0,
+            });
         }
 
-        events.sort_by_key(|e| (e.0, !e.1));
+        events.sort_by_key(|e| (e.sample, e.kind as u8));
 
         let mut left = vec![0.0f32; total_samples];
         let mut right = vec![0.0f32; total_samples];
@@ -113,12 +235,14 @@ impl OfflineSf2Synth {
 
         while pos < total_samples {
             let end = (pos + block).min(total_samples);
-            while ev_idx < events.len() && events[ev_idx].0 <= pos {
-                let (_, is_on, ch, midi, vel) = events[ev_idx];
-                if is_on {
-                    self.synth.note_on(ch, midi, vel);
-                } else {
-                    self.synth.note_off(ch, midi);
+            while ev_idx < events.len() && events[ev_idx].sample <= pos {
+                let ev = events[ev_idx];
+                match ev.kind {
+                    MidiEvKind::NoteOn => self.synth.note_on(ev.ch, ev.d1, ev.d2),
+                    MidiEvKind::NoteOff => self.synth.note_off(ev.ch, ev.d1),
+                    MidiEvKind::PitchBend => {
+                        self.synth.process_midi_message(ev.ch, 0xE0, ev.d1, ev.d2);
+                    }
                 }
                 ev_idx += 1;
             }
@@ -151,5 +275,48 @@ impl OfflineSf2Synth {
         }
 
         write_stereo_wav(out_wav, &left, &right, sr as u32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedules_pitch_bend_only_on_monophonic_passages_and_resets_center() {
+        let notes = vec![
+            // Monophonic guitar bend (+1.0 semitone)
+            NoteEvent {
+                midi: 64,
+                time: 0.50,
+                duration: 0.60,
+                velocity: 0.85,
+                pitch_curve: Some(vec![[0.0, 0.0, 0.9], [0.30, 1.0, 0.9], [0.55, 1.0, 0.8]]),
+            },
+            // Overlapping polyphonic chord (must NOT emit channel pitch bend!)
+            NoteEvent {
+                midi: 60,
+                time: 2.00,
+                duration: 0.50,
+                velocity: 0.80,
+                pitch_curve: Some(vec![[0.0, 0.0, 0.9], [0.25, 0.8, 0.9]]),
+            },
+            NoteEvent {
+                midi: 67,
+                time: 2.00,
+                duration: 0.50,
+                velocity: 0.80,
+                pitch_curve: Some(vec![[0.0, 0.0, 0.9], [0.25, -0.5, 0.9]]),
+            },
+        ];
+        let mut evs = Vec::new();
+        schedule_track_events(&mut evs, 1, &notes, 44100, true);
+        let bends: Vec<_> = evs.iter().filter(|e| e.kind == MidiEvKind::PitchBend).collect();
+        assert!(bends.len() >= 2, "expected monophonic bend + center reset, got {bends:?}");
+        // All bends must occur strictly before t=1.2s (none during the chord at t=2.0s)
+        assert!(bends.iter().all(|e| e.sample <= (1.15 * 44100.0) as usize));
+        // Final bend resets wheel cleanly to center (0x00, 0x40)
+        let last = bends.last().unwrap();
+        assert_eq!((last.d1, last.d2), (0x00, 0x40));
     }
 }

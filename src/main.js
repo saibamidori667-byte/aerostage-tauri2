@@ -3,6 +3,9 @@ import {
   INSTRUMENTS,
   GUITAR_OPEN_STRINGS,
   BASS_OPEN_STRINGS,
+  GUITAR_TONE_PRESETS,
+  BASS_TONE_PRESETS,
+  selectOpenStringsForNotes,
   assignFret,
   buildDemoSong,
   createEmptyNotes,
@@ -72,6 +75,8 @@ const state = {
   remoteStemFormat: savedEngineCfg.remoteStemFormat === 'ogg' ? 'ogg' : 'mp3',
   localGpuProxy: savedEngineCfg.localGpuProxy || '',
   localGpuAutoStop: savedEngineCfg.localGpuAutoStop !== false,
+  guitarTone: GUITAR_TONE_PRESETS[savedEngineCfg.guitarTone] ? savedEngineCfg.guitarTone : 'crunch',
+  bassTone: BASS_TONE_PRESETS[savedEngineCfg.bassTone] ? savedEngineCfg.bassTone : 'finger',
   mute: Object.fromEntries(INSTRUMENTS.map((i) => [i.id, false])),
   drumSubMute: { kick: false, snare: false, hihat: false, drums_other: false },
   hasDrumSubStems: false,
@@ -112,6 +117,8 @@ function saveEngineConfig() {
       remoteStemFormat: state.remoteStemFormat,
       localGpuProxy: state.localGpuProxy,
       localGpuAutoStop: state.localGpuAutoStop,
+      guitarTone: state.guitarTone,
+      bassTone: state.bassTone,
       autoRotate: state.autoRotate,
       autoPauseOnBackground: state.autoPauseOnBackground
     }));
@@ -274,6 +281,9 @@ const els = {
   abBtn: $('ab-btn'),
   mixModeBtn: $('mix-mode-btn'),
   exportMidiBtn: $('export-midi-btn'),
+  exportWavBtn: $('export-wav-btn'),
+  guitarToneSelect: $('guitar-tone-select'),
+  bassToneSelect: $('bass-tone-select'),
   instPillsWrap: $('inst-pills-wrap'),
   mixerRow: $('mixer-row'),
   mixerCollapseBtn: $('mixer-collapse-btn'),
@@ -1001,10 +1011,12 @@ async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) 
   audio.releaseAudioBuffers(els.hiddenVideo);
   updatePlayButtonUI();
 
+  const gStrings = selectOpenStringsForNotes(res.guitar || [], 'guitar');
+  const bStrings = selectOpenStringsForNotes(res.bass || [], 'bass');
   const notes = {
     piano: (res.piano || []).map((n) => ({ ...n, played: false })),
-    guitar: (res.guitar || []).map((n) => ({ ...n, ...assignFret(n.midi, GUITAR_OPEN_STRINGS), played: false })),
-    bass: (res.bass || []).map((n) => ({ ...n, ...assignFret(n.midi, BASS_OPEN_STRINGS), played: false })),
+    guitar: (res.guitar || []).map((n) => ({ ...n, ...assignFret(n.midi, gStrings), played: false })),
+    bass: (res.bass || []).map((n) => ({ ...n, ...assignFret(n.midi, bStrings), played: false })),
     vocals: (res.vocals || []).map((n) => ({ ...n, played: false })),
     strings: (res.strings || []).map((n) => ({ ...n, played: false })),
     brass: (res.brass || []).map((n) => ({ ...n, played: false })),
@@ -1286,6 +1298,8 @@ function syncEngineModeUI() {
   syncLocal4060AutoStopUI();
   els.engineSelect.value = state.engineMode;
   els.thermalSelect.value = state.thermalMode;
+  if (els.guitarToneSelect) els.guitarToneSelect.value = state.guitarTone;
+  if (els.bassToneSelect) els.bassToneSelect.value = state.bassTone;
 }
 
 function syncLocal4060AutoStopUI() {
@@ -1652,10 +1666,12 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
       audio.audioBuffer = null;
       state.mixMode = 'stems';
 
+      const gStrings = selectOpenStringsForNotes(jobResult.guitar || [], 'guitar');
+      const bStrings = selectOpenStringsForNotes(jobResult.bass || [], 'bass');
       const notes = {
         piano: (jobResult.piano || []).map((n) => ({ ...n, played: false })),
-        guitar: (jobResult.guitar || []).map((n) => ({ ...n, ...assignFret(n.midi, GUITAR_OPEN_STRINGS), played: false })),
-        bass: (jobResult.bass || []).map((n) => ({ ...n, ...assignFret(n.midi, BASS_OPEN_STRINGS), played: false })),
+        guitar: (jobResult.guitar || []).map((n) => ({ ...n, ...assignFret(n.midi, gStrings), played: false })),
+        bass: (jobResult.bass || []).map((n) => ({ ...n, ...assignFret(n.midi, bStrings), played: false })),
         vocals: (jobResult.vocals || []).map((n) => ({ ...n, played: false })),
         strings: (jobResult.strings || []).map((n) => ({ ...n, played: false })),
         brass: (jobResult.brass || []).map((n) => ({ ...n, played: false })),
@@ -2019,7 +2035,17 @@ async function exportCurrentSongToMidi() {
       showToast('当前没有可导出的音符轨道');
       return;
     }
-    const bytes = exportSongToMidiBytes(state.notes, state.bpm, state.title, state.beatOffset || 0);
+    const bytes = exportSongToMidiBytes(
+      state.notes,
+      state.bpm,
+      state.title,
+      state.beatOffset || 0,
+      {
+        guitarTone: state.guitarTone,
+        bassTone: state.bassTone,
+        includePitchBend: true
+      }
+    );
     const safeName = `${(state.title || 'aerostage_export').replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_${activeCount}tracks.mid`;
 
     if (isTauriApp && window.__TAURI__.dialog && window.__TAURI__.dialog.save) {
@@ -2029,7 +2055,7 @@ async function exportCurrentSongToMidi() {
       });
       if (!savePath) return;
       await window.__TAURI__.fs.writeFile(savePath, bytes);
-      showToast(`已导出 ${activeCount} 条有效轨道 MIDI 至：${savePath}`);
+      showToast(`已导出 ${activeCount} 条有效轨道 MIDI（含弯音与乐器声像）至：${savePath}`);
     } else {
       const blob = new Blob([bytes], { type: 'audio/midi' });
       const url = URL.createObjectURL(blob);
@@ -2038,10 +2064,52 @@ async function exportCurrentSongToMidi() {
       a.download = safeName;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      showToast(`已导出 ${activeCount} 条有效轨道 MIDI（已自动跳过空轨）：${safeName}`);
+      showToast(`已导出 ${activeCount} 条有效轨道 MIDI（含弯音与乐器声像）：${safeName}`);
     }
   } catch (err) {
     showToast(`导出 MIDI 失败：${err}`);
+  }
+}
+
+async function exportCurrentMixToWav() {
+  try {
+    if (state.sourceMode === 'videoStream') {
+      showToast('视频流模式不支持离线导出，请先使用本地或 4060 引擎完成分轨解析');
+      return;
+    }
+    const modeTag = (state.sourceMode === 'tauriStems' && state.mixMode === 'stems')
+      ? 'stems'
+      : ((state.sourceMode === 'tauriStems' && state.mixMode === 'hybrid') ? 'hybrid' : 'synth');
+    const safeName = `${(state.title || 'aerostage_mix').replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_${modeTag}.wav`;
+
+    showAnalyzeOverlay('正在离线母带导出 WAV 音频', '应用当前静音/独奏/音量推子与 4×12 箱体效果链...', 15);
+    const wavBytes = await audio.renderMixdownToWavBytes(state, isTrackAudible, (p, msg) => {
+      if (els.analyzeDesc) els.analyzeDesc.textContent = msg;
+      if (els.analyzeBar) els.analyzeBar.style.width = `${Math.round(p * 100)}%`;
+    });
+    hideAnalyzeOverlay();
+
+    if (isTauriApp && window.__TAURI__.dialog && window.__TAURI__.dialog.save) {
+      const savePath = await window.__TAURI__.dialog.save({
+        defaultPath: safeName,
+        filters: [{ name: 'WAV Audio (16-bit Stereo)', extensions: ['wav'] }]
+      });
+      if (!savePath) return;
+      await window.__TAURI__.fs.writeFile(savePath, wavBytes);
+      showToast(`已导出立体声 WAV 音频（${(wavBytes.byteLength / 1048576).toFixed(1)} MB）至：${savePath}`, 4500);
+    } else {
+      const blob = new Blob([wavBytes], { type: 'audio/wav' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = safeName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      showToast(`已导出立体声 WAV 音频（${(wavBytes.byteLength / 1048576).toFixed(1)} MB）：${safeName}`, 4500);
+    }
+  } catch (err) {
+    hideAnalyzeOverlay();
+    showToast(`导出 WAV 失败：${err.message || err}`, 4500);
   }
 }
 
@@ -2567,6 +2635,27 @@ els.mixModeBtn.addEventListener('click', () => {
 });
 
 els.exportMidiBtn.addEventListener('click', exportCurrentSongToMidi);
+if (els.exportWavBtn) {
+  els.exportWavBtn.addEventListener('click', exportCurrentMixToWav);
+}
+if (els.guitarToneSelect) {
+  els.guitarToneSelect.addEventListener('change', (e) => {
+    const v = e.target.value;
+    state.guitarTone = GUITAR_TONE_PRESETS[v] ? v : 'crunch';
+    audio.setGuitarTone(state.guitarTone);
+    saveEngineConfig();
+    showToast(`电吉他音色已切换：${GUITAR_TONE_PRESETS[state.guitarTone].label}（同步 MIDI/SF2）`);
+  });
+}
+if (els.bassToneSelect) {
+  els.bassToneSelect.addEventListener('change', (e) => {
+    const v = e.target.value;
+    state.bassTone = BASS_TONE_PRESETS[v] ? v : 'finger';
+    audio.setBassTone(state.bassTone);
+    saveEngineConfig();
+    showToast(`贝斯音色已切换：${BASS_TONE_PRESETS[state.bassTone].label}（同步 MIDI/SF2）`);
+  });
+}
 
 // Mobile Mixer Collapse Toggle & HUD Hide/Restore
 els.mixerCollapseBtn.addEventListener('click', () => {
@@ -2879,6 +2968,8 @@ els.importSf2Btn.addEventListener('click', async () => {
     els.settingsModal.classList.add('hidden');
     els.settingsModal.classList.remove('flex');
     showAnalyzeOverlay('正在用 SoundFont2 渲染 9 乐器音频', 'Rustysynth 离线高拟真合成中...', 55);
+    const gPreset = GUITAR_TONE_PRESETS[state.guitarTone] || GUITAR_TONE_PRESETS.crunch;
+    const bPreset = BASS_TONE_PRESETS[state.bassTone] || BASS_TONE_PRESETS.finger;
     const wavPath = await window.__TAURI__.core.invoke('render_midi_with_sf2', {
       sf2Path,
       song: {
@@ -2891,7 +2982,9 @@ els.importSf2Btn.addEventListener('click', async () => {
         brass: state.notes.brass,
         woodwind: state.notes.woodwind,
         synth: state.notes.synth,
-        drums: state.notes.drums
+        drums: state.notes.drums,
+        guitar_program: gPreset.gmProgram,
+        bass_program: bPreset.gmProgram
       }
     });
     const ctx = audio.ensureCtx();
@@ -3094,6 +3187,8 @@ function animate(now) {
 // =============================================================================
 // 11. BOOT
 // =============================================================================
+audio.setGuitarTone(state.guitarTone);
+audio.setBassTone(state.bassTone);
 buildInstrumentMixerUI();
 syncEngineModeUI();
 syncMobileSystemSettingsUI();

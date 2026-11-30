@@ -1,8 +1,43 @@
 export const MIDI_MIN = 36; // C2
 export const MIDI_MAX = 96; // C7 (61 keys)
 export const BLACK_NOTE_SET = new Set([1, 3, 6, 8, 10]);
-export const GUITAR_OPEN_STRINGS = [40, 45, 50, 55, 59, 64]; // E2 A2 D3 G3 B3 E4
-export const BASS_OPEN_STRINGS = [28, 33, 38, 43];           // E1 A1 D2 G2
+export const GUITAR_OPEN_STRINGS = [40, 45, 50, 55, 59, 64]; // Standard E: E2 A2 D3 G3 B3 E4
+export const BASS_OPEN_STRINGS = [28, 33, 38, 43];           // Standard E: E1 A1 D2 G2
+
+export const GUITAR_TONE_PRESETS = {
+  clean:     { id: 'clean',     label: '清音 Clean',      gmProgram: 27 },
+  crunch:    { id: 'crunch',    label: '摇滚过载 Crunch', gmProgram: 29 },
+  high_gain: { id: 'high_gain', label: '重型失真 Metal',  gmProgram: 30 }
+};
+
+export const BASS_TONE_PRESETS = {
+  finger: { id: 'finger', label: '手指温暖 Finger', gmProgram: 33 },
+  picked: { id: 'picked', label: '拨片颗粒 Picked', gmProgram: 34 },
+  drive:  { id: 'drive',  label: '失真/电音 Drive', gmProgram: 38 }
+};
+
+/**
+ * Automatically selects appropriate guitar/bass string tuning (Standard E / Drop D / Drop C# / Drop C / Low-B)
+ * based on the lowest active note in the track so drop-tuned riffs fret accurately instead of clamping!
+ */
+export function selectOpenStringsForNotes(notes, kind = 'guitar') {
+  const base = kind === 'bass' ? BASS_OPEN_STRINGS : GUITAR_OPEN_STRINGS;
+  if (!Array.isArray(notes) || notes.length === 0) return base;
+  let minMidi = 127;
+  for (let i = 0; i < notes.length; i++) {
+    const m = notes[i] && Number(notes[i].midi);
+    if (Number.isFinite(m) && m < minMidi) minMidi = m;
+  }
+  if (kind === 'guitar') {
+    if (minMidi >= 40) return GUITAR_OPEN_STRINGS;
+    if (minMidi >= 38) return [38, 45, 50, 55, 59, 64]; // Drop D
+    if (minMidi >= 37) return [37, 44, 49, 54, 58, 63]; // Drop C#
+    return [35, 40, 45, 50, 55, 59];                    // 7-string / Drop B low extension
+  }
+  if (minMidi >= 28) return BASS_OPEN_STRINGS;
+  if (minMidi >= 26) return [26, 33, 38, 43];           // Drop D Bass
+  return [23, 28, 33, 38];                              // 5-string Low-B Bass extension
+}
 
 export const INSTRUMENTS = [
   { id: 'piano',    name: '钢琴',   short: '钢', color: '#38bdf8', glow: '#7dd3fc', hex: 0x38bdf8, stem: 'piano',  minMidi: 36, maxMidi: 96, gmProgram: 0 },

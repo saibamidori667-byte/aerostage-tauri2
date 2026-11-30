@@ -314,6 +314,31 @@
           </div>
         </div>
 
+        <!-- Studio Guitar / Bass Tone Presets (Live Synth + SF2 + MIDI GM Program Sync) -->
+        <div class="space-y-2 pt-2 border-t border-slate-800/80">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-semibold text-fuchsia-300 uppercase tracking-wider">电吉他 / 贝斯音色风格（实时 4×12 箱体 · 同步 MIDI / SF2）</span>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <label class="flex flex-col gap-1">
+              <span class="text-slate-400">电吉他音箱音色</span>
+              <select id="guitar-tone-select" class="bg-slate-900 text-slate-100 rounded-xl px-2.5 py-1.5 border border-slate-700">
+                <option value="clean">清音 Clean（玻璃清脆 · GM27）</option>
+                <option value="crunch">摇滚过载 Crunch（4×12 电子管 · GM29）</option>
+                <option value="high_gain">重型失真 Metal（高增益双轨 · GM30）</option>
+              </select>
+            </label>
+            <label class="flex flex-col gap-1">
+              <span class="text-slate-400">贝斯音箱音色</span>
+              <select id="bass-tone-select" class="bg-slate-900 text-slate-100 rounded-xl px-2.5 py-1.5 border border-slate-700">
+                <option value="finger">手指温暖 Finger（厚实低频 · GM33）</option>
+                <option value="picked">拨片颗粒 Picked（摇滚咬合 · GM34）</option>
+                <option value="drive">失真/电音 Drive（重型咆哮 · GM38）</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
         <!-- 9-Instrument Fine Volume Sliders -->
         <div class="space-y-2 pt-2 border-t border-slate-800/80">
           <div class="flex items-center justify-between">
@@ -452,8 +477,11 @@
           <button id="mix-mode-btn" type="button" class="hidden pill-btn text-[11px] px-2 py-0.5 rounded-lg bg-indigo-500/20 text-indigo-200 border border-indigo-400/35 whitespace-nowrap shrink-0 cursor-pointer" title="切换 AI 原声分轨 / 9乐器合成 / 混合模式">
             AI原声
           </button>
-          <button id="export-midi-btn" type="button" class="pill-btn text-[11px] px-2 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700 whitespace-nowrap shrink-0 cursor-pointer" title="导出 9 轨标准 MIDI 文件 (.mid)">
+          <button id="export-midi-btn" type="button" class="pill-btn text-[11px] px-2 py-0.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700 whitespace-nowrap shrink-0 cursor-pointer" title="导出 9 轨标准 MIDI 文件（含单音弯音/推弦、GM 音色号与舞台声像）">
             导出MIDI
+          </button>
+          <button id="export-wav-btn" type="button" class="pill-btn text-[11px] px-2 py-0.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/40 whitespace-nowrap shrink-0 cursor-pointer" title="导出当前混音为 16-bit 立体声 WAV 音频（保留所有静音/独奏/音量推子与音色设置）">
+            导出WAV
           </button>
           <div id="speed-wrap" class="hidden md:flex items-center gap-1 shrink-0">
             <span class="text-[11px] text-slate-400 whitespace-nowrap">下落</span>

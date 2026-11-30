@@ -892,7 +892,7 @@ async fn render_midi_with_sf2(
         let out_wav = out_dir.join("rendered_band.wav");
         let mut synth = OfflineSf2Synth::load(std::path::Path::new(&sf2_path), 44100)
             .map_err(|e| e.to_string())?;
-        synth.setup_9_instrument_band();
+        synth.setup_9_instrument_band_ex(song.guitar_program, song.bass_program);
         synth
             .render_song_to_wav(&song, &out_wav)
             .map_err(|e| e.to_string())?;

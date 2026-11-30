@@ -3,6 +3,8 @@ import {
   MIDI_MAX,
   GUITAR_OPEN_STRINGS,
   BASS_OPEN_STRINGS,
+  GUITAR_TONE_PRESETS,
+  BASS_TONE_PRESETS,
   INSTRUMENTS,
   assignFret,
   createEmptyNotes,
@@ -295,18 +297,36 @@ function buildTrackChunk(events) {
   return chunk;
 }
 
+function semitonesToPitchBend14(semis, rangeSemi = 2.0) {
+  const clamped = Math.max(-rangeSemi, Math.min(rangeSemi, Number(semis) || 0));
+  return Math.max(0, Math.min(16383, Math.round(8192 + (clamped / rangeSemi) * 8191)));
+}
+
 /**
  * Exports all 9 AeroStage instrument tracks into a Standard MIDI File (SMF Type 1) Uint8Array.
- * Aligns Beat 1 (`beatOffset`) squarely onto Bar 1 Beat 1 (Tick 0) so FL Studio / Ableton
- * bar lines match with near-zero grid error while preserving any pickup/anacrusis notes!
+ * - Aligns Beat 1 (`beatOffset`) squarely onto Bar 1 Beat 1 (Tick 0) for FL Studio / Ableton / Cubase
+ * - Writes matching GM Program Changes (honoring selected Guitar/Bass tone presets), stereo pan & reverb
+ * - Encodes RPN +/-2 semitone sensitivity + monophonic-safe 14-bit Pitch Bend (`0xE0`) from `pitch_curve`
+ *   so guitar bends, bass slides, vocal vibrato & synth glides translate cleanly to any DAW!
  */
-export function exportSongToMidiBytes(notesByInst, bpm = 120, title = 'AeroStage 3D Export', beatOffset = 0) {
+export function exportSongToMidiBytes(
+  notesByInst,
+  bpm = 120,
+  title = 'AeroStage 3D Export',
+  beatOffset = 0,
+  options = {}
+) {
   const ppq = 480;
   const safeBpm = Math.max(40, Math.min(240, Number(bpm) || 120));
   const beatSec = 60 / safeBpm;
   const usPerBeat = Math.round(60000000 / safeBpm);
   const secToTick = (sec) => Math.max(0, Math.round((sec * safeBpm / 60) * ppq));
   const encoder = new TextEncoder();
+  const includePitchBend = options.includePitchBend !== false;
+  const bendRangeSemi = 2.0;
+
+  const guitarPreset = GUITAR_TONE_PRESETS[options.guitarTone] || GUITAR_TONE_PRESETS.crunch;
+  const bassPreset = BASS_TONE_PRESETS[options.bassTone] || BASS_TONE_PRESETS.finger;
 
   // Compute Beat-1 phase alignment shift so exported MIDI lands cleanly on DAW measure lines
   const rawOff = Number(beatOffset) || 0;
@@ -351,6 +371,20 @@ export function exportSongToMidiBytes(notesByInst, bpm = 120, title = 'AeroStage
     drums: 9
   };
 
+  // Studio GM staging (CC7 vol, CC10 pan, CC91 reverb, CC93 chorus) so shared MIDIs sound mixed out of the box
+  const mixSpecs = {
+    piano:    { vol: 108, pan: 58, rev: 42, cho: 12 },
+    guitar:   { vol: 102, pan: 42, rev: 28, cho: 22 },
+    bass:     { vol: 112, pan: 64, rev: 8,  cho: 4  },
+    vocals:   { vol: 104, pan: 64, rev: 50, cho: 26 },
+    strings:  { vol: 92,  pan: 84, rev: 64, cho: 44 },
+    brass:    { vol: 98,  pan: 76, rev: 44, cho: 16 },
+    woodwind: { vol: 98,  pan: 50, rev: 52, cho: 14 },
+    synth:    { vol: 98,  pan: 88, rev: 46, cho: 52 },
+    drums:    { vol: 114, pan: 64, rev: 20, cho: 0  }
+  };
+  const expressiveTracks = new Set(['guitar', 'bass', 'vocals', 'strings', 'brass', 'woodwind', 'synth']);
+
   for (const inst of INSTRUMENTS) {
     const arr = notesByInst[inst.id] || [];
     // Skip empty tracks so exported MIDI stays clean without zero-note waste tracks
@@ -360,17 +394,87 @@ export function exportSongToMidiBytes(notesByInst, bpm = 120, title = 'AeroStage
     const events = [
       { tick: 0, order: 0, bytes: [0xff, 0x03, nameBytes.length, ...nameBytes] }
     ];
-    if (inst.gmProgram >= 0) {
-      events.push({ tick: 0, order: 1, bytes: [0xc0 | ch, inst.gmProgram & 0x7f] });
+
+    let gmProg = inst.gmProgram;
+    if (inst.id === 'guitar') gmProg = guitarPreset.gmProgram;
+    else if (inst.id === 'bass') gmProg = bassPreset.gmProgram;
+
+    if (gmProg >= 0) {
+      events.push({ tick: 0, order: 0, bytes: [0xc0 | ch, gmProg & 0x7f] });
     }
-    for (const n of arr) {
+    const spec = mixSpecs[inst.id];
+    if (spec) {
+      events.push({ tick: 0, order: 0, bytes: [0xb0 | ch, 7, spec.vol] });
+      events.push({ tick: 0, order: 0, bytes: [0xb0 | ch, 10, spec.pan] });
+      events.push({ tick: 0, order: 0, bytes: [0xb0 | ch, 91, spec.rev] });
+      if (spec.cho > 0) events.push({ tick: 0, order: 0, bytes: [0xb0 | ch, 93, spec.cho] });
+    }
+
+    const canBend = includePitchBend && expressiveTracks.has(inst.id);
+    if (canBend) {
+      // Standard RPN 0,0 Pitch Bend Sensitivity = +/- 2 semitones + center wheel
+      events.push({ tick: 0, order: 0, bytes: [0xb0 | ch, 101, 0] });
+      events.push({ tick: 0, order: 0, bytes: [0xb0 | ch, 100, 0] });
+      events.push({ tick: 0, order: 0, bytes: [0xb0 | ch, 6, Math.round(bendRangeSemi)] });
+      events.push({ tick: 0, order: 0, bytes: [0xb0 | ch, 38, 0] });
+      events.push({ tick: 0, order: 0, bytes: [0xb0 | ch, 101, 127] });
+      events.push({ tick: 0, order: 0, bytes: [0xb0 | ch, 100, 127] });
+      events.push({ tick: 0, order: 0, bytes: [0xe0 | ch, 0x00, 0x40] });
+    }
+
+    // Precompute sorted intervals so Pitch Bend is ONLY emitted on monophonic passages (never detunes chords!)
+    const spans = arr.map((n) => {
+      const st = Math.max(0, (n.time || 0) + timeShift);
+      const dur = Math.max(0.04, n.duration || 0.16);
+      return { n, st, end: st + dur };
+    });
+
+    for (let i = 0; i < spans.length; i++) {
+      const { n, st, end } = spans[i];
       const midi = Math.max(0, Math.min(127, Math.round(n.midi || 60)));
       const vel = Math.max(16, Math.min(127, Math.round((n.velocity ?? 0.72) * 127)));
-      const alignedStart = Math.max(0, (n.time || 0) + timeShift);
-      const tOn = secToTick(alignedStart);
-      const tOff = Math.max(tOn + 24, secToTick(alignedStart + (n.duration || 0.16)));
-      events.push({ tick: tOn, order: 2, bytes: [0x90 | ch, midi, vel] });
+      const tOn = secToTick(st);
+      const tOff = Math.max(tOn + 24, secToTick(end));
+      events.push({ tick: tOn, order: 3, bytes: [0x90 | ch, midi, vel] });
       events.push({ tick: tOff, order: 1, bytes: [0x80 | ch, midi, 0] });
+
+      if (canBend && Array.isArray(n.pitch_curve) && n.pitch_curve.length >= 2) {
+        let maxOff = 0;
+        for (let k = 0; k < n.pitch_curve.length; k++) {
+          const pt = n.pitch_curve[k];
+          if (pt && pt.length >= 2 && Number.isFinite(pt[1])) {
+            const a = Math.abs(pt[1]);
+            if (a > maxOff) maxOff = a;
+          }
+        }
+        if (maxOff >= 0.08) {
+          let overlapsAnother = false;
+          for (let j = 0; j < spans.length; j++) {
+            if (i === j) continue;
+            if (spans[j].st < end - 0.025 && spans[j].end > st + 0.025) {
+              overlapsAnother = true;
+              break;
+            }
+          }
+          if (!overlapsAnother) {
+            let lastVal = 8192;
+            for (let k = 0; k < n.pitch_curve.length; k++) {
+              const pt = n.pitch_curve[k];
+              if (!pt || pt.length < 2) continue;
+              const dt = Math.max(0, Math.min(end - st, Number(pt[0]) || 0));
+              const tick = Math.min(tOff - 1, secToTick(st + dt));
+              const val = semitonesToPitchBend14(pt[1], bendRangeSemi);
+              if (Math.abs(val - lastVal) >= 48 || (k === 0 && val !== 8192)) {
+                events.push({ tick, order: 2, bytes: [0xe0 | ch, val & 0x7f, (val >> 7) & 0x7f] });
+                lastVal = val;
+              }
+            }
+            if (lastVal !== 8192) {
+              events.push({ tick: tOff, order: 2, bytes: [0xe0 | ch, 0x00, 0x40] });
+            }
+          }
+        }
+      }
     }
     tracks.push(buildTrackChunk(events));
   }
