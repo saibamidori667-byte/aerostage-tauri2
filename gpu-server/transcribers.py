@@ -385,7 +385,11 @@ class YourMT3Session:
         finally:
             tmp_wav.unlink(missing_ok=True)
 
-        return _enforce_polyphony(notes, max_polyphony)
+        return _enforce_polyphony(
+            suppress_bass_overtone_ghosts(notes) if tag == "bass" else notes,
+            max_polyphony,
+            prefer_low_fundamental=(tag == "bass"),
+        )
 
     def close(self) -> None:
         self._model = None
@@ -422,18 +426,92 @@ def _read_midi_file_notes(midi_path: Path, min_midi: int, max_midi: int) -> List
         return []
 
 
-def _enforce_polyphony(notes: List[Dict[str, Any]], max_polyphony: int) -> List[Dict[str, Any]]:
-    notes.sort(key=lambda n: (n["time"], -n["velocity"]))
+def suppress_bass_overtone_ghosts(notes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Removes false-positive 2nd/3rd/4th harmonic overtone ghosts (+12, +19, +24 semitones)
+    triggered on rich/distorted bass stems (e.g. D3=50 & A3=57 firing alongside D2=38),
+    BEFORE polyphony capping so overtones can NEVER steal slots and kill the real low fundamental!
+    """
+    if len(notes) <= 1:
+        return notes
+
+    kept: List[Dict[str, Any]] = []
+    for i, hi in enumerate(notes):
+        hi_m = int(hi["midi"])
+        hi_t = float(hi["time"])
+        hi_d = float(hi["duration"])
+        hi_v = float(hi["velocity"])
+        is_ghost = False
+        for j, lo in enumerate(notes):
+            if i == j:
+                continue
+            lo_m = int(lo["midi"])
+            diff = hi_m - lo_m
+            if lo_m > 52 or diff not in (12, 19, 24):
+                continue
+            lo_t = float(lo["time"])
+            lo_d = float(lo["duration"])
+            lo_v = float(lo["velocity"])
+            # Overtone starts near the fundamental attack or rings during the fundamental sustain
+            if hi_t < lo_t - 0.060 or hi_t > lo_t + lo_d + 0.030:
+                continue
+            near_attack = abs(hi_t - lo_t) <= 0.060
+            shorter_or_similar = hi_d <= lo_d * 0.88 + 0.09
+            not_much_louder = hi_v <= lo_v + (0.12 if near_attack else 0.06)
+            if shorter_or_similar and not_much_louder:
+                is_ghost = True
+                break
+        if not is_ghost:
+            kept.append(hi)
+    return kept
+
+
+def _enforce_polyphony(
+    notes: List[Dict[str, Any]],
+    max_polyphony: int,
+    prefer_low_fundamental: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Salience-ranked polyphony culling (`velocity * duration` + low-fundamental bonus for bass).
+    Prevents a weak 100ms overtone/bleed note that arrived 3ms earlier from stealing a slot
+    and deleting a loud 1.5s fundamental note!
+    """
+    if len(notes) <= max_polyphony:
+        out = list(notes)
+        out.sort(key=lambda n: (float(n["time"]), int(n["midi"])))
+        return out
+
+    def _salience(n: Dict[str, Any]) -> float:
+        vel = max(0.05, float(n["velocity"]))
+        dur = max(0.04, min(1.8, float(n["duration"])))
+        score = vel * (0.50 + 0.50 * math.sqrt(dur))
+        if prefer_low_fundamental:
+            # Strongly favor genuine bass fundamentals (E1..G2) over upper harmonic artifacts
+            low_bonus = max(0.0, min(1.0, (56.0 - float(n["midi"])) / 28.0))
+            score *= 1.0 + 0.45 * low_bonus
+        return score
+
+    ranked = sorted(notes, key=lambda n: (-_salience(n), float(n["time"])))
     filtered: List[Dict[str, Any]] = []
-    for n in notes:
-        t0 = n["time"]
-        concurrent = sum(
+    for n in ranked:
+        t0 = float(n["time"])
+        t1 = t0 + float(n["duration"])
+        # Check concurrency at this note's onset (+20ms) and midpoint so overlapping chords respect cap
+        probe_a = min(t1, t0 + 0.025)
+        probe_b = t0 + float(n["duration"]) * 0.5
+        c_a = sum(
             1
             for prev in filtered
-            if prev["time"] + prev["duration"] > t0 + 0.02 and prev["time"] <= t0 + 0.02
+            if float(prev["time"]) <= probe_a and float(prev["time"]) + float(prev["duration"]) > probe_a
         )
-        if concurrent < max_polyphony:
+        c_b = sum(
+            1
+            for prev in filtered
+            if float(prev["time"]) <= probe_b and float(prev["time"]) + float(prev["duration"]) > probe_b
+        )
+        if max(c_a, c_b) < max_polyphony:
             filtered.append(n)
+    filtered.sort(key=lambda n: (float(n["time"]), int(n["midi"])))
     return filtered
 
 
@@ -552,6 +630,7 @@ def decode_basic_pitch_posteriorgrams(
     frame_thresh: float,
     max_polyphony: int,
     piano_strict_onset: bool = False,
+    is_bass: bool = False,
 ) -> List[Dict[str, Any]]:
     n_frames = note_frames.shape[0]
     if n_frames < 4:
@@ -673,7 +752,9 @@ def decode_basic_pitch_posteriorgrams(
                 notes.append(item2)
             t = max(t + 1, clean_end)
 
-    return _enforce_polyphony(notes, max_polyphony)
+    if is_bass:
+        notes = suppress_bass_overtone_ghosts(notes)
+    return _enforce_polyphony(notes, max_polyphony, prefer_low_fundamental=is_bass)
 
 
 class BasicPitchOnnxTranscriber:
@@ -717,6 +798,7 @@ class BasicPitchOnnxTranscriber:
         frame_thresh: float,
         max_polyphony: int,
         piano_strict_onset: bool = False,
+        is_bass: bool = False,
     ) -> List[Dict[str, Any]]:
         if mono_44100.size < 4096:
             return []
@@ -777,6 +859,7 @@ class BasicPitchOnnxTranscriber:
             frame_thresh,
             max_polyphony,
             piano_strict_onset=piano_strict_onset,
+            is_bass=is_bass,
         )
 
 
@@ -1398,8 +1481,10 @@ def run_stage2_transcription(
                 min(0.74, base_fr + g["thresh_boost"] * 0.85),
                 poly,
                 piano_strict_onset=piano_strict,
+                is_bass=(tag == "bass"),
             )
-        return transcribe_fft_fallback(g["audio"], min_m, max_m, poly)
+        fft_notes = transcribe_fft_fallback(g["audio"], min_m, max_m, poly)
+        return suppress_bass_overtone_ghosts(fft_notes) if tag == "bass" else fft_notes
 
     try:
         if piano_raw is None:

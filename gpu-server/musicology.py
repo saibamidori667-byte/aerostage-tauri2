@@ -506,6 +506,162 @@ def promote_sweep_partials_to_synth_notes(
     return out
 
 
+_HARMONIC_SEMITONES = (12.0, 19.02, 24.0, 27.86, 31.02, 33.69, 36.0)
+
+
+def rescue_uncovered_strong_partials(
+    notes: List[Dict[str, Any]],
+    ripx_partials: Optional[List[Dict[str, Any]]],
+    inst_name: str,
+    min_midi: int,
+    max_midi: int,
+    min_vel: float = 0.62,
+    min_dur: float = 0.20,
+    max_rescued: int = 80,
+) -> List[Dict[str, Any]]:
+    """
+    Rescues strong uncovered fundamental notes (especially quarter-tone bends, sliding bass notes,
+    and expressive guitar vibrato that straddle Basic Pitch's discrete 88-key semitone grid)
+    directly from continuous RipX harmonic partials, while strictly rejecting:
+      - empty/gated tracks (never resurrects a 0-note track),
+      - partials already covered by an existing NoteEvent on the same track,
+      - integer harmonic overtones (+12/+19/+24/+28/+31/+34/+36) of ANY active lower note OR lower partial.
+    """
+    if not notes or not ripx_partials:
+        return notes
+
+    inst_partials: List[Tuple[Dict[str, Any], float, float, float]] = []
+    for p in ripx_partials:
+        if p.get("inst") != inst_name:
+            continue
+        pts = p.get("c") or []
+        if len(pts) < 3:
+            continue
+        pitches = [float(pt[1]) for pt in pts if len(pt) >= 3 and math.isfinite(float(pt[1]))]
+        if len(pitches) < 3:
+            continue
+        pitches_s = sorted(pitches)
+        med = pitches_s[len(pitches_s) // 2]
+        inst_partials.append((p, med, pitches_s[0], pitches_s[-1]))
+
+    if not inst_partials:
+        return notes
+
+    # Precompute existing note time + pitch span (including pitch_curve range)
+    existing_spans: List[Tuple[float, float, float, float, float]] = []
+    for n in notes:
+        t0 = float(n["time"])
+        t1 = t0 + float(n["duration"])
+        m0 = float(n["midi"])
+        c = n.get("pitch_curve") or []
+        if c:
+            offs = [float(pt[1]) for pt in c if len(pt) >= 2]
+            lo, hi = (m0 + min(offs), m0 + max(offs)) if offs else (m0, m0)
+        else:
+            lo, hi = m0, m0
+        existing_spans.append((t0, t1, m0, lo, hi))
+
+    cands: List[Tuple[float, Dict[str, Any], float, float, float]] = []
+    is_bass = inst_name == "bass"
+    for p, med, p_lo, p_hi in inst_partials:
+        dur = float(p.get("d", 0.0))
+        vel = float(p.get("v", 0.0))
+        if dur < min_dur or vel < min_vel:
+            continue
+        midi_int = int(round(med))
+        if midi_int < min_midi or midi_int > max_midi:
+            continue
+        t0 = float(p["t"])
+        t1 = t0 + dur
+
+        # 1. Skip if already covered by an existing note on this track
+        covered = any(
+            min(t1, nt1) - max(t0, nt0) >= min(0.10, dur * 0.35)
+            and (p_hi >= nlo - 1.35 and p_lo <= nhi + 1.35)
+            for nt0, nt1, _, nlo, nhi in existing_spans
+        )
+        if covered:
+            continue
+
+        # 2. Skip if this is a physical harmonic overtone of any active lower note on this track
+        is_note_overtone = any(
+            min(t1, nt1) - max(t0, nt0) >= min(0.08, dur * 0.28)
+            and any(abs((med - nm) - h) <= 0.85 for h in _HARMONIC_SEMITONES)
+            for nt0, nt1, nm, _, _ in existing_spans
+        )
+        if is_note_overtone:
+            continue
+
+        # 3. Skip if this is an upper harmonic overtone of a lower active partial on the same stem
+        is_partial_overtone = any(
+            (op is not p)
+            and float(op.get("v", 0.0)) >= vel * 0.48
+            and (min(t1, float(op["t"]) + float(op.get("d", 0.0))) - max(t0, float(op["t"])))
+            >= min(0.08, dur * 0.30)
+            and any(abs((med - omed) - h) <= 0.85 for h in _HARMONIC_SEMITONES)
+            for op, omed, _, _ in inst_partials
+        )
+        if is_partial_overtone:
+            continue
+
+        score = vel * math.sqrt(min(2.0, dur))
+        if is_bass:
+            score *= 1.0 + 0.40 * max(0.0, min(1.0, (56.0 - med) / 28.0))
+        cands.append((score, p, med, p_lo, p_hi))
+
+    if not cands:
+        return notes
+
+    cands.sort(key=lambda x: -x[0])
+    out = list(notes)
+    rescued_spans: List[Tuple[float, float, float]] = []
+    rescued = 0
+    for _, p, med, _, _ in cands:
+        if rescued >= max_rescued:
+            break
+        t0 = float(p["t"])
+        dur = min(8.0, float(p["d"]))
+        t1 = t0 + dur
+        midi = max(min_midi, min(max_midi, int(round(med))))
+
+        # Avoid double-rescuing overlapping partials on the same pitch or overtone of a just-rescued fundamental
+        dup = any(
+            min(t1, rt1) - max(t0, rt0) >= min(0.08, dur * 0.30)
+            and (
+                abs(med - rm) <= 1.5
+                or any(abs((med - rm) - h) <= 0.85 for h in _HARMONIC_SEMITONES)
+            )
+            for rt0, rt1, rm in rescued_spans
+        )
+        if dup:
+            continue
+
+        curve = [
+            [
+                round(float(pt[0]), 3),
+                round(float(pt[1]) - float(midi), 3),
+                round(max(0.18, min(1.0, float(pt[2]))), 2),
+            ]
+            for pt in p["c"]
+            if len(pt) >= 3
+        ]
+        out.append(
+            {
+                "midi": midi,
+                "time": round(t0, 4),
+                "duration": round(dur, 4),
+                "velocity": round(max(0.45, min(0.94, float(p["v"]) * 0.90)), 4),
+                "pitch_curve": curve,
+            }
+        )
+        rescued_spans.append((t0, t1, med))
+        rescued += 1
+
+    if rescued > 0:
+        out.sort(key=lambda x: float(x["time"]))
+    return out
+
+
 def merge_legato_notes(notes: List[Dict[str, Any]], max_gap_sec: float) -> List[Dict[str, Any]]:
     if len(notes) <= 1:
         return [n for n in notes if n["duration"] >= 0.085]
@@ -761,6 +917,13 @@ def run_stage3_musicology(
 
     # Promote strong continuous pitch-sweeps / sirens (other -> synth) into clickable RipX notes
     synth = promote_sweep_partials_to_synth_notes(synth, ripx_partials)
+
+    # Rescue strong uncovered bend/slide fundamentals (e.g. quarter-tone bass slides & guitar bends)
+    # from continuous RipX partials while strictly rejecting harmonic overtones (+12/+19/+24/...)
+    bass = rescue_uncovered_strong_partials(bass, ripx_partials, "bass", 28, 56, min_vel=0.62, min_dur=0.22, max_rescued=80)
+    guitar = rescue_uncovered_strong_partials(guitar, ripx_partials, "guitar", 36, 84, min_vel=0.64, min_dur=0.20, max_rescued=80)
+    vocals = rescue_uncovered_strong_partials(vocals, ripx_partials, "vocals", 48, 86, min_vel=0.64, min_dur=0.22, max_rescued=60)
+    piano = rescue_uncovered_strong_partials(piano, ripx_partials, "piano", 36, 94, min_vel=0.66, min_dur=0.22, max_rescued=60)
 
     # 50ms Cross-Track Same-Pitch Deduplication
     piano, guitar, synth, strings = deduplicate_cross_track_notes(

@@ -48,6 +48,7 @@ export class RipxRibbonView {
     this.MIDI_HI = 108; // C8
 
     this.selected = null; // { instId, note, index }
+    this.hoverHit = null; // hovered clickable fundamental ribbon
     this.hoverPitch = null;
     this.dragPitchDelta = 0; // live preview semitone shift while dragging selected ribbon vertically
     this._hitBoxes = [];     // rebuilt each frame for accurate tap/click/drag hit-testing
@@ -293,19 +294,46 @@ export class RipxRibbonView {
   }
 
   _hitTestNote(localX, localY) {
-    const pad = window.innerWidth < 640 ? 9 : 5;
+    const isTouch = window.innerWidth < 640 || ('ontouchstart' in window && navigator.maxTouchPoints > 0);
+    const padX = isTouch ? 12 : 7;
+    const padY = isTouch ? 15 : 10;
+
+    // 1. Prefer exact bounding-box hit (closest vertical center when chords overlap)
+    let exactBest = null;
+    let exactDist = Infinity;
+    // 2. Fallback to generous halo hit so thin ribbons are effortless to click without missing
+    let haloBest = null;
+    let haloDist = Infinity;
+
     for (let i = this._hitBoxes.length - 1; i >= 0; i--) {
       const b = this._hitBoxes[i];
-      if (localX >= b.x0 - pad && localX <= b.x1 + pad && localY >= b.y0 - pad && localY <= b.y1 + pad) {
-        return b;
+      if (localX < b.x0 - padX || localX > b.x1 + padX || localY < b.y0 - padY || localY > b.y1 + padY) {
+        continue;
+      }
+      const cy = (b.y0 + b.y1) * 0.5;
+      const dy = Math.abs(localY - cy);
+      const dx = localX < b.x0 ? (b.x0 - localX) : (localX > b.x1 ? (localX - b.x1) : 0);
+
+      if (localX >= b.x0 - 2 && localX <= b.x1 + 2 && localY >= b.y0 - 2 && localY <= b.y1 + 2) {
+        if (dy < exactDist) {
+          exactDist = dy;
+          exactBest = b;
+        }
+      } else {
+        const score = dy + dx * 0.35;
+        if (score < haloDist) {
+          haloDist = score;
+          haloBest = b;
+        }
       }
     }
-    return null;
+    return exactBest || haloBest;
   }
 
   _bindInteractions() {
     const pointers = new Map();
     let mode = null; // 'scrub' | 'pan' | 'pinch' | 'key' | 'dragPitch'
+    let downHit = null;
     let dragStartX = 0;
     let dragStartY = 0;
     let dragStartScrollX = 0;
@@ -313,6 +341,8 @@ export class RipxRibbonView {
     let moved = false;
     let pinchStartDist = 0;
     let pinchStartZoomX = 115;
+    let lastEmptyClickAt = 0;
+    let lastEmptyClickX = 0;
 
     this.canvas.addEventListener('pointerdown', (e) => {
       this.canvas.setPointerCapture(e.pointerId);
@@ -328,27 +358,30 @@ export class RipxRibbonView {
         dragStartCenterMidi = this.state.ripx.centerMidi;
         moved = false;
         this.dragPitchDelta = 0;
+        downHit = null;
 
         if (localX <= this._keyWidth() && localY > this.RULER_H) {
           mode = 'key';
           const midi = Math.max(this.MIDI_LO, Math.min(this.MIDI_HI, Math.round(this._yToMidi(localY, rect.height))));
           this.hoverPitch = midi;
           if (this.callbacks.onPlayPianoKey) this.callbacks.onPlayPianoKey(midi);
-        } else if (localY <= this.RULER_H + 6) {
+        } else if (localY <= this.RULER_H + 8) {
           mode = 'scrub';
           this.state.ripx.scrubbing = true;
           this.callbacks.onSeek(this._clientXToTime(e.clientX));
         } else {
-          // If pressing right on the already-selected ribbon, allow RipX-style direct vertical pitch-drag!
-          const hit = this._hitTestNote(localX, localY);
-          if (hit && this.selected && this.selected.note === hit.note && this.selected.instId === hit.instId) {
+          // Capture hit AT pointerdown BEFORE follow-playhead scrolls the ribbon away during the click!
+          downHit = this._hitTestNote(localX, localY);
+          if (downHit && this.selected && this.selected.note === downHit.note && this.selected.instId === downHit.instId) {
             mode = 'dragPitch';
+            this.canvas.style.cursor = 'ns-resize';
           } else {
             mode = 'pan';
           }
         }
       } else if (pointers.size === 2) {
         mode = 'pinch';
+        downHit = null;
         this.dragPitchDelta = 0;
         this.state.ripx.scrubbing = false;
         const pts = Array.from(pointers.values());
@@ -359,11 +392,26 @@ export class RipxRibbonView {
 
     this.canvas.addEventListener('pointermove', (e) => {
       const rect = this.canvas.getBoundingClientRect();
+      const localX = e.clientX - rect.left;
       const localY = e.clientY - rect.top;
       if (localY > this.RULER_H) {
         this.hoverPitch = Math.max(this.MIDI_LO, Math.min(this.MIDI_HI, Math.round(this._yToMidi(localY, rect.height))));
       }
-      if (!pointers.has(e.pointerId)) return;
+      if (!pointers.has(e.pointerId)) {
+        // Desktop live hover cursor & ribbon highlight feedback
+        if (localY <= this.RULER_H + 8) {
+          this.hoverHit = null;
+          this.canvas.style.cursor = 'ew-resize';
+        } else if (localX <= this._keyWidth()) {
+          this.hoverHit = null;
+          this.canvas.style.cursor = 'pointer';
+        } else {
+          const h = this._hitTestNote(localX, localY);
+          this.hoverHit = h;
+          this.canvas.style.cursor = h ? 'pointer' : 'grab';
+        }
+        return;
+      }
       pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
       if (mode === 'scrub') {
@@ -376,8 +424,11 @@ export class RipxRibbonView {
       } else if (mode === 'pan' && pointers.size === 1) {
         const dx = e.clientX - dragStartX;
         const dy = e.clientY - dragStartY;
-        if (Math.hypot(dx, dy) > 6) {
+        // Require a slightly firmer drag threshold (8px) when starting on a ribbon so clicks never turn into pans
+        const panThreshold = downHit ? 9 : 6;
+        if (Math.hypot(dx, dy) > panThreshold) {
           moved = true;
+          this.canvas.style.cursor = 'grabbing';
           if (Math.abs(dx) > 4) this._disableFollowUI();
           const maxScroll = Math.max(0, this.state.duration * this.state.ripx.pxPerSec - (rect.width - this._keyWidth()) + 120);
           this.state.ripx.scrollX = Math.max(0, Math.min(maxScroll, dragStartScrollX - dx));
@@ -389,6 +440,10 @@ export class RipxRibbonView {
         const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
         this._setZoomX(pinchStartZoomX * (dist / pinchStartDist));
       }
+    });
+
+    this.canvas.addEventListener('pointerleave', () => {
+      this.hoverHit = null;
     });
 
     const onEnd = (e) => {
@@ -404,21 +459,34 @@ export class RipxRibbonView {
         const rect = this.canvas.getBoundingClientRect();
         const localX = e.clientX - rect.left;
         const localY = e.clientY - rect.top;
-        const hit = this._hitTestNote(localX, localY);
+        // Prefer the hit captured at pointerdown so scrolling playhead never causes a click to miss!
+        const hit = downHit || this._hitTestNote(localX, localY);
         if (hit) {
+          lastEmptyClickAt = 0;
           this.selected = { instId: hit.instId, note: hit.note, index: hit.index };
           if (this.callbacks.onSelectNote) this.callbacks.onSelectNote(this.selected);
           if (this.callbacks.onAuditionNote) this.callbacks.onAuditionNote(hit.instId, hit.note);
         } else {
+          // Single-clicking empty note space only clears selection (NEVER jumps playhead by accident!).
+          // Use the top time ruler (or double-click empty space) to seek playback time.
           this.clearSelection();
-          this.callbacks.onSeek(this._clientXToTime(e.clientX));
+          const nowMs = Date.now();
+          if (nowMs - lastEmptyClickAt < 340 && Math.abs(e.clientX - lastEmptyClickX) < 18) {
+            lastEmptyClickAt = 0;
+            this.callbacks.onSeek(this._clientXToTime(e.clientX));
+          } else {
+            lastEmptyClickAt = nowMs;
+            lastEmptyClickX = e.clientX;
+          }
         }
       }
       pointers.delete(e.pointerId);
       if (pointers.size === 0) {
         mode = null;
+        downHit = null;
         this.dragPitchDelta = 0;
         this.state.ripx.scrubbing = false;
+        this.canvas.style.cursor = this.hoverHit ? 'pointer' : 'grab';
       }
     };
     this.canvas.addEventListener('pointerup', onEnd);
@@ -697,7 +765,14 @@ export class RipxRibbonView {
           ctx.stroke();
         }
 
-        // Selection frame + Live Vertical Pitch-Drag Ghost Preview
+        // Hover highlight & Selection frame + Live Vertical Pitch-Drag Ghost Preview
+        const isHover = !isSel && audible && this.hoverHit && this.hoverHit.note === n && this.hoverHit.instId === instId;
+        if (isHover) {
+          ctx.globalAlpha = 0.85;
+          ctx.strokeStyle = 'rgba(224, 242, 254, 0.85)';
+          ctx.lineWidth = 1.25;
+          ctx.strokeRect(x0 - 1.5, minY - 1.5, Math.max(7, x1 - x0) + 3, Math.max(7, maxY - minY) + 3);
+        }
         if (isSel) {
           ctx.globalAlpha = 1.0;
           ctx.strokeStyle = '#38bdf8';

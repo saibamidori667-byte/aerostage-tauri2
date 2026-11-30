@@ -727,23 +727,94 @@ fn decode_basic_pitch_posteriorgrams(
         }
     }
 
-    // 3. Enforce per-stem polyphony cap
+    // 3. Bass overtone ghost suppression (+12 / +19 / +24 semitones) + salience-ranked polyphony cap
+    let is_bass = min_midi <= 30 && max_midi <= 62;
+    if is_bass {
+        notes = suppress_bass_overtone_ghosts(notes);
+    }
+    enforce_polyphony_ranked(notes, max_polyphony, is_bass)
+}
+
+/// Removes false-positive 2nd/3rd/4th harmonic overtone ghosts (+12, +19, +24 semitones)
+/// on rich/distorted bass stems BEFORE polyphony capping so overtones never steal slots
+/// and kill the real low fundamental!
+pub fn suppress_bass_overtone_ghosts(notes: Vec<NoteEvent>) -> Vec<NoteEvent> {
+    if notes.len() <= 1 {
+        return notes;
+    }
+    let mut kept = Vec::with_capacity(notes.len());
+    for (i, hi) in notes.iter().enumerate() {
+        let mut is_ghost = false;
+        for (j, lo) in notes.iter().enumerate() {
+            if i == j || lo.midi > 52 || hi.midi <= lo.midi {
+                continue;
+            }
+            let diff = hi.midi - lo.midi;
+            if !matches!(diff, 12 | 19 | 24) {
+                continue;
+            }
+            if hi.time < lo.time - 0.060 || hi.time > lo.time + lo.duration + 0.030 {
+                continue;
+            }
+            let near_attack = (hi.time - lo.time).abs() <= 0.060;
+            let shorter_or_similar = hi.duration <= lo.duration * 0.88 + 0.09;
+            let not_much_louder = hi.velocity <= lo.velocity + if near_attack { 0.12 } else { 0.06 };
+            if shorter_or_similar && not_much_louder {
+                is_ghost = true;
+                break;
+            }
+        }
+        if !is_ghost {
+            kept.push(hi.clone());
+        }
+    }
+    kept
+}
+
+/// Salience-ranked polyphony capping (`velocity * duration` + low-fundamental bonus for bass).
+/// Prevents weak short overtone/bleed notes that arrived 3ms earlier from stealing polyphony slots
+/// and dropping long loud fundamentals!
+pub fn enforce_polyphony_ranked(
+    mut notes: Vec<NoteEvent>,
+    max_polyphony: usize,
+    prefer_low_fundamental: bool,
+) -> Vec<NoteEvent> {
+    if notes.len() <= max_polyphony {
+        notes.sort_by(|a, b| a.time.total_cmp(&b.time).then_with(|| a.midi.cmp(&b.midi)));
+        return notes;
+    }
+    let salience = |n: &NoteEvent| -> f32 {
+        let vel = n.velocity.max(0.05);
+        let dur = n.duration.clamp(0.04, 1.8);
+        let mut score = vel * (0.50 + 0.50 * dur.sqrt());
+        if prefer_low_fundamental {
+            let low_bonus = ((56.0 - n.midi as f32) / 28.0).clamp(0.0, 1.0);
+            score *= 1.0 + 0.45 * low_bonus;
+        }
+        score
+    };
     notes.sort_by(|a, b| {
-        a.time
-            .total_cmp(&b.time)
-            .then_with(|| b.velocity.total_cmp(&a.velocity))
+        salience(b)
+            .total_cmp(&salience(a))
+            .then_with(|| a.time.total_cmp(&b.time))
     });
     let mut filtered: Vec<NoteEvent> = Vec::with_capacity(notes.len());
     for n in notes {
-        let concurrent = filtered
+        let probe_a = (n.time + 0.025).min(n.time + n.duration);
+        let probe_b = n.time + n.duration * 0.5;
+        let c_a = filtered
             .iter()
-            .filter(|prev| prev.time + prev.duration > n.time + 0.02 && prev.time <= n.time + 0.02)
+            .filter(|prev| prev.time <= probe_a && prev.time + prev.duration > probe_a)
             .count();
-        if concurrent < max_polyphony {
+        let c_b = filtered
+            .iter()
+            .filter(|prev| prev.time <= probe_b && prev.time + prev.duration > probe_b)
+            .count();
+        if c_a.max(c_b) < max_polyphony {
             filtered.push(n);
         }
     }
-
+    filtered.sort_by(|a, b| a.time.total_cmp(&b.time).then_with(|| a.midi.cmp(&b.midi)));
     filtered
 }
 
@@ -866,6 +937,169 @@ pub fn promote_sweep_partials_to_synth_notes(
     }
     if promoted > 0 {
         synth.sort_by(|a, b| a.time.total_cmp(&b.time));
+    }
+}
+
+const HARMONIC_SEMITONES: [f32; 7] = [12.0, 19.02, 24.0, 27.86, 31.02, 33.69, 36.0];
+
+/// Rescues strong uncovered bend/slide fundamental notes (e.g. sliding bass notes & quarter-tone
+/// guitar bends straddling Basic Pitch's discrete 88-key grid) from continuous RipX partials,
+/// while strictly rejecting empty tracks, covered notes, and harmonic overtones (+12/+19/+24/...).
+#[allow(clippy::too_many_arguments)]
+pub fn rescue_uncovered_strong_partials(
+    notes: &mut Vec<NoteEvent>,
+    ripx_partials: &[crate::cache::RipxPartial],
+    inst_name: &str,
+    min_midi: u8,
+    max_midi: u8,
+    min_vel: f32,
+    min_dur: f32,
+    max_rescued: usize,
+) {
+    if notes.is_empty() || ripx_partials.is_empty() {
+        return;
+    }
+
+    let mut inst_partials: Vec<(&crate::cache::RipxPartial, f32, f32, f32)> = Vec::new();
+    for p in ripx_partials {
+        if p.inst != inst_name || p.c.len() < 3 {
+            continue;
+        }
+        let mut pitches: Vec<f32> = p.c.iter().map(|pt| pt[1]).filter(|m| m.is_finite()).collect();
+        if pitches.len() < 3 {
+            continue;
+        }
+        pitches.sort_by(|a, b| a.total_cmp(b));
+        let med = pitches[pitches.len() / 2];
+        inst_partials.push((p, med, pitches[0], *pitches.last().unwrap()));
+    }
+    if inst_partials.is_empty() {
+        return;
+    }
+
+    let existing_spans: Vec<(f32, f32, f32, f32, f32)> = notes
+        .iter()
+        .map(|n| {
+            let m0 = n.midi as f32;
+            let (lo, hi) = if let Some(c) = n.pitch_curve.as_ref().filter(|v| !v.is_empty()) {
+                let mut l = f32::INFINITY;
+                let mut h = f32::NEG_INFINITY;
+                for pt in c {
+                    l = l.min(m0 + pt[1]);
+                    h = h.max(m0 + pt[1]);
+                }
+                (l, h)
+            } else {
+                (m0, m0)
+            };
+            (n.time, n.time + n.duration, m0, lo, hi)
+        })
+        .collect();
+
+    let is_bass = inst_name == "bass";
+    let mut cands: Vec<(f32, &crate::cache::RipxPartial, f32)> = Vec::new();
+
+    for (idx, &(p, med, p_lo, p_hi)) in inst_partials.iter().enumerate() {
+        if p.d < min_dur || p.v < min_vel {
+            continue;
+        }
+        let midi_r = med.round();
+        if midi_r < min_midi as f32 || midi_r > max_midi as f32 {
+            continue;
+        }
+        let t0 = p.t;
+        let t1 = p.t + p.d;
+
+        // 1. Skip if covered by an existing note on this track
+        let covered = existing_spans.iter().any(|&(nt0, nt1, _, nlo, nhi)| {
+            (t1.min(nt1) - t0.max(nt0)) >= (p.d * 0.35).min(0.10)
+                && p_hi >= nlo - 1.35
+                && p_lo <= nhi + 1.35
+        });
+        if covered {
+            continue;
+        }
+
+        // 2. Skip if physical harmonic overtone of any active lower note
+        let is_note_overtone = existing_spans.iter().any(|&(nt0, nt1, nm, _, _)| {
+            (t1.min(nt1) - t0.max(nt0)) >= (p.d * 0.28).min(0.08)
+                && HARMONIC_SEMITONES
+                    .iter()
+                    .any(|&h| ((med - nm) - h).abs() <= 0.85)
+        });
+        if is_note_overtone {
+            continue;
+        }
+
+        // 3. Skip if harmonic overtone of a stronger/comparable lower partial on the same stem
+        let is_partial_overtone = inst_partials.iter().enumerate().any(|(j, &(op, omed, _, _))| {
+            j != idx
+                && op.v >= p.v * 0.48
+                && (t1.min(op.t + op.d) - t0.max(op.t)) >= (p.d * 0.30).min(0.08)
+                && HARMONIC_SEMITONES
+                    .iter()
+                    .any(|&h| ((med - omed) - h).abs() <= 0.85)
+        });
+        if is_partial_overtone {
+            continue;
+        }
+
+        let mut score = p.v * p.d.min(2.0).sqrt();
+        if is_bass {
+            score *= 1.0 + 0.40 * ((56.0 - med) / 28.0).clamp(0.0, 1.0);
+        }
+        cands.push((score, p, med));
+    }
+
+    if cands.is_empty() {
+        return;
+    }
+    cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    let mut rescued_spans: Vec<(f32, f32, f32)> = Vec::new();
+    let mut rescued = 0usize;
+    for (_, p, med) in cands {
+        if rescued >= max_rescued {
+            break;
+        }
+        let t0 = p.t;
+        let dur = p.d.min(8.0);
+        let t1 = t0 + dur;
+        let dup = rescued_spans.iter().any(|&(rt0, rt1, rm)| {
+            (t1.min(rt1) - t0.max(rt0)) >= (dur * 0.30).min(0.08)
+                && ((med - rm).abs() <= 1.5
+                    || HARMONIC_SEMITONES
+                        .iter()
+                        .any(|&h| ((med - rm) - h).abs() <= 0.85))
+        });
+        if dup {
+            continue;
+        }
+        let midi = med.round().clamp(min_midi as f32, max_midi as f32) as u8;
+        let curve: Vec<[f32; 3]> = p
+            .c
+            .iter()
+            .map(|pt| {
+                [
+                    (pt[0] * 1000.0).round() / 1000.0,
+                    ((pt[1] - midi as f32) * 1000.0).round() / 1000.0,
+                    pt[2].clamp(0.18, 1.0),
+                ]
+            })
+            .collect();
+        notes.push(NoteEvent {
+            midi,
+            time: t0,
+            duration: dur,
+            velocity: (p.v * 0.90).clamp(0.45, 0.94),
+            pitch_curve: Some(curve),
+        });
+        rescued_spans.push((t0, t1, med));
+        rescued += 1;
+    }
+
+    if rescued > 0 {
+        notes.sort_by(|a, b| a.time.total_cmp(&b.time));
     }
 }
 
@@ -2232,6 +2466,77 @@ mod tests {
         let min_midi = events.iter().map(|e| (e.velocity * 127.0).round() as u8).min().unwrap();
         assert!(max_midi <= 120, "velocity must not lock at 127, got {max_midi}");
         assert!(max_midi > min_midi + 15, "expected dynamic velocity range, got {min_midi}..{max_midi}");
+    }
+
+    #[test]
+    fn bass_overtone_ghosts_never_kill_fundamental_under_polyphony_cap() {
+        // Reproduces real Bar 3 bug: 2nd (D3=50) & 3rd (A3=57) overtones arrived 3-5ms before
+        // real D2=38 fundamental and filled max_polyphony=2 under naive arrival-order capping.
+        let raw = vec![
+            NoteEvent { midi: 50, time: 7.165, duration: 0.365, velocity: 0.76, pitch_curve: None },
+            NoteEvent { midi: 57, time: 7.168, duration: 0.382, velocity: 0.65, pitch_curve: None },
+            NoteEvent { midi: 38, time: 7.170, duration: 1.420, velocity: 0.87, pitch_curve: None },
+        ];
+        let cleaned = suppress_bass_overtone_ghosts(raw);
+        let kept = enforce_polyphony_ranked(cleaned, 2, true);
+        assert_eq!(kept.len(), 1, "only fundamental D2 should remain, got: {kept:?}");
+        assert_eq!(kept[0].midi, 38, "D2 fundamental must survive over D3/A3 overtones");
+
+        // Even without overtone intervals, salience-ranked polyphony keeps the 1.4s loud low bass
+        // over two short weak bleed notes that started 4ms earlier.
+        let non_harm = vec![
+            NoteEvent { midi: 53, time: 7.164, duration: 0.12, velocity: 0.55, pitch_curve: None },
+            NoteEvent { midi: 58, time: 7.166, duration: 0.14, velocity: 0.58, pitch_curve: None },
+            NoteEvent { midi: 38, time: 7.170, duration: 1.42, velocity: 0.87, pitch_curve: None },
+        ];
+        let kept2 = enforce_polyphony_ranked(non_harm, 2, true);
+        assert!(
+            kept2.iter().any(|n| n.midi == 38),
+            "D2 fundamental must beat earlier short bleed notes, got: {kept2:?}"
+        );
+    }
+
+    #[test]
+    fn rescues_strong_sliding_bass_fundamental_without_promoting_overtone() {
+        let mut bass = vec![NoteEvent {
+            midi: 40,
+            time: 1.0,
+            duration: 0.5,
+            velocity: 0.80,
+            pitch_curve: None,
+        }];
+        // Sliding strong B2 (47.6 -> 46.7, v=0.90) + its +12 overtone (59.6 -> 58.7, v=0.72)
+        // + a +12 overtone of existing E2=40 at t=1.0 (midi=52, v=0.75)
+        let partials = vec![
+            crate::cache::RipxPartial {
+                inst: "bass".into(),
+                t: 5.0,
+                d: 0.84,
+                m: 47.2,
+                v: 0.90,
+                c: vec![[0.0, 47.6, 0.9], [0.28, 47.3, 0.9], [0.56, 47.0, 0.85], [0.84, 46.7, 0.8]],
+            },
+            crate::cache::RipxPartial {
+                inst: "bass".into(),
+                t: 5.02,
+                d: 0.80,
+                m: 59.2,
+                v: 0.72,
+                c: vec![[0.0, 59.6, 0.7], [0.28, 59.3, 0.7], [0.56, 59.0, 0.65], [0.80, 58.7, 0.6]],
+            },
+            crate::cache::RipxPartial {
+                inst: "bass".into(),
+                t: 1.02,
+                d: 0.45,
+                m: 52.0,
+                v: 0.75,
+                c: vec![[0.0, 52.0, 0.75], [0.22, 52.0, 0.7], [0.45, 52.0, 0.65]],
+            },
+        ];
+        rescue_uncovered_strong_partials(&mut bass, &partials, "bass", 28, 56, 0.62, 0.22, 80);
+        assert_eq!(bass.len(), 2, "must rescue ONLY the strong sliding B2 fundamental, got: {bass:?}");
+        assert_eq!(bass[1].midi, 47);
+        assert!(bass[1].pitch_curve.as_ref().map(|c| c.len()).unwrap_or(0) >= 4);
     }
 
     #[test]

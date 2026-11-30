@@ -68,7 +68,7 @@ logger = logging.getLogger("aerostage-gpu-server")
 # =============================================================================
 # 1. SERVER CONFIGURATION
 # =============================================================================
-SERVER_VERSION = "2.4.1-pro"
+SERVER_VERSION = "2.4.2-pro"
 SERVER_HOST = os.environ.get("AEROSTAGE_HOST", "0.0.0.0")
 SERVER_PORT = int(os.environ.get("AEROSTAGE_PORT", "8765"))
 API_TOKEN = os.environ.get("AEROSTAGE_API_TOKEN", "").strip()

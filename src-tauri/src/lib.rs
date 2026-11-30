@@ -217,17 +217,24 @@ where
     // - Bass / Vocals / Strings / Synth: smooth legato merge enabled (100–130ms).
     piano = transcriber::enforce_piano_rearticulation_gap(piano, 0.014, 0.035);
     guitar = transcriber::merge_legato_notes(guitar, 0.030);
-    let bass = transcriber::merge_legato_notes(bass_raw, 0.130);
-    let vocals = transcriber::merge_legato_notes(vocals_raw, 0.130);
+    let mut bass = transcriber::merge_legato_notes(
+        transcriber::suppress_bass_overtone_ghosts(bass_raw),
+        0.130,
+    );
+    let mut vocals = transcriber::merge_legato_notes(vocals_raw, 0.130);
 
     // Faithful 6-stem routing for `other` -> synth (<450ms) & strings (>=450ms); brass/woodwind empty!
     let mut other_split = transcriber::route_other_stem_notes(other_raw);
 
     // Extract RipX harmonic partials first so strong continuous pitch sweeps / sirens (other -> synth)
-    // can be promoted into real clickable synth notes before cross-track deduplication!
+    // and uncovered sliding/bending fundamentals (bass/guitar/vocals/piano) can be rescued cleanly!
     let mut ripx_partials =
         transcriber::extract_all_ripx_partials(&g_piano, &g_guitar, &g_bass, &g_vocals, &g_other);
     transcriber::promote_sweep_partials_to_synth_notes(&mut other_split.synth, &ripx_partials);
+    transcriber::rescue_uncovered_strong_partials(&mut bass, &ripx_partials, "bass", 28, 56, 0.62, 0.22, 80);
+    transcriber::rescue_uncovered_strong_partials(&mut guitar, &ripx_partials, "guitar", 36, 84, 0.64, 0.20, 80);
+    transcriber::rescue_uncovered_strong_partials(&mut vocals, &ripx_partials, "vocals", 48, 86, 0.64, 0.22, 60);
+    transcriber::rescue_uncovered_strong_partials(&mut piano, &ripx_partials, "piano", 36, 94, 0.66, 0.22, 60);
 
     // Cross-Track Same-Pitch Deduplication (50ms window across piano/guitar/synth/strings)
     emit_p(0.95, "正在执行钢琴回弹切分、跨轨去重与重拍鼓点动态映射...");
