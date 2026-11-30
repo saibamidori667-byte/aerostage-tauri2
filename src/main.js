@@ -71,6 +71,7 @@ const state = {
   remoteToken: savedEngineCfg.remoteToken || '',
   remoteStemFormat: savedEngineCfg.remoteStemFormat === 'ogg' ? 'ogg' : 'mp3',
   localGpuProxy: savedEngineCfg.localGpuProxy || '',
+  localGpuAutoStop: savedEngineCfg.localGpuAutoStop !== false,
   mute: Object.fromEntries(INSTRUMENTS.map((i) => [i.id, false])),
   drumSubMute: { kick: false, snare: false, hihat: false, drums_other: false },
   hasDrumSubStems: false,
@@ -110,6 +111,7 @@ function saveEngineConfig() {
       remoteToken: state.remoteToken,
       remoteStemFormat: state.remoteStemFormat,
       localGpuProxy: state.localGpuProxy,
+      localGpuAutoStop: state.localGpuAutoStop,
       autoRotate: state.autoRotate,
       autoPauseOnBackground: state.autoPauseOnBackground
     }));
@@ -298,6 +300,7 @@ const els = {
   install4060Btn: $('install-4060-btn'),
   start4060Btn: $('start-4060-btn'),
   stop4060Btn: $('stop-4060-btn'),
+  local4060AutoStopToggle: $('local-4060-autostop-toggle'),
   local4060Info: $('local-4060-info'),
   remoteErrorModal: $('remote-error-modal'),
   remoteErrorReason: $('remote-error-reason'),
@@ -1280,8 +1283,17 @@ function syncEngineModeUI() {
   els.remoteTokenInput.value = state.remoteToken;
   els.remoteFormatSelect.value = state.remoteStemFormat;
   if (els.localGpuProxyInput) els.localGpuProxyInput.value = state.localGpuProxy;
+  syncLocal4060AutoStopUI();
   els.engineSelect.value = state.engineMode;
   els.thermalSelect.value = state.thermalMode;
+}
+
+function syncLocal4060AutoStopUI() {
+  if (!els.local4060AutoStopToggle) return;
+  els.local4060AutoStopToggle.textContent = state.localGpuAutoStop ? '开' : '关';
+  els.local4060AutoStopToggle.className = state.localGpuAutoStop
+    ? 'pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 whitespace-nowrap cursor-pointer shrink-0'
+    : 'pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-slate-800 text-slate-400 border border-slate-700 whitespace-nowrap cursor-pointer shrink-0';
 }
 
 async function refreshLocal4060HostUI() {
@@ -1293,11 +1305,12 @@ async function refreshLocal4060HostUI() {
       return;
     }
     els.local4060HostBox.classList.remove('hidden');
+    syncLocal4060AutoStopUI();
     if (st.running) {
       els.local4060Badge.textContent = st.managed_by_app ? '本机运行中' : '端口 8765 运行中';
       els.local4060Badge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/25 text-emerald-200 font-semibold';
-      els.start4060Btn.textContent = '已运行 (点击连接本机)';
-      els.stop4060Btn.classList.toggle('hidden', !st.managed_by_app);
+      els.start4060Btn.textContent = '已运行 (点击连接/检测升级)';
+      els.stop4060Btn.classList.remove('hidden');
     } else if (st.installed) {
       els.local4060Badge.textContent = '环境已就绪 · 未启动';
       els.local4060Badge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-200';
@@ -1360,11 +1373,12 @@ async function testRemoteGpuConnection() {
     const trDetail = tm
       ? `钢琴: ${tm.piano || '-'} · 旋律: ${tm.melodic || '-'} · 鼓: ${tm.drums || '-'} · 节拍: ${tm.beat_tracker || info.beat_tracker || '-'}`
       : (info.transcriber_model || 'Basic Pitch');
+    const verTag = info.version ? `v${info.version} · ` : '';
     const busyStr = info.busy ? '处理任务中（单任务锁）' : '空闲就绪';
     els.remoteHealthBox.className = 'rounded-lg bg-emerald-950/45 border border-emerald-500/45 px-2.5 py-2 text-[11px] text-emerald-200 leading-relaxed';
     els.remoteHealthBox.innerHTML = `
       <div class="flex flex-wrap items-center gap-1.5 font-semibold">
-        <span>连接成功（${rtt}ms）· ${busyStr}</span>
+        <span>连接成功（${rtt}ms）· ${verTag}${busyStr}</span>
         ${tierBadge}
       </div>
       <div class="text-emerald-300/90 mt-0.5">显卡：${gpuName}${vramStr ? ` (${vramStr})` : ''} · FP16 ${info.fp16 ? '已开启' : '关闭'}</div>
@@ -2763,12 +2777,32 @@ if (els.stop4060Btn) {
   els.stop4060Btn.addEventListener('click', async () => {
     if (!isTauriApp) return;
     try {
-      await window.__TAURI__.core.invoke('stop_local_gpu_server', { port: 8765 });
+      await window.__TAURI__.core.invoke('stop_local_gpu_server', {
+        port: 8765,
+        token: state.remoteToken || null
+      });
       await refreshLocal4060HostUI();
       showToast('已停止本机 RTX 4060 服务并释放显存');
     } catch (err) {
       showToast(`停止失败：${err}`);
     }
+  });
+}
+if (els.local4060AutoStopToggle) {
+  els.local4060AutoStopToggle.addEventListener('click', async () => {
+    state.localGpuAutoStop = !state.localGpuAutoStop;
+    saveEngineConfig();
+    syncLocal4060AutoStopUI();
+    if (isTauriApp) {
+      try {
+        await window.__TAURI__.core.invoke('set_local_gpu_auto_stop', { enabled: state.localGpuAutoStop });
+      } catch (_) {}
+    }
+    showToast(
+      state.localGpuAutoStop
+        ? '已开启：关闭软件窗口时自动停止本机 4060 服务并释放显存'
+        : '已关闭：关闭软件窗口后将保留 4060 服务在后台继续供手机连接'
+    );
   });
 }
 
@@ -3069,6 +3103,7 @@ syncTrackButtonsUI();
 syncDynamicLayoutMetrics();
 stage3d.applyCamera(1);
 if (isTauriApp) {
+  window.__TAURI__.core.invoke('set_local_gpu_auto_stop', { enabled: state.localGpuAutoStop }).catch(() => {});
   refreshRuntimeAndCacheUI();
 }
 startAnimationLoop();

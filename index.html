@@ -272,6 +272,15 @@
                   停止服务
                 </button>
               </div>
+              <div class="flex items-center justify-between gap-2 bg-slate-900/75 rounded-lg px-2 py-1.5 border border-slate-800">
+                <div class="min-w-0">
+                  <div class="text-[11px] text-slate-200 font-medium">退出软件时自动关闭 4060 服务</div>
+                  <div class="text-[10px] text-slate-400">关闭窗口自动释放显存；若要关窗口继续给手机算可关闭</div>
+                </div>
+                <button id="local-4060-autostop-toggle" type="button" class="pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 whitespace-nowrap cursor-pointer shrink-0">
+                  开
+                </button>
+              </div>
               <div id="local-4060-info" class="text-[10px] text-slate-400 leading-relaxed break-all">
                 首次使用点击「一键部署 4060 环境」自动安装 CUDA 12.4 与 BS-RoFormer-SW 依赖；部署完成后点「一键启动」即可供本机与手机局域网共用。
               </div>

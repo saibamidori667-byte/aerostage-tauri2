@@ -1,6 +1,7 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager};
 
@@ -18,20 +19,46 @@ const SERVER_SCRIPT_FILES: &[&str] = &[
     "README.md",
 ];
 
-#[derive(Default)]
 pub struct LocalGpuServerState {
     pub child: Mutex<Option<Child>>,
+    pub last_port: AtomicU16,
+    pub last_token: Mutex<Option<String>>,
+    pub auto_stop_on_exit: AtomicBool,
+}
+
+impl Default for LocalGpuServerState {
+    fn default() -> Self {
+        Self {
+            child: Mutex::new(None),
+            last_port: AtomicU16::new(8765),
+            last_token: Mutex::new(None),
+            auto_stop_on_exit: AtomicBool::new(true),
+        }
+    }
 }
 
 impl Drop for LocalGpuServerState {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut c) = guard.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
+        if self.auto_stop_on_exit.load(Ordering::Relaxed) {
+            handle_app_exit(self);
         }
     }
+}
+
+pub fn set_auto_stop_on_exit(state: &LocalGpuServerState, enabled: bool) {
+    state.auto_stop_on_exit.store(enabled, Ordering::Relaxed);
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+pub fn handle_app_exit(_state: &LocalGpuServerState) {}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub fn handle_app_exit(state: &LocalGpuServerState) {
+    if !state.auto_stop_on_exit.load(Ordering::Relaxed) {
+        return;
+    }
+    let port = state.last_port.load(Ordering::Relaxed);
+    stop_server_inner(state, port, true);
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,6 +68,7 @@ pub struct LocalGpuServerStatus {
     pub installed: bool,
     pub running: bool,
     pub managed_by_app: bool,
+    pub auto_stop_on_exit: bool,
     pub work_dir: String,
     pub log_path: String,
     pub local_url: String,
@@ -48,13 +76,14 @@ pub struct LocalGpuServerStatus {
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
-pub fn get_status(_app: &AppHandle, _state: &LocalGpuServerState, port: u16) -> LocalGpuServerStatus {
+pub fn get_status(_app: &AppHandle, state: &LocalGpuServerState, port: u16) -> LocalGpuServerStatus {
     LocalGpuServerStatus {
         supported: false,
         scripts_bundled: false,
         installed: false,
         running: false,
         managed_by_app: false,
+        auto_stop_on_exit: state.auto_stop_on_exit.load(Ordering::Relaxed),
         work_dir: String::new(),
         log_path: String::new(),
         local_url: format!("http://127.0.0.1:{port}"),
@@ -80,8 +109,13 @@ pub fn start_server(
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
-pub fn stop_server(_app: &AppHandle, _state: &LocalGpuServerState, port: u16) -> Result<LocalGpuServerStatus, String> {
-    Ok(get_status(_app, _state, port))
+pub fn stop_server(
+    _app: &AppHandle,
+    state: &LocalGpuServerState,
+    port: u16,
+    _token: Option<String>,
+) -> Result<LocalGpuServerStatus, String> {
+    Ok(get_status(_app, state, port))
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -130,6 +164,75 @@ fn resolve_work_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app_data.join("gpu-server"))
 }
 
+/// Extracts `SERVER_VERSION = "x.y.z-pro"` from a `server.py` file text.
+#[allow(dead_code)]
+fn extract_server_version_from_str(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("SERVER_VERSION") {
+            let after_eq = rest.trim_start().strip_prefix('=')?.trim();
+            let quote = after_eq.chars().next()?;
+            if quote == '"' || quote == '\'' {
+                let inner = &after_eq[1..];
+                if let Some(end) = inner.find(quote) {
+                    let ver = inner[..end].trim();
+                    if !ver.is_empty() {
+                        return Some(ver.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn extract_server_version(server_py: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(server_py).ok()?;
+    extract_server_version_from_str(&text)
+}
+
+/// Parses AeroStage `/health` HTTP response body and returns its `version` ONLY if it is
+/// genuinely AeroStage's GPU server (verified by presence of `separator_model` / `pipeline_tier`).
+#[allow(dead_code)]
+fn parse_aerostage_health_version(http_response: &str) -> Option<String> {
+    let body = http_response
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or(http_response);
+    let val: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let obj = val.as_object()?;
+    if !obj.contains_key("separator_model") && !obj.contains_key("pipeline_tier") {
+        return None;
+    }
+    obj.get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn probe_running_aerostage_version(port: u16, token: Option<&str>) -> Option<String> {
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(450)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+    let mut req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n");
+    if let Some(t) = token.map(str::trim).filter(|s| !s.is_empty()) {
+        req.push_str(&format!("Authorization: Bearer {t}\r\nX-API-Token: {t}\r\n"));
+    }
+    req.push_str("Connection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).ok()?;
+    let mut buf = Vec::with_capacity(4096);
+    let _ = stream.read_to_end(&mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    parse_aerostage_health_version(&text)
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn sync_scripts_to_work_dir(src_dir: &Path, work_dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(work_dir).map_err(|e| format!("创建目录失败: {e}"))?;
@@ -138,18 +241,25 @@ fn sync_scripts_to_work_dir(src_dir: &Path, work_dir: &Path) -> Result<(), Strin
     if src_canon.is_some() && src_canon == dst_canon {
         return Ok(());
     }
+
+    // If bundled SERVER_VERSION differs from AppData SERVER_VERSION (e.g. after upgrading AeroStage 3D),
+    // force-sync ALL scripts regardless of file mtime so NSIS/UTC timestamps never leave stale scripts!
+    let src_ver = extract_server_version(&src_dir.join("server.py"));
+    let dst_ver = extract_server_version(&work_dir.join("server.py"));
+    let force_upgrade = src_ver.is_some() && src_ver != dst_ver;
+
     for &fname in SERVER_SCRIPT_FILES {
         let src = src_dir.join(fname);
         if src.is_file() {
             let dst = work_dir.join(fname);
-            // Skip overwriting if user hot-patched a newer script in work_dir than the bundled copy
-            let should_copy = match (
-                src.metadata().and_then(|m| m.modified()),
-                dst.metadata().and_then(|m| m.modified()),
-            ) {
-                (Ok(src_t), Ok(dst_t)) => src_t > dst_t,
-                _ => true,
-            };
+            let should_copy = force_upgrade
+                || match (
+                    src.metadata().and_then(|m| m.modified()),
+                    dst.metadata().and_then(|m| m.modified()),
+                ) {
+                    (Ok(src_t), Ok(dst_t)) => src_t > dst_t,
+                    _ => true,
+                };
             if should_copy {
                 std::fs::copy(&src, &dst)
                     .map_err(|e| format!("同步脚本 {fname} 失败: {e}"))?;
@@ -165,6 +275,123 @@ fn is_local_port_open(port: u16) -> bool {
     use std::time::Duration;
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
+}
+
+/// Parses Windows `netstat -ano -p tcp` output and extracts unique listening PIDs on `port`.
+#[allow(dead_code)]
+fn parse_netstat_listening_pids(netstat_out: &str, port: u16) -> Vec<u32> {
+    let suffix = format!(":{port}");
+    let mut pids = Vec::new();
+    for line in netstat_out.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        // Format: TCP 0.0.0.0:8765 0.0.0.0:0 LISTENING 20228
+        if parts.len() < 5 || !parts[0].eq_ignore_ascii_case("TCP") {
+            continue;
+        }
+        let local_addr = parts[1];
+        let state = parts[3];
+        if !state.eq_ignore_ascii_case("LISTENING") {
+            continue;
+        }
+        if !local_addr.ends_with(&suffix) {
+            continue;
+        }
+        if let Ok(pid) = parts[4].parse::<u32>() {
+            if pid > 0 && !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+    }
+    pids
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn kill_process_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::process::Command;
+        let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).output();
+    }
+}
+
+/// Safely terminates an orphaned AeroStage GPU server listening on `port` (e.g. a child `Python311\python.exe`
+/// worker left behind by a prior crash or older version). Only runs after verifying `GET /health` belongs
+/// to AeroStage so unrelated services on that port are never touched!
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn kill_orphan_aerostage_on_port(port: u16, token: Option<&str>) {
+    if !is_local_port_open(port) {
+        return;
+    }
+    if probe_running_aerostage_version(port, token).is_none() {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = Command::new("netstat")
+            .args(["-ano", "-p", "tcp"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for pid in parse_netstat_listening_pids(&text, port) {
+                kill_process_tree(pid);
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        use std::process::Command;
+        if let Ok(out) = Command::new("lsof")
+            .args(["-t", &format!("-iTCP:{port}"), "-sTCP:LISTEN"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Ok(pid) = line.trim().parse::<u32>() {
+                    kill_process_tree(pid);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn stop_server_inner(state: &LocalGpuServerState, port: u16, include_orphan: bool) {
+    if let Ok(mut guard) = state.child.lock() {
+        if let Some(mut child) = guard.take() {
+            let pid = child.id();
+            kill_process_tree(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    if include_orphan {
+        let tok = state.last_token.lock().ok().and_then(|g| g.clone());
+        kill_orphan_aerostage_on_port(port, tok.as_deref());
+    }
+    // Wait briefly (up to 1.5s) for TCP port release so immediate restart never hits EADDRINUSE
+    for _ in 0..15 {
+        if !is_local_port_open(port) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -196,7 +423,7 @@ fn is_managed_child_alive(state: &LocalGpuServerState) -> bool {
         if let Some(child) = guard.as_mut() {
             match child.try_wait() {
                 Ok(None) => return true,
-                Ok(Some(_)) | Err(_) => {
+                _ => {
                     *guard = None;
                 }
             }
@@ -207,18 +434,20 @@ fn is_managed_child_alive(state: &LocalGpuServerState) -> bool {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub fn get_status(app: &AppHandle, state: &LocalGpuServerState, port: u16) -> LocalGpuServerStatus {
-    let bundled = resolve_bundled_scripts_dir(app);
+    state.last_port.store(port, Ordering::Relaxed);
     let work_dir = resolve_work_dir(app).unwrap_or_default();
-    let installed = venv_python_path(&work_dir).is_file() && work_dir.join("server.py").is_file();
+    let scripts_bundled = resolve_bundled_scripts_dir(app).is_some() || work_dir.join("server.py").is_file();
+    let installed = venv_python_path(&work_dir).is_file() && work_dir.join(".installed_ok").is_file();
     let managed = is_managed_child_alive(state);
     let running = managed || is_local_port_open(port);
 
     LocalGpuServerStatus {
         supported: true,
-        scripts_bundled: bundled.is_some() || work_dir.join("server.py").is_file(),
+        scripts_bundled,
         installed,
         running,
         managed_by_app: managed,
+        auto_stop_on_exit: state.auto_stop_on_exit.load(Ordering::Relaxed),
         work_dir: work_dir.to_string_lossy().to_string(),
         log_path: work_dir.join("gpu_server.log").to_string_lossy().to_string(),
         local_url: format!("http://127.0.0.1:{port}"),
@@ -288,12 +517,33 @@ pub fn start_server(
     use std::fs::File;
     use std::process::{Command, Stdio};
 
+    state.last_port.store(port, Ordering::Relaxed);
+    if let Ok(mut tok_guard) = state.last_token.lock() {
+        *tok_guard = token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+    }
+    let work_dir = resolve_work_dir(app)?;
+    let bundled_dir = resolve_bundled_scripts_dir(app);
+    let bundled_ver = bundled_dir
+        .as_deref()
+        .and_then(|d| extract_server_version(&d.join("server.py")));
+
     if is_managed_child_alive(state) || is_local_port_open(port) {
-        return Ok(get_status(app, state, port));
+        let running_ver = probe_running_aerostage_version(port, token.as_deref());
+        let needs_restart_upgrade =
+            bundled_ver.is_some() && running_ver.is_some() && bundled_ver != running_ver;
+        if needs_restart_upgrade {
+            // Automatically shut down stale older-version 4060 server tree, sync upgraded scripts & restart!
+            stop_server_inner(state, port, true);
+        } else {
+            return Ok(get_status(app, state, port));
+        }
     }
 
-    let work_dir = resolve_work_dir(app)?;
-    if let Some(src_dir) = resolve_bundled_scripts_dir(app) {
+    if let Some(src_dir) = bundled_dir {
         sync_scripts_to_work_dir(&src_dir, &work_dir)?;
     }
 
@@ -375,12 +625,50 @@ pub fn stop_server(
     app: &AppHandle,
     state: &LocalGpuServerState,
     port: u16,
+    token: Option<String>,
 ) -> Result<LocalGpuServerStatus, String> {
-    if let Ok(mut guard) = state.child.lock() {
-        if let Some(mut child) = guard.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+    state.last_port.store(port, Ordering::Relaxed);
+    if let Some(t) = token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(mut tok_guard) = state.last_token.lock() {
+            *tok_guard = Some(t.to_string());
         }
     }
+    stop_server_inner(state, port, true);
     Ok(get_status(app, state, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_server_version_from_python_source() {
+        let src = "# header\nSERVER_VERSION = \"2.4.4-pro\"\nSERVER_PORT = 8765\n";
+        assert_eq!(
+            extract_server_version_from_str(src).as_deref(),
+            Some("2.4.4-pro")
+        );
+    }
+
+    #[test]
+    fn parses_aerostage_health_version_only() {
+        let ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"status\":\"ok\",\"version\":\"2.4.0-pro\",\"separator_model\":\"BS-RoFormer-SW\"}";
+        assert_eq!(
+            parse_aerostage_health_version(ok).as_deref(),
+            Some("2.4.0-pro")
+        );
+        let foreign = "HTTP/1.1 200 OK\r\n\r\n{\"version\":\"1.0.0\"}";
+        assert!(parse_aerostage_health_version(foreign).is_none());
+    }
+
+    #[test]
+    fn parses_netstat_listening_pids_for_port() {
+        let sample = "\
+  TCP    0.0.0.0:8765           0.0.0.0:0              LISTENING       20228\n\
+  TCP    127.0.0.1:8765         127.0.0.1:51234        ESTABLISHED     20228\n\
+  TCP    0.0.0.0:18765          0.0.0.0:0              LISTENING       99999\n\
+  TCP    [::]:8765              [::]:0                 LISTENING       13352\n";
+        let pids = parse_netstat_listening_pids(sample, 8765);
+        assert_eq!(pids, vec![20228, 13352]);
+    }
 }

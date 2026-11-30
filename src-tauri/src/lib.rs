@@ -785,8 +785,17 @@ fn stop_local_gpu_server(
     app: AppHandle,
     state: tauri::State<'_, local_gpu_server::LocalGpuServerState>,
     port: Option<u16>,
+    token: Option<String>,
 ) -> Result<local_gpu_server::LocalGpuServerStatus, String> {
-    local_gpu_server::stop_server(&app, &state, port.unwrap_or(8765))
+    local_gpu_server::stop_server(&app, &state, port.unwrap_or(8765), token)
+}
+
+#[tauri::command]
+fn set_local_gpu_auto_stop(
+    state: tauri::State<'_, local_gpu_server::LocalGpuServerState>,
+    enabled: bool,
+) {
+    local_gpu_server::set_auto_stop_on_exit(&state, enabled);
 }
 
 #[tauri::command]
@@ -1234,10 +1243,18 @@ pub fn debug_inspect_onnx_model(model_path: &std::path::Path) -> Result<String, 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(local_gpu_server::LocalGpuServerState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                if window.label() == "main" {
+                    let st = window.app_handle().state::<local_gpu_server::LocalGpuServerState>();
+                    local_gpu_server::handle_app_exit(&st);
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             analyze_media_file,
             analyze_remote_gpu_native,
@@ -1250,6 +1267,7 @@ pub fn run() {
             install_local_gpu_server,
             start_local_gpu_server,
             stop_local_gpu_server,
+            set_local_gpu_auto_stop,
             get_runtime_status,
             get_cached_songs,
             load_cached_song,
@@ -1261,6 +1279,13 @@ pub fn run() {
             reset_ripx_stem_edits,
             render_midi_with_sf2
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running AeroStage 3D Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building AeroStage 3D Tauri application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let st = app_handle.state::<local_gpu_server::LocalGpuServerState>();
+            local_gpu_server::handle_app_exit(&st);
+        }
+    });
 }
