@@ -264,6 +264,226 @@ pub fn import_model_or_zip(source_path: &Path, cache_root: &Path) -> Result<Impo
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct SoundFontEntry {
+    pub id: String,
+    pub name: String,
+    pub file_name: String,
+    pub path: String,
+    pub size_mb: f32,
+    pub source: String, // "user" | "bundled"
+    pub tier: String,   // "compact" | "studio" | "hd"
+    pub style: String,  // "allround" | "rock" | "symphonic" | "compact" | "custom"
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportSoundFontReport {
+    pub imported_files: Vec<String>,
+    pub total_mb: f32,
+}
+
+pub fn is_valid_sf2_file(path: &Path) -> bool {
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 12];
+    if f.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    &hdr[0..4] == b"RIFF" && &hdr[8..12] == b"sfbk"
+}
+
+fn sanitize_sf2_filename(raw: &str) -> Option<String> {
+    let norm = raw.replace('\\', "/");
+    if norm.ends_with('/') || norm.contains("__MACOSX/") {
+        return None;
+    }
+    let base = norm.rsplit('/').next()?.trim();
+    if base.is_empty() || base.starts_with('.') {
+        return None;
+    }
+    if !base.to_lowercase().ends_with(".sf2") {
+        return None;
+    }
+    let clean: String = base
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '-' | '_' | ' ' => c,
+            _ => '_',
+        })
+        .collect();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+pub fn inspect_sf2_metadata(path: &Path, source: &str) -> Option<SoundFontEntry> {
+    if !path.is_file() || !is_valid_sf2_file(path) {
+        return None;
+    }
+    let file_name = path.file_name()?.to_string_lossy().to_string();
+    let size_bytes = path.metadata().ok()?.len();
+    let size_mb = (size_bytes as f32 / 1_048_576.0 * 100.0).round() / 100.0;
+    let lower = file_name.to_lowercase();
+
+    let (name, tier, style) = if lower.contains("generaluser") {
+        ("GeneralUser GS（Permissive 全能库）".to_string(), "studio", "allround")
+    } else if lower.contains("chaos") {
+        ("Chaos Bank（CC0 摇滚/节奏轻量库）".to_string(), "compact", "rock")
+    } else if lower.contains("jnsgm") {
+        ("JNS-GM v2（CC0 轻量全能 · 手机优选）".to_string(), "compact", "compact")
+    } else if lower.contains("weeds") || lower.contains("rock") || lower.contains("metal") || lower.contains("guitar") {
+        (
+            format!("{}（摇滚/电吉他库）", file_name.trim_end_matches(".sf2").trim_end_matches(".SF2")),
+            "studio",
+            "rock",
+        )
+    } else if lower.contains("fluidr3") || lower.contains("musescore") || lower.contains("arachno") {
+        (
+            format!("{}（多采样全能库）", file_name.trim_end_matches(".sf2").trim_end_matches(".SF2")),
+            "hd",
+            "symphonic",
+        )
+    } else if lower.contains("timgm") || size_mb <= 10.0 {
+        (
+            format!("{}（轻量全能）", file_name.trim_end_matches(".sf2").trim_end_matches(".SF2")),
+            "compact",
+            "compact",
+        )
+    } else {
+        let stem = file_name.trim_end_matches(".sf2").trim_end_matches(".SF2");
+        let t = if size_mb >= 45.0 { "hd" } else if size_mb >= 16.0 { "studio" } else { "compact" };
+        (stem.to_string(), t, "custom")
+    };
+
+    Some(SoundFontEntry {
+        id: format!("{source}:{}", file_name.to_lowercase()),
+        name,
+        file_name,
+        path: path.to_string_lossy().to_string(),
+        size_mb,
+        source: source.to_string(),
+        tier: tier.to_string(),
+        style: style.to_string(),
+    })
+}
+
+pub fn scan_soundfont_dirs(user_dir: &Path, resource_dirs: &[PathBuf]) -> Vec<SoundFontEntry> {
+    let mut seen = std::collections::HashSet::<String>::new();
+    let mut entries = Vec::new();
+
+    let mut scan = |dir: &Path, source: &str| {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for item in rd.flatten() {
+            let p = item.path();
+            if let Some(meta) = inspect_sf2_metadata(&p, source) {
+                let key = meta.file_name.to_lowercase();
+                if seen.insert(key) {
+                    entries.push(meta);
+                }
+            }
+        }
+    };
+
+    scan(user_dir, "user");
+    for d in resource_dirs {
+        scan(d, "bundled");
+    }
+
+    // Sort: user/studio/hd banks first by size desc, then compact banks
+    entries.sort_by(|a, b| {
+        let rank = |t: &str| match t {
+            "hd" => 3,
+            "studio" => 2,
+            _ => 1,
+        };
+        rank(&b.tier)
+            .cmp(&rank(&a.tier))
+            .then_with(|| b.size_mb.total_cmp(&a.size_mb))
+            .then_with(|| a.file_name.cmp(&b.file_name))
+    });
+    entries
+}
+
+/// Imports a single `.sf2` SoundFont or a `.zip` pack containing one or more `.sf2` files
+/// into `sf2_dir`, validating the `RIFF....sfbk` SoundFont2 header atomically.
+pub fn import_soundfont_or_zip(source_path: &Path, sf2_dir: &Path) -> Result<ImportSoundFontReport> {
+    if !source_path.is_file() {
+        return Err(anyhow!("找不到音色库文件: {}", source_path.display()));
+    }
+    fs::create_dir_all(sf2_dir)?;
+
+    let mut imported_files = Vec::new();
+    let mut total_bytes = 0u64;
+
+    if is_zip_file(source_path) {
+        let mut zip_file = File::open(source_path)?;
+        let entries = parse_zip_central_directory(&mut zip_file)?;
+
+        for entry in entries {
+            let Some(clean_name) = sanitize_sf2_filename(&entry.name) else {
+                continue;
+            };
+            let dest = sf2_dir.join(&clean_name);
+
+            zip_file.seek(SeekFrom::Start(entry.local_header_offset))?;
+            let mut lfh = [0u8; 30];
+            zip_file.read_exact(&mut lfh)?;
+            if read_u32_le(&lfh, 0) != 0x0403_4b50 {
+                return Err(anyhow!("ZIP 条目头校验失败: {}", entry.name));
+            }
+            let l_name_len = read_u16_le(&lfh, 26) as u64;
+            let l_extra_len = read_u16_le(&lfh, 28) as u64;
+            zip_file.seek(SeekFrom::Current((l_name_len + l_extra_len) as i64))?;
+
+            let limited = (&mut zip_file).take(entry.compressed_size);
+            let written = match entry.method {
+                0 => stream_copy_atomic(limited, &dest)?,
+                8 => {
+                    let decoder = DeflateDecoder::new(limited);
+                    stream_copy_atomic(decoder, &dest)?
+                }
+                other => {
+                    return Err(anyhow!("不支持的 ZIP 压缩方式 (method={other})"));
+                }
+            };
+
+            if !is_valid_sf2_file(&dest) {
+                let _ = fs::remove_file(&dest);
+                continue;
+            }
+            total_bytes += written;
+            imported_files.push(clean_name);
+        }
+
+        if imported_files.is_empty() {
+            return Err(anyhow!("压缩包内未找到有效的 .sf2 音色库文件"));
+        }
+    } else {
+        if !is_valid_sf2_file(source_path) {
+            return Err(anyhow!("不是有效的 SoundFont2 (.sf2) 文件（缺少 RIFF/sfbk 文件头）"));
+        }
+        let raw_name = source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("custom.sf2");
+        let clean_name = sanitize_sf2_filename(raw_name).unwrap_or_else(|| "custom.sf2".to_string());
+        let dest = sf2_dir.join(&clean_name);
+        let reader = File::open(source_path)?;
+        total_bytes += stream_copy_atomic(reader, &dest)?;
+        imported_files.push(clean_name);
+    }
+
+    Ok(ImportSoundFontReport {
+        imported_files,
+        total_mb: (total_bytes as f32 / 1_048_576.0 * 100.0).round() / 100.0,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +595,33 @@ mod tests {
         let report = import_model_or_zip(&src, &cache_dir).expect("import onnx");
         assert!(report.has_demucs);
         assert_eq!(fs::read(cache_dir.join("htdemucs_6s.onnx")).unwrap(), payload);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn imports_and_scans_sf2_single_and_zip_pack() {
+        let base = std::env::temp_dir().join(format!("aerostage_sf2_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let mut fake_sf2 = b"RIFF\x24\x00\x00\x00sfbkLIST".to_vec();
+        fake_sf2.extend_from_slice(&[0u8; 256]);
+        let zip_bytes = build_test_zip(&[
+            ("SF2Pack/GeneralUser-GS.sf2", &fake_sf2, 8),
+            ("SF2Pack/TimGM6mb.sf2", &fake_sf2, 0),
+            ("SF2Pack/corrupt.sf2", b"NOT_A_SF2_HEADER", 0),
+        ]);
+        let zip_path = base.join("AeroStage3D-SoundFont-ProPack.zip");
+        fs::write(&zip_path, &zip_bytes).unwrap();
+
+        let sf2_dir = base.join("user_sf2");
+        let rep = import_soundfont_or_zip(&zip_path, &sf2_dir).expect("import sf2 zip");
+        assert_eq!(rep.imported_files.len(), 2);
+        let list = scan_soundfont_dirs(&sf2_dir, &[]);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].tier, "studio");
+        assert_eq!(list[1].tier, "compact");
 
         let _ = fs::remove_dir_all(&base);
     }

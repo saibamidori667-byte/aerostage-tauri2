@@ -672,6 +672,7 @@ fn decode_basic_pitch_posteriorgrams(
                     duration: dur,
                     velocity: peak_vel.clamp(0.32, 0.96),
                     pitch_curve: curve,
+                    ..Default::default()
                 });
             }
             t = clean_end.max(t + 1);
@@ -730,6 +731,7 @@ fn decode_basic_pitch_posteriorgrams(
                     duration: dur,
                     velocity: (peak_vel * 0.92).clamp(0.30, 0.94),
                     pitch_curve: curve,
+                    ..Default::default()
                 });
             }
             t = clean_end.max(t + 1);
@@ -1002,22 +1004,50 @@ pub fn promote_sweep_partials_to_synth_notes(
 ) {
     let mut cands: Vec<(f32, &crate::cache::RipxPartial, f32)> = Vec::new();
     for p in ripx_partials {
-        if p.inst != "synth" || p.c.len() < 4 || p.d < 0.25 || p.v < 0.35 {
+        if p.inst != "synth" || p.c.len() < 4 || p.d < 0.30 || p.v < 0.44 {
             continue;
         }
-        let mut min_m = f32::INFINITY;
-        let mut max_m = f32::NEG_INFINITY;
-        for pt in &p.c {
-            if pt[1].is_finite() {
-                min_m = min_m.min(pt[1]);
-                max_m = max_m.max(pt[1]);
+        let pitches: Vec<f32> = p
+            .c
+            .iter()
+            .filter_map(|pt| if pt[1].is_finite() { Some(pt[1]) } else { None })
+            .collect();
+        if pitches.len() < 4 {
+            continue;
+        }
+        let min_m = pitches.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_m = pitches.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let span = max_m - min_m;
+        // Reject sub-C3 boom/impact rumble (< MIDI 48) and implausible >14st noise sweeps
+        if min_m < 48.0 || span < 1.2 || span > 14.0 {
+            continue;
+        }
+        // Reject chaotic zig-zag SFX/drum-fill noise bursts: genuine synth sirens/glides move smoothly
+        let mut total_path = 0.0f32;
+        let mut max_step = 0.0f32;
+        let mut reversals = 0usize;
+        let mut last_dir = 0i8;
+        for w in pitches.windows(2) {
+            let dp = w[1] - w[0];
+            let adp = dp.abs();
+            total_path += adp;
+            if adp > max_step {
+                max_step = adp;
+            }
+            if adp >= 0.35 {
+                let cur_dir = if dp > 0.0 { 1 } else { -1 };
+                if last_dir != 0 && cur_dir != last_dir {
+                    reversals += 1;
+                }
+                last_dir = cur_dir;
             }
         }
-        let span = max_m - min_m;
-        if span >= 1.2 && min_m.is_finite() {
-            let score = p.v * p.d.sqrt() * span.min(3.0);
-            cands.push((score, p, p.c[0][1]));
+        let max_reversals = ((p.d * 2.2) as usize).max(2);
+        if max_step > 2.8 || total_path > span * 2.15 + 0.8 || reversals > max_reversals {
+            continue;
         }
+        let score = p.v * p.d.sqrt() * span.min(3.0);
+        cands.push((score, p, pitches[0]));
     }
     if cands.is_empty() {
         return;
@@ -1057,6 +1087,7 @@ pub fn promote_sweep_partials_to_synth_notes(
             duration: dur,
             velocity: (p.v * 0.88).clamp(0.42, 0.94),
             pitch_curve: Some(curve),
+            ..Default::default()
         });
         promoted += 1;
     }
@@ -1218,6 +1249,7 @@ pub fn rescue_uncovered_strong_partials(
             duration: dur,
             velocity: (p.v * 0.90).clamp(0.45, 0.94),
             pitch_curve: Some(curve),
+            ..Default::default()
         });
         rescued_spans.push((t0, t1, med));
         rescued += 1;
@@ -1231,14 +1263,74 @@ pub fn rescue_uncovered_strong_partials(
 /// Fix 4A: Same-pitch short-gap Legato Merge.
 /// Merges consecutive notes of identical MIDI pitch within the same track whenever
 /// `next.time - (prev.time + prev.duration) <= max_gap_sec` (fixes 150ms sidechain/distortion chopping).
-pub fn merge_legato_notes(notes: Vec<NoteEvent>, max_gap_sec: f32) -> Vec<NoteEvent> {
-    merge_legato_notes_ex(notes, max_gap_sec, 0.085)
+fn has_physical_reattack(
+    stem_raw: &[f32],
+    prev_start: f32,
+    prev_end: f32,
+    next_time: f32,
+    sr: f32,
+) -> bool {
+    let n_len = stem_raw.len();
+    if n_len < 4410 {
+        return false;
+    }
+    let t_idx = ((next_time * sr) as usize).min(n_len - 1);
+    let win_post = ((0.035 * sr) as usize).max(256);
+    let post_end = (t_idx + win_post).min(n_len);
+    if post_end <= t_idx + 128 {
+        return false;
+    }
+    let post_rms = compute_rms(&stem_raw[t_idx..post_end]);
+    if post_rms < 1e-4 {
+        return false;
+    }
+
+    let pre_s0 = t_idx.saturating_sub((0.035 * sr) as usize);
+    let pre_s1 = (t_idx.saturating_sub((0.005 * sr) as usize))
+        .max(pre_s0 + 128)
+        .min(n_len);
+    let pre_rms = compute_rms(&stem_raw[pre_s0..pre_s1]);
+
+    let v_start = (((prev_start + 0.020) * sr) as usize)
+        .max(((prev_end - 0.035).max(0.0) * sr) as usize)
+        .min(n_len - 1);
+    let v_end = (t_idx + (0.004 * sr) as usize).min(n_len);
+    let v_win = ((0.012 * sr) as usize).max(128);
+    let mut valley_rms = pre_rms;
+    if v_end > v_start + v_win {
+        let mut pos = v_start;
+        while pos + v_win <= v_end {
+            let r = compute_rms(&stem_raw[pos..pos + v_win]);
+            if r < valley_rms {
+                valley_rms = r;
+            }
+            pos += (v_win / 2).max(1);
+        }
+    }
+
+    post_rms >= valley_rms * 1.42 || post_rms >= pre_rms * 1.38
 }
 
+#[allow(dead_code)]
+pub fn merge_legato_notes(notes: Vec<NoteEvent>, max_gap_sec: f32) -> Vec<NoteEvent> {
+    merge_legato_notes_with_stem(notes, &[], max_gap_sec, 0.085, false)
+}
+
+#[allow(dead_code)]
 pub fn merge_legato_notes_ex(
-    mut notes: Vec<NoteEvent>,
+    notes: Vec<NoteEvent>,
     max_gap_sec: f32,
     min_dur: f32,
+) -> Vec<NoteEvent> {
+    merge_legato_notes_with_stem(notes, &[], max_gap_sec, min_dur, false)
+}
+
+pub fn merge_legato_notes_with_stem(
+    mut notes: Vec<NoteEvent>,
+    stem_raw: &[f32],
+    max_gap_sec: f32,
+    min_dur: f32,
+    preserve_reattacks: bool,
 ) -> Vec<NoteEvent> {
     if notes.len() <= 1 {
         notes.retain(|n| n.duration >= min_dur);
@@ -1250,39 +1342,51 @@ pub fn merge_legato_notes_ex(
             .then_with(|| a.time.total_cmp(&b.time))
     });
 
+    let has_audio = stem_raw.len() >= 4410;
     let mut merged: Vec<NoteEvent> = Vec::with_capacity(notes.len());
     for n in notes {
         if let Some(last) = merged.last_mut() {
             let prev_end = last.time + last.duration;
             let gap = n.time - prev_end;
             if last.midi == n.midi && gap <= max_gap_sec {
-                let dt_shift = (n.time - last.time).max(0.0);
-                let new_end = (n.time + n.duration).max(prev_end);
-                last.duration = (new_end - last.time).min(8.0);
-                last.velocity = last.velocity.max(n.velocity);
-                // Stitch continuous pitch_curve smoothly across legato merge
-                if let Some(next_curve) = n.pitch_curve {
-                    let base = last.pitch_curve.get_or_insert_with(Vec::new);
-                    for pt in next_curve {
-                        let shifted_t = ((pt[0] + dt_shift) * 1000.0).round() / 1000.0;
-                        if shifted_t <= last.duration + 0.02
-                            && base.last().map(|p| shifted_t > p[0] + 0.015).unwrap_or(true)
-                        {
-                            base.push([shifted_t, pt[1], pt[2]]);
+                let reattack = if has_audio {
+                    has_physical_reattack(stem_raw, last.time, prev_end, n.time, 44100.0)
+                } else if preserve_reattacks {
+                    gap > 0.028
+                        && last.duration >= 0.080
+                        && n.duration >= 0.080
+                        && n.velocity >= last.velocity * 0.94
+                } else {
+                    false
+                };
+                if !reattack {
+                    let dt_shift = (n.time - last.time).max(0.0);
+                    let new_end = (n.time + n.duration).max(prev_end);
+                    last.duration = (new_end - last.time).min(30.0);
+                    last.velocity = last.velocity.max(n.velocity);
+                    if let Some(next_curve) = n.pitch_curve {
+                        let base = last.pitch_curve.get_or_insert_with(Vec::new);
+                        for pt in next_curve {
+                            let shifted_t = ((pt[0] + dt_shift) * 1000.0).round() / 1000.0;
+                            if shifted_t <= last.duration + 0.02
+                                && base.last().map(|p| shifted_t > p[0] + 0.015).unwrap_or(true)
+                            {
+                                base.push([shifted_t, pt[1], pt[2]]);
+                            }
+                        }
+                        if base.len() > 56 {
+                            let step = (base.len() + 47) / 48;
+                            let last_pt = *base.last().unwrap();
+                            let mut compact: Vec<[f32; 3]> =
+                                base.iter().step_by(step).copied().collect();
+                            if compact.last().map(|p| p[0] < last_pt[0]).unwrap_or(true) {
+                                compact.push(last_pt);
+                            }
+                            *base = compact;
                         }
                     }
-                    if base.len() > 56 {
-                        let step = (base.len() + 47) / 48;
-                        let last_pt = *base.last().unwrap();
-                        let mut compact: Vec<[f32; 3]> =
-                            base.iter().step_by(step).copied().collect();
-                        if compact.last().map(|p| p[0] < last_pt[0]).unwrap_or(true) {
-                            compact.push(last_pt);
-                        }
-                        *base = compact;
-                    }
+                    continue;
                 }
-                continue;
             }
         }
         merged.push(n);
@@ -1293,11 +1397,98 @@ pub fn merge_legato_notes_ex(
     merged
 }
 
-/// Fix 3: Faithful 6-physical-stem routing for the `other` stem with attack/glide awareness.
-/// Merges fragmented notes first so genuine sustained pads reconstruct their true duration:
-/// - Smooth (`pitch_curve` span < 1.1 st), sustained (`>= 0.45s`), non-plucky notes -> `strings`
-/// - Plucks, fast leads, arps, and pitch-gliding synths -> `synth`
-/// - Phrase coherence prevents fragmenting a synth-only track into < 6 stray `strings` notes.
+fn harmonic_energy_at_midi(seg: &[f32], midi: u8, sr: f32) -> f32 {
+    let n = seg.len();
+    if n < 64 {
+        return 0.0;
+    }
+    let f0 = 440.0f64 * 2.0f64.powf((midi as f64 - 69.0) / 12.0);
+    let mut total = 0.0f64;
+    let mut w_sum = 0.0f64;
+    let inv_n = 1.0 / (n.saturating_sub(1).max(1) as f64);
+    for (h, w) in [(1.0f64, 1.0f64), (2.0, 0.55), (3.0, 0.30)] {
+        let fh = f0 * h;
+        if fh >= sr as f64 * 0.45 {
+            break;
+        }
+        let step = 2.0 * std::f64::consts::PI * fh / sr as f64;
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (i, &x) in seg.iter().enumerate() {
+            let win = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 * inv_n).cos();
+            let xw = x as f64 * win;
+            let ang = step * i as f64;
+            re += xw * ang.cos();
+            im += xw * ang.sin();
+        }
+        let mag = re.hypot(im) / (n as f64 * 0.5 + 1e-9);
+        total += w * mag;
+        w_sum += w;
+    }
+    (total / w_sum.max(1e-6)) as f32
+}
+
+/// Separates detector confidence (`confidence`) from note-specific physical loudness (`velocity`)
+/// using narrowband harmonic projection at (f0, 2*f0, 3*f0), and extracts `amplitude_envelope`
+/// for sustained notes (>= 0.55s).
+pub fn calibrate_note_velocities_harmonic(notes: &mut [NoteEvent], stem_raw: &[f32]) {
+    if notes.is_empty() {
+        return;
+    }
+    let has_audio = stem_raw.len() >= 4410;
+    let mut energies = Vec::with_capacity(notes.len());
+    for n in notes.iter_mut() {
+        if n.confidence.is_none() {
+            n.confidence = Some(n.velocity.clamp(0.05, 1.0));
+        }
+        if !has_audio {
+            energies.push(0.0f32);
+            continue;
+        }
+        let s0 = ((n.time.max(0.0) * 44100.0) as usize).min(stem_raw.len() - 1);
+        let win_sec = n.duration.clamp(0.045, 0.18);
+        let s1 = (s0 + (win_sec * 44100.0) as usize).min(stem_raw.len());
+        energies.push(harmonic_energy_at_midi(&stem_raw[s0..s1], n.midi, 44100.0));
+    }
+    if !has_audio {
+        return;
+    }
+    let mut pos: Vec<f32> = energies.iter().copied().filter(|&e| e > 1e-6).collect();
+    if pos.is_empty() {
+        return;
+    }
+    pos.sort_by(|a, b| a.total_cmp(b));
+    let ref_e = pos[((pos.len() - 1) as f32 * 0.95).round() as usize].max(1e-6);
+
+    for (n, e) in notes.iter_mut().zip(energies.into_iter()) {
+        let ratio = (e / ref_e).max(0.0);
+        let phys = 0.18 + 0.80 * (ratio.min(1.35) / 1.35).powf(0.58);
+        n.velocity = phys.clamp(0.16, 0.98);
+
+        if n.duration >= 0.55 {
+            let steps = ((n.duration / 0.16) as usize).clamp(4, 10);
+            let mut pts = Vec::with_capacity(steps);
+            let mut peak_e = e.max(1e-6);
+            for k in 0..steps {
+                let dt = (k as f32 / (steps - 1) as f32) * n.duration;
+                let c0 = (((n.time + dt).max(0.0) * 44100.0) as usize).min(stem_raw.len() - 1);
+                let c1 = (c0 + 2205).min(stem_raw.len());
+                let ek = harmonic_energy_at_midi(&stem_raw[c0..c1], n.midi, 44100.0);
+                if ek > peak_e {
+                    peak_e = ek;
+                }
+                pts.push([(dt * 1000.0).round() / 1000.0, ek]);
+            }
+            n.amplitude_envelope = Some(
+                pts.into_iter()
+                    .map(|p| [p[0], ((p[1] / peak_e).clamp(0.02, 1.0) * 1000.0).round() / 1000.0])
+                    .collect(),
+            );
+        }
+    }
+}
+
+/// Acoustic-cue routing for `other` stem -> `strings` vs `synth` with honest `timbre_hint`.
 #[allow(dead_code)]
 pub fn route_other_stem_notes(other_notes: Vec<NoteEvent>) -> OtherStemSplit {
     route_other_stem_notes_with_stem(other_notes, &[])
@@ -1307,12 +1498,12 @@ pub fn route_other_stem_notes_with_stem(
     other_notes: Vec<NoteEvent>,
     other_stem_raw: &[f32],
 ) -> OtherStemSplit {
-    let pre_merged = merge_legato_notes(other_notes, 0.110);
+    let has_audio = other_stem_raw.len() >= 4410;
+    let pre_merged = merge_legato_notes_with_stem(other_notes, other_stem_raw, 0.110, 0.085, has_audio);
     let mut strings = Vec::new();
     let mut synth = Vec::new();
-    let has_audio = other_stem_raw.len() >= 4410;
 
-    for n in pre_merged {
+    for mut n in pre_merged {
         let mut glide_span = 0.0f32;
         if let Some(curve) = n.pitch_curve.as_ref().filter(|c| c.len() >= 3) {
             let mut lo = f32::INFINITY;
@@ -1326,26 +1517,50 @@ pub fn route_other_stem_notes_with_stem(
             }
         }
 
-        let mut is_plucky_synth = false;
-        if has_audio && n.duration >= 0.45 && n.duration < 0.72 {
+        let mut bow_swell = false;
+        let mut sharp_attack = false;
+        let mut bright_zcr = false;
+        if has_audio {
             let s0 = ((n.time * 44100.0) as usize).min(other_stem_raw.len() - 1);
-            let s_att = (s0 + 1323).min(other_stem_raw.len());
-            let s_mid0 = (s0 + 4410).min(other_stem_raw.len());
-            let s_mid1 = (((n.time + n.duration.min(0.55)) * 44100.0) as usize)
+            let s_att = (s0 + 1764).min(other_stem_raw.len());
+            let s_mid0 = (s0 + 3969).min(other_stem_raw.len());
+            let s_mid1 = (((n.time + n.duration.min(0.50)) * 44100.0) as usize)
                 .min(other_stem_raw.len());
             if s_att > s0 + 64 && s_mid1 > s_mid0 + 256 {
                 let att_rms = compute_rms(&other_stem_raw[s0..s_att]);
-                let body_rms = compute_rms(&other_stem_raw[s_mid0..s_mid1]);
-                if att_rms > body_rms * 1.45 {
-                    is_plucky_synth = true;
+                let body = &other_stem_raw[s_mid0..s_mid1];
+                let body_rms = compute_rms(body);
+                if body_rms > 1e-5 {
+                    let ratio = att_rms / body_rms;
+                    if ratio < 0.85 {
+                        bow_swell = true;
+                    } else if ratio > 1.28 {
+                        sharp_attack = true;
+                    }
+                    let zc = body
+                        .windows(2)
+                        .filter(|w| w[0] * w[1] < 0.0)
+                        .count() as f32
+                        / (body.len().saturating_sub(1).max(1) as f32);
+                    if zc > 0.16 {
+                        bright_zcr = true;
+                    }
                 }
             }
         }
 
-        if n.duration >= 0.45 && glide_span < 1.10 && !is_plucky_synth {
-            strings.push(n);
-        } else {
+        if glide_span >= 1.10 || sharp_attack || n.duration < 0.45 {
+            n.timbre_hint = Some("synth".to_string());
             synth.push(n);
+        } else if has_audio && bow_swell && !bright_zcr {
+            n.timbre_hint = Some("strings".to_string());
+            strings.push(n);
+        } else if has_audio && bright_zcr {
+            n.timbre_hint = Some("uncertain".to_string());
+            synth.push(n);
+        } else {
+            n.timbre_hint = Some(if has_audio { "uncertain" } else { "strings" }.to_string());
+            strings.push(n);
         }
     }
 
@@ -1355,8 +1570,8 @@ pub fn route_other_stem_notes_with_stem(
         strings = Vec::new();
     }
 
-    let strings = merge_legato_notes(strings, 0.130);
-    let synth = merge_legato_notes(synth, 0.100);
+    let strings = merge_legato_notes_with_stem(strings, other_stem_raw, 0.090, 0.085, true);
+    let synth = merge_legato_notes_with_stem(synth, other_stem_raw, 0.075, 0.085, true);
 
     OtherStemSplit {
         strings,
@@ -1588,6 +1803,7 @@ pub fn transcribe_clean_stem(
                             duration: dur.min(4.0),
                             velocity: info.1,
                             pitch_curve: None,
+                            ..Default::default()
                         });
                     }
                     to_remove.push(m);
@@ -1609,6 +1825,7 @@ pub fn transcribe_clean_stem(
                 duration: dur.min(4.0),
                 velocity: vel,
                 pitch_curve: None,
+                ..Default::default()
             });
         }
     }
@@ -2526,8 +2743,8 @@ mod tests {
     #[test]
     fn routes_other_stem_to_synth_and_sustained_strings_only() {
         let notes = vec![
-            NoteEvent { midi: 72, time: 0.1, duration: 0.22, velocity: 0.8, pitch_curve: None },
-            NoteEvent { midi: 60, time: 0.5, duration: 0.75, velocity: 0.7, pitch_curve: None },
+            NoteEvent { midi: 72, time: 0.1, duration: 0.22, velocity: 0.8, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 60, time: 0.5, duration: 0.75, velocity: 0.7, pitch_curve: None, ..Default::default() },
         ];
         let split = route_other_stem_notes(notes);
         assert_eq!(split.synth.len(), 1);
@@ -2539,9 +2756,9 @@ mod tests {
     #[test]
     fn legato_merge_combines_short_gap_same_pitch() {
         let notes = vec![
-            NoteEvent { midi: 64, time: 1.0, duration: 0.18, velocity: 0.65, pitch_curve: None },
-            NoteEvent { midi: 64, time: 1.25, duration: 0.20, velocity: 0.85, pitch_curve: None }, // gap 70ms <= 100ms
-            NoteEvent { midi: 64, time: 1.70, duration: 0.18, velocity: 0.70, pitch_curve: None }, // gap 250ms > 100ms
+            NoteEvent { midi: 64, time: 1.0, duration: 0.18, velocity: 0.65, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 64, time: 1.25, duration: 0.20, velocity: 0.85, pitch_curve: None, ..Default::default() }, // gap 70ms <= 100ms
+            NoteEvent { midi: 64, time: 1.70, duration: 0.18, velocity: 0.70, pitch_curve: None, ..Default::default() }, // gap 250ms > 100ms
         ];
         let merged = merge_legato_notes(notes, 0.100);
         assert_eq!(merged.len(), 2);
@@ -2551,9 +2768,9 @@ mod tests {
 
     #[test]
     fn cross_track_dedup_keeps_strongest_physical_stem() {
-        let mut piano = vec![NoteEvent { midi: 69, time: 0.50, duration: 0.3, velocity: 0.85, pitch_curve: None }];
-        let mut guitar = vec![NoteEvent { midi: 69, time: 0.52, duration: 0.3, velocity: 0.80, pitch_curve: None }];
-        let mut synth = vec![NoteEvent { midi: 69, time: 0.49, duration: 0.3, velocity: 0.75, pitch_curve: None }];
+        let mut piano = vec![NoteEvent { midi: 69, time: 0.50, duration: 0.3, velocity: 0.85, pitch_curve: None, ..Default::default() }];
+        let mut guitar = vec![NoteEvent { midi: 69, time: 0.52, duration: 0.3, velocity: 0.80, pitch_curve: None, ..Default::default() }];
+        let mut synth = vec![NoteEvent { midi: 69, time: 0.49, duration: 0.3, velocity: 0.75, pitch_curve: None, ..Default::default() }];
         let mut strings = Vec::new();
         let piano_stem = vec![0.02f32; 44100]; // quiet bleed
         let guitar_stem = vec![0.45f32; 44100]; // dominant guitar!
@@ -2577,10 +2794,10 @@ mod tests {
     fn cross_track_dedup_prioritizes_active_piano_over_louder_other_residual() {
         // Real EDM scenario (e.g. Nevada): isolated piano stem is 0.06 RMS while catch-all `other`
         // (pads + synths + reverb) is 0.14 RMS. Active piano must beat residual `other`!
-        let mut piano = vec![NoteEvent { midi: 60, time: 0.50, duration: 0.5, velocity: 0.78, pitch_curve: None }];
+        let mut piano = vec![NoteEvent { midi: 60, time: 0.50, duration: 0.5, velocity: 0.78, pitch_curve: None, ..Default::default() }];
         let mut guitar = Vec::new();
-        let mut synth = vec![NoteEvent { midi: 60, time: 0.51, duration: 0.3, velocity: 0.72, pitch_curve: None }];
-        let mut strings = vec![NoteEvent { midi: 60, time: 0.49, duration: 0.6, velocity: 0.70, pitch_curve: None }];
+        let mut synth = vec![NoteEvent { midi: 60, time: 0.51, duration: 0.3, velocity: 0.72, pitch_curve: None, ..Default::default() }];
+        let mut strings = vec![NoteEvent { midi: 60, time: 0.49, duration: 0.6, velocity: 0.70, pitch_curve: None, ..Default::default() }];
         let piano_stem = vec![0.06f32; 44100];
         let guitar_stem = vec![0.001f32; 44100];
         let other_stem = vec![0.14f32; 44100];
@@ -2649,9 +2866,9 @@ mod tests {
     #[test]
     fn piano_rearticulation_gap_keeps_rush_e_repeated_strikes_separated() {
         let strikes = vec![
-            NoteEvent { midi: 64, time: 1.000, duration: 0.095, velocity: 0.85, pitch_curve: None },
-            NoteEvent { midi: 64, time: 1.080, duration: 0.090, velocity: 0.88, pitch_curve: None },
-            NoteEvent { midi: 64, time: 1.160, duration: 0.090, velocity: 0.92, pitch_curve: None },
+            NoteEvent { midi: 64, time: 1.000, duration: 0.095, velocity: 0.85, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 64, time: 1.080, duration: 0.090, velocity: 0.88, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 64, time: 1.160, duration: 0.090, velocity: 0.92, pitch_curve: None, ..Default::default() },
         ];
         let out = enforce_piano_rearticulation_gap(strikes, 0.014, 0.035);
         assert_eq!(out.len(), 3, "rapid piano strikes must never merge into a single held note");
@@ -2686,6 +2903,44 @@ mod tests {
             !synth.is_empty() && synth[0].pitch_curve.as_ref().map(|c| c.len()).unwrap_or(0) >= 4,
             "expected siren sweep promoted into clickable synth note with continuous pitch_curve"
         );
+
+        // Chaotic low-register sub-bass boom / zig-zag SFX burst must NOT become a laser synth note
+        let noisy = vec![
+            crate::cache::RipxPartial {
+                inst: "synth".into(),
+                t: 35.0,
+                d: 0.65,
+                m: 41.5,
+                v: 0.72,
+                c: vec![
+                    [0.0, 40.0, 0.7],
+                    [0.1, 45.0, 0.7],
+                    [0.2, 39.0, 0.7],
+                    [0.3, 46.0, 0.7],
+                    [0.4, 38.0, 0.7],
+                ],
+            },
+            crate::cache::RipxPartial {
+                inst: "synth".into(),
+                t: 36.0,
+                d: 0.55,
+                m: 57.6,
+                v: 0.78,
+                c: vec![
+                    [0.0, 56.0, 0.8],
+                    [0.1, 61.0, 0.8],
+                    [0.2, 54.0, 0.8],
+                    [0.3, 62.0, 0.8],
+                    [0.4, 55.0, 0.8],
+                ],
+            },
+        ];
+        let mut synth2 = Vec::new();
+        promote_sweep_partials_to_synth_notes(&mut synth2, &noisy);
+        assert!(
+            synth2.is_empty(),
+            "chaotic sub-C3 / zig-zag SFX partials must be rejected, got: {synth2:?}"
+        );
     }
 
     #[test]
@@ -2717,9 +2972,9 @@ mod tests {
         // Reproduces real Bar 3 bug: 2nd (D3=50) & 3rd (A3=57) overtones arrived 3-5ms before
         // real D2=38 fundamental and filled max_polyphony=2 under naive arrival-order capping.
         let raw = vec![
-            NoteEvent { midi: 50, time: 7.165, duration: 0.365, velocity: 0.76, pitch_curve: None },
-            NoteEvent { midi: 57, time: 7.168, duration: 0.382, velocity: 0.65, pitch_curve: None },
-            NoteEvent { midi: 38, time: 7.170, duration: 1.420, velocity: 0.87, pitch_curve: None },
+            NoteEvent { midi: 50, time: 7.165, duration: 0.365, velocity: 0.76, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 57, time: 7.168, duration: 0.382, velocity: 0.65, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 38, time: 7.170, duration: 1.420, velocity: 0.87, pitch_curve: None, ..Default::default() },
         ];
         let cleaned = suppress_bass_overtone_ghosts(raw);
         let kept = enforce_polyphony_ranked(cleaned, 2, true);
@@ -2729,9 +2984,9 @@ mod tests {
         // Even without overtone intervals, salience-ranked polyphony keeps the 1.4s loud low bass
         // over two short weak bleed notes that started 4ms earlier.
         let non_harm = vec![
-            NoteEvent { midi: 53, time: 7.164, duration: 0.12, velocity: 0.55, pitch_curve: None },
-            NoteEvent { midi: 58, time: 7.166, duration: 0.14, velocity: 0.58, pitch_curve: None },
-            NoteEvent { midi: 38, time: 7.170, duration: 1.42, velocity: 0.87, pitch_curve: None },
+            NoteEvent { midi: 53, time: 7.164, duration: 0.12, velocity: 0.55, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 58, time: 7.166, duration: 0.14, velocity: 0.58, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 38, time: 7.170, duration: 1.42, velocity: 0.87, pitch_curve: None, ..Default::default() },
         ];
         let kept2 = enforce_polyphony_ranked(non_harm, 2, true);
         assert!(
@@ -2748,6 +3003,7 @@ mod tests {
             duration: 0.5,
             velocity: 0.80,
             pitch_curve: None,
+            ..Default::default()
         }];
         // Sliding strong B2 (47.6 -> 46.7, v=0.90) + its +12 overtone (59.6 -> 58.7, v=0.72)
         // + a +12 overtone of existing E2=40 at t=1.0 (midi=52, v=0.75)
@@ -2786,8 +3042,8 @@ mod tests {
     #[test]
     fn guitar_fast_16th_75ms_survives_legato_merge_ex() {
         let fast = vec![
-            NoteEvent { midi: 64, time: 1.00, duration: 0.075, velocity: 0.80, pitch_curve: None },
-            NoteEvent { midi: 67, time: 1.12, duration: 0.078, velocity: 0.82, pitch_curve: None },
+            NoteEvent { midi: 64, time: 1.00, duration: 0.075, velocity: 0.80, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 67, time: 1.12, duration: 0.078, velocity: 0.82, pitch_curve: None, ..Default::default() },
         ];
         let out = merge_legato_notes_ex(fast, 0.030, 0.068);
         assert_eq!(out.len(), 2, "75ms fast guitar notes must survive merge_legato_notes_ex");
@@ -2841,16 +3097,16 @@ mod tests {
     fn bass_fifth_harmonic_and_monophonic_trim_work_cleanly() {
         let raw = vec![
             // Simultaneous D2 (38) + folded 5th harmonic F#3 (54, +16) + weak A2 (45, +7)
-            NoteEvent { midi: 38, time: 1.00, duration: 1.38, velocity: 0.85, pitch_curve: None },
-            NoteEvent { midi: 54, time: 1.00, duration: 0.24, velocity: 0.64, pitch_curve: None },
-            NoteEvent { midi: 45, time: 1.01, duration: 0.14, velocity: 0.52, pitch_curve: None },
+            NoteEvent { midi: 38, time: 1.00, duration: 1.38, velocity: 0.85, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 54, time: 1.00, duration: 0.24, velocity: 0.64, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 45, time: 1.01, duration: 0.14, velocity: 0.52, pitch_curve: None, ..Default::default() },
             // Sequential overlapping D#2 (39) at t=2.26 (overlaps D2 tail by 120ms)
-            NoteEvent { midi: 39, time: 2.26, duration: 0.50, velocity: 0.88, pitch_curve: None },
+            NoteEvent { midi: 39, time: 2.26, duration: 0.50, velocity: 0.88, pitch_curve: None, ..Default::default() },
             // Brief weak enclosed C#2 glitch inside D#2 sustain
-            NoteEvent { midi: 37, time: 2.40, duration: 0.10, velocity: 0.55, pitch_curve: None },
+            NoteEvent { midi: 37, time: 2.40, duration: 0.10, velocity: 0.55, pitch_curve: None, ..Default::default() },
             // Impossible simultaneous semitone clash at t=3.00 (C#2 brief vs D2 long)
-            NoteEvent { midi: 37, time: 3.00, duration: 0.12, velocity: 0.65, pitch_curve: None },
-            NoteEvent { midi: 38, time: 3.02, duration: 1.50, velocity: 0.88, pitch_curve: None },
+            NoteEvent { midi: 37, time: 3.00, duration: 0.12, velocity: 0.65, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 38, time: 3.02, duration: 1.50, velocity: 0.88, pitch_curve: None, ..Default::default() },
         ];
         let cleaned = enforce_bass_monophonic_legato(suppress_bass_overtone_ghosts(raw), 0.010, 0.060);
         assert_eq!(cleaned.len(), 3, "expected D2, D#2, D2 only, got: {cleaned:?}");
@@ -2877,15 +3133,85 @@ mod tests {
         }
         let notes = vec![
             // Intro bleed fragment (-28 dB, vel 0.48, dur 0.14s) -> MUST DROP
-            NoteEvent { midi: 57, time: 1.0, duration: 0.14, velocity: 0.48, pitch_curve: None },
+            NoteEvent { midi: 57, time: 1.0, duration: 0.14, velocity: 0.48, pitch_curve: None, ..Default::default() },
             // Intro sustained real fingerpicking (-28 dB, but dur 0.55s >= 0.35s & confident vel 0.65) -> MUST KEEP
-            NoteEvent { midi: 60, time: 1.8, duration: 0.55, velocity: 0.65, pitch_curve: None },
+            NoteEvent { midi: 60, time: 1.8, duration: 0.55, velocity: 0.65, pitch_curve: None, ..Default::default() },
             // Chorus fast 16th guitar riff (0 dB, vel 0.50, dur 0.08s) -> MUST KEEP
-            NoteEvent { midi: 64, time: 4.0, duration: 0.08, velocity: 0.50, pitch_curve: None },
+            NoteEvent { midi: 64, time: 4.0, duration: 0.08, velocity: 0.50, pitch_curve: None, ..Default::default() },
         ];
         let out = filter_low_energy_stem_bleed(notes, &stem, -24.0, -30.0, 0.56, 0.35);
         assert_eq!(out.len(), 2, "expected bleed dropped and 2 real guitar notes kept, got: {out:?}");
         assert_eq!(out[0].midi, 60);
         assert_eq!(out[1].midi, 64);
+    }
+
+    #[test]
+    fn onset_aware_merge_preserves_repeated_attacks_and_merges_sustain_dropouts() {
+        let sr = 44100usize;
+        // Build 2.0s bass audio with 4 distinct plucked D2 (73.4 Hz) attacks at 0.25s, 0.50s, 0.75s, 1.00s
+        let mut plucked = vec![0.0f32; sr * 2];
+        for k in 0..4 {
+            let start = ((0.25 + k as f32 * 0.25) * sr as f32) as usize;
+            let len = (0.20 * sr as f32) as usize;
+            for j in 0..len {
+                if start + j < plucked.len() {
+                    let t = j as f32 / sr as f32;
+                    let env = (t / 0.005).min(1.0) * (-t * 14.0).exp();
+                    plucked[start + j] += 0.7 * env * (2.0 * std::f32::consts::PI * 73.42 * t).sin();
+                }
+            }
+        }
+        let repeated_notes: Vec<NoteEvent> = (0..4)
+            .map(|k| NoteEvent {
+                midi: 38,
+                time: 0.25 + k as f32 * 0.25,
+                duration: 0.18, // 70ms gap <= 110ms max_gap, but clear physical re-attack!
+                velocity: 0.85,
+                pitch_curve: None,
+                ..Default::default()
+            })
+            .collect();
+        let kept = merge_legato_notes_with_stem(repeated_notes, &plucked, 0.110, 0.065, true);
+        assert_eq!(kept.len(), 4, "all 4 repeated bass attacks must be preserved, got: {kept:?}");
+
+        // Now build a continuous steady sustain (no re-attack valley) split by a 25ms detector dropout -> MUST merge!
+        let mut steady = vec![0.0f32; sr * 2];
+        for i in (sr / 4)..(sr * 3 / 2) {
+            let t = i as f32 / sr as f32;
+            steady[i] = 0.6 * (2.0 * std::f32::consts::PI * 73.42 * t).sin();
+        }
+        let split_sustain = vec![
+            NoteEvent { midi: 38, time: 0.25, duration: 0.45, velocity: 0.80, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 38, time: 0.725, duration: 0.50, velocity: 0.78, pitch_curve: None, ..Default::default() },
+        ];
+        let merged = merge_legato_notes_with_stem(split_sustain, &steady, 0.110, 0.065, true);
+        assert_eq!(merged.len(), 1, "continuous sustain dropout must still merge cleanly, got: {merged:?}");
+        assert!(merged[0].duration >= 0.95);
+    }
+
+    #[test]
+    fn harmonic_velocity_calibration_distinguishes_simultaneous_loud_and_quiet_notes() {
+        let sr = 44100usize;
+        let mut poly = vec![0.0f32; sr * 2];
+        // Simultaneous C4 (261.63 Hz, amp 0.70 LOUD) + G4 (392.00 Hz, amp 0.12 QUIET)
+        for i in 0..poly.len() {
+            let t = i as f32 / sr as f32;
+            poly[i] = 0.70 * (2.0 * std::f32::consts::PI * 261.63 * t).sin()
+                + 0.12 * (2.0 * std::f32::consts::PI * 392.00 * t).sin();
+        }
+        let mut notes = vec![
+            NoteEvent { midi: 60, time: 0.2, duration: 0.8, velocity: 0.50, pitch_curve: None, ..Default::default() },
+            NoteEvent { midi: 67, time: 0.2, duration: 0.8, velocity: 0.90, pitch_curve: None, ..Default::default() },
+        ];
+        calibrate_note_velocities_harmonic(&mut notes, &poly);
+        // Confidence preserves original detector scores (0.50 vs 0.90), while physical velocity reflects actual audio!
+        assert!((notes[0].confidence.unwrap() - 0.50).abs() < 0.01);
+        assert!((notes[1].confidence.unwrap() - 0.90).abs() < 0.01);
+        assert!(
+            notes[0].velocity > notes[1].velocity + 0.25,
+            "loud C4 must get significantly higher physical velocity than quiet G4: {:?}",
+            notes
+        );
+        assert!(notes[0].amplitude_envelope.as_ref().map(|e| e.len()).unwrap_or(0) >= 4);
     }
 }

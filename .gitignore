@@ -4,6 +4,10 @@ src-tauri/target/
 src-tauri/gen/
 public/models/htdemucs*.onnx
 src-tauri/resources/models/htdemucs*.onnx
+public/soundfonts/*.sf2
+public/soundfonts/manifest.json
+src-tauri/resources/soundfonts/*.sf2
+soundfont-pack-stage/
 src-tauri/resources/ort/*.dll
 src-tauri/resources/ort/*.so
 src-tauri/resources/ort/*.dylib

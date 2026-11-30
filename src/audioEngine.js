@@ -7,12 +7,27 @@ import {
   createEmptyNotes,
   drumTypeToMidi
 } from './instruments.js';
+import { parseSoundFont2, Sf2Player } from './sf2Player.js';
+
+const SF2_INST_CONFIG = {
+  piano:    { bank: 0,   prog: 0,  gain: 0.60 },
+  guitar:   { bank: 0,   prog: 29, gain: 0.80 },
+  bass:     { bank: 0,   prog: 33, gain: 0.56 },
+  vocals:   { bank: 0,   prog: 52, gain: 0.54 },
+  strings:  { bank: 0,   prog: 48, gain: 0.36 },
+  brass:    { bank: 0,   prog: 61, gain: 0.54 },
+  woodwind: { bank: 0,   prog: 73, gain: 0.50 },
+  synth:    { bank: 0,   prog: 81, gain: 0.36 },
+  drums:    { bank: 128, prog: 0,  gain: 0.90 }
+};
 
 export class AudioEngine {
   constructor() {
     this.ctx = null;
     this.masterGain = null;
     this.masterLimiter = null;
+    this.masterVolume = 0.82;
+    this.masterMuted = false;
     this.synthDryBus = null;
     this.synthComp = null;
     this.reverbSend = null;
@@ -28,11 +43,17 @@ export class AudioEngine {
     this.streamAnalyser = null;
     this.videoSourceNode = null;
 
-    // Polyphony cap & voice stealing (32 PC / 18 Mobile) prevents node explosion & GC stutters
+    // Real-time & Offline WebAudio SoundFont2 (.sf2) fallback engine + RustySynth per-track stems
+    this.sf2Player = null;
+    this.useSf2 = true;
+    this.sf2StemBuffers = null; // { piano, guitar, bass, vocals, strings, brass, woodwind, synth, drums }
+    this.sf2StemNodes = null;   // { [instId]: { src, gain } }
+
+    // Polyphony cap & release-first voice stealing (64 PC / 28 Mobile)
     const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
     const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua) || (typeof window !== 'undefined' && window.innerWidth <= 900 && 'ontouchstart' in window);
     this.isMobile = isMobile;
-    this.maxVoices = isMobile ? 18 : 36;
+    this.maxVoices = isMobile ? 28 : 64;
     this.activeVoices = [];
 
     // Single AudioBuffer playback (browser audio decode OR Rust SF2 WAV)
@@ -216,79 +237,78 @@ export class AudioEngine {
   _applyGuitarPresetToAmp(amp, presetId) {
     if (!amp) return;
     const p = presetId === 'clean' || presetId === 'high_gain' ? presetId : 'crunch';
+    // NOTE: gCabConv.normalize = false (eliminates W3C -24.6 dB attenuation on 32ms IR!).
+    // outGain values empirically calibrated to -17 dBFS RMS with ample compressor headroom.
     if (p === 'clean') {
-      // Glassy Fender-style warm clean tube (gentle saturation, sparkling top)
       amp.preGain.gain.value = 1.35;
       amp.shaper1.curve = this._makeTubeCurve(1.4, 0.07);
       amp.stageDrive.gain.value = 0.85;
       amp.shaper2.curve = this._makeTubeCurve(1.2, 0.05);
-      amp.hp.frequency.value = 88;
-      amp.bodyEq.gain.value = 1.8;
-      amp.midEq.frequency.value = 650;
-      amp.midEq.gain.value = 1.0;
-      amp.presEq.gain.value = 2.0;
-      amp.cabLp.frequency.value = 5200;
-      amp.doubleGain.gain.value = 0.20;
-      amp.outGain.gain.value = 0.85;
+      amp.hp.frequency.value = 95;
+      amp.bodyEq.gain.value = 0.6;
+      amp.midEq.frequency.value = 660;
+      amp.midEq.gain.value = 1.4;
+      amp.presEq.gain.value = 1.8;
+      amp.cabLp.frequency.value = 5000;
+      amp.doubleGain.gain.value = 0.18;
+      amp.outGain.gain.value = 0.115;
     } else if (p === 'high_gain') {
-      // Modern Dual-Stage Mesa/5150 High-Gain Metal: truly pushed into saturation -> massive 3rd/4th harmonic growl & sustain!
-      amp.preGain.gain.value = 5.4;
-      amp.shaper1.curve = this._makeTubeCurve(7.5, 0.18);
-      amp.stageDrive.gain.value = 2.2;
-      amp.shaper2.curve = this._makeTubeCurve(6.0, -0.14);
-      amp.hp.frequency.value = 115;
-      amp.bodyEq.gain.value = 3.2;
+      amp.preGain.gain.value = 5.2;
+      amp.shaper1.curve = this._makeTubeCurve(7.2, 0.18);
+      amp.stageDrive.gain.value = 2.1;
+      amp.shaper2.curve = this._makeTubeCurve(5.8, -0.14);
+      amp.hp.frequency.value = 122;
+      amp.bodyEq.gain.value = 0.6;
       amp.midEq.frequency.value = 680;
       amp.midEq.gain.value = 4.2;
-      amp.presEq.gain.value = 1.8;
-      amp.cabLp.frequency.value = 3600;
-      amp.doubleGain.gain.value = 0.52;
-      amp.outGain.gain.value = 0.34;
+      amp.presEq.gain.value = 2.0;
+      amp.cabLp.frequency.value = 3900;
+      amp.doubleGain.gain.value = 0.36;
+      amp.outGain.gain.value = 0.062;
     } else {
-      // Classic Marshall Crunch: genuine 2-stage tube overdrive with thick 550-950 Hz throat & zero nasal fizz
       amp.preGain.gain.value = 3.6;
       amp.shaper1.curve = this._makeTubeCurve(4.8, 0.16);
       amp.stageDrive.gain.value = 1.55;
       amp.shaper2.curve = this._makeTubeCurve(3.4, -0.10);
-      amp.hp.frequency.value = 102;
-      amp.bodyEq.gain.value = 2.6;
-      amp.midEq.frequency.value = 640;
-      amp.midEq.gain.value = 3.8;
-      amp.presEq.gain.value = 1.4;
-      amp.cabLp.frequency.value = 3900;
-      amp.doubleGain.gain.value = 0.38;
-      amp.outGain.gain.value = 0.42;
+      amp.hp.frequency.value = 115;
+      amp.bodyEq.gain.value = 0.6;
+      amp.midEq.frequency.value = 660;
+      amp.midEq.gain.value = 4.0;
+      amp.presEq.gain.value = 1.6;
+      amp.cabLp.frequency.value = 4000;
+      amp.doubleGain.gain.value = 0.32;
+      amp.outGain.gain.value = 0.068;
     }
   }
 
   _applyBassPresetToAmp(amp, presetId) {
     if (!amp) return;
     const p = presetId === 'picked' || presetId === 'drive' ? presetId : 'finger';
+    // Calibrated for 4th-order Linkwitz-Riley (0-deg in-phase) 140 Hz crossover!
     if (p === 'picked') {
-      amp.subGain.gain.value = 0.92;
-      amp.preGain.gain.value = 3.2;
-      amp.shaper.curve = this._makeTubeCurve(3.6, 0.14);
+      amp.subGain.gain.value = 0.68;
+      amp.preGain.gain.value = 2.8;
+      amp.shaper.curve = this._makeTubeCurve(3.2, 0.14);
       amp.clankEq.frequency.value = 1250;
-      amp.clankEq.gain.value = 4.8;
-      amp.lp.frequency.value = 2500;
-      amp.gritOutGain.gain.value = 0.44;
+      amp.clankEq.gain.value = 3.8;
+      amp.lp.frequency.value = 2400;
+      amp.gritOutGain.gain.value = 0.28;
     } else if (p === 'drive') {
-      amp.subGain.gain.value = 1.05;
-      amp.preGain.gain.value = 5.2;
-      amp.shaper.curve = this._makeTubeCurve(6.8, 0.20);
-      amp.clankEq.frequency.value = 1450;
-      amp.clankEq.gain.value = 5.4;
-      amp.lp.frequency.value = 3200;
-      amp.gritOutGain.gain.value = 0.40;
+      amp.subGain.gain.value = 0.72;
+      amp.preGain.gain.value = 4.5;
+      amp.shaper.curve = this._makeTubeCurve(5.8, 0.18);
+      amp.clankEq.frequency.value = 1400;
+      amp.clankEq.gain.value = 4.2;
+      amp.lp.frequency.value = 3000;
+      amp.gritOutGain.gain.value = 0.28;
     } else {
-      // Warm Round Ampeg SVT Fingerstyle (rock-solid clean sub + warm saturated low-mids)
-      amp.subGain.gain.value = 1.00;
-      amp.preGain.gain.value = 2.1;
-      amp.shaper.curve = this._makeTubeCurve(2.0, 0.08);
+      amp.subGain.gain.value = 0.72;
+      amp.preGain.gain.value = 2.0;
+      amp.shaper.curve = this._makeTubeCurve(1.8, 0.08);
       amp.clankEq.frequency.value = 920;
-      amp.clankEq.gain.value = 2.0;
-      amp.lp.frequency.value = 1350;
-      amp.gritOutGain.gain.value = 0.48;
+      amp.clankEq.gain.value = 1.8;
+      amp.lp.frequency.value = 1450;
+      amp.gritOutGain.gain.value = 0.25;
     }
   }
 
@@ -304,30 +324,87 @@ export class AudioEngine {
     if (this.bassAmp) this._applyBassPresetToAmp(this.bassAmp, p);
   }
 
+  setMasterVolume(vol) {
+    const clamped = Math.max(0, Math.min(1.25, Number.isFinite(Number(vol)) ? Number(vol) : 0.82));
+    this.masterVolume = clamped;
+    this._applyMasterGain();
+    return clamped;
+  }
+
+  getMasterVolume() {
+    return this.masterVolume;
+  }
+
+  setMasterMuted(muted) {
+    this.masterMuted = !!muted;
+    this._applyMasterGain();
+    return this.masterMuted;
+  }
+
+  _applyMasterGain() {
+    if (!this.masterGain || !this.ctx) return;
+    const target = this.masterMuted ? 0.0 : this.masterVolume;
+    const now = this.ctx.currentTime;
+    try {
+      this.masterGain.gain.cancelScheduledValues(now);
+      this.masterGain.gain.setTargetAtTime(target, now, 0.015);
+    } catch (_) {
+      this.masterGain.gain.value = target;
+    }
+  }
+
+  loadSf2FromArrayBuffer(arrayBuffer, meta = {}) {
+    const parsed = parseSoundFont2(arrayBuffer);
+    this.sf2Player = new Sf2Player(parsed, meta);
+    return {
+      name: parsed.name,
+      presetCount: parsed.presetCount,
+      sampleCount: parsed.sampleCount,
+      byteLength: parsed.byteLength,
+      meta: this.sf2Player.meta
+    };
+  }
+
+  clearSf2() {
+    this.sf2Player = null;
+  }
+
+  setUseSf2(enabled) {
+    this.useSf2 = !!enabled;
+  }
+
+  hasActiveSf2() {
+    return !!(this.useSf2 && this.sf2Player);
+  }
+
+  getActiveSf2Meta() {
+    return this.sf2Player ? this.sf2Player.meta : null;
+  }
+
   /**
    * Builds the complete 9-instrument studio mixing & amp graph (used identically by BOTH
    * real-time AudioContext playback AND OfflineAudioContext WAV export!).
    */
   _createStudioSynthGraph(ctx, masterDest) {
-    // Studio Synth Bus: Warmth Low-Shelf + Crisp Air High-Shelf + Glue Compressor
+    // Studio Synth Bus: empirically calibrated across rock + ballad mixes (~ -17 dBFS RMS, clean headroom)
     const synthDryBus = ctx.createGain();
-    synthDryBus.gain.value = 1.0;
+    synthDryBus.gain.value = 0.84;
 
     const synthBodyEq = ctx.createBiquadFilter();
     synthBodyEq.type = 'lowshelf';
-    synthBodyEq.frequency.value = 135;
-    synthBodyEq.gain.value = 1.8;
+    synthBodyEq.frequency.value = 95;
+    synthBodyEq.gain.value = 1.0;
 
     const synthAirEq = ctx.createBiquadFilter();
     synthAirEq.type = 'highshelf';
-    synthAirEq.frequency.value = 4600;
-    synthAirEq.gain.value = 3.2;
+    synthAirEq.frequency.value = 5500;
+    synthAirEq.gain.value = 1.2;
 
     const synthComp = ctx.createDynamicsCompressor();
     synthComp.threshold.value = -14;
     synthComp.knee.value = 14;
-    synthComp.ratio.value = 3.2;
-    synthComp.attack.value = 0.006;
+    synthComp.ratio.value = 2.8;
+    synthComp.attack.value = 0.008;
     synthComp.release.value = 0.16;
 
     synthDryBus.connect(synthBodyEq);
@@ -335,16 +412,16 @@ export class AudioEngine {
     synthAirEq.connect(synthComp);
     synthComp.connect(masterDest);
 
-    // Lush Stereo Algorithmic Hall Reverb Send (high-passed @ 230 Hz so bass never muddies!)
+    // Lush Stereo Algorithmic Hall Reverb Send (high-passed @ 260 Hz so bass never muddies!)
     const reverbSend = ctx.createGain();
     reverbSend.gain.value = 1.0;
     const reverbNode = ctx.createConvolver();
     reverbNode.buffer = this._buildReverbImpulse(ctx, 1.55, 2.75);
     const revHp = ctx.createBiquadFilter();
     revHp.type = 'highpass';
-    revHp.frequency.value = 230;
+    revHp.frequency.value = 260;
     const revReturn = ctx.createGain();
-    revReturn.gain.value = 0.25;
+    revReturn.gain.value = 0.20;
     reverbSend.connect(reverbNode);
     reverbNode.connect(revHp);
     revHp.connect(revReturn);
@@ -435,6 +512,8 @@ export class AudioEngine {
     gPresEq.frequency.value = 2350;
     gPresEq.Q.value = 1.1;
     const gCabConv = ctx.createConvolver();
+    // CRITICAL: disable W3C ConvolverNode auto-normalize (which attenuates a 32ms IR by -24.6 dB!)
+    gCabConv.normalize = false;
     gCabConv.buffer = this._buildGuitarCabImpulse(ctx);
     const gCabLp = ctx.createBiquadFilter();
     gCabLp.type = 'lowpass';
@@ -492,25 +571,34 @@ export class AudioEngine {
     this._applyGuitarPresetToAmp(guitarAmp, this.guitarTone);
     instFxInputs.guitar = gPreGain;
 
-    // 3. Bass: Studio Parallel Bi-Amp (Rock-Solid Clean Sub < 155 Hz + Dedicated Saturated Mid/Clank > 140 Hz)
+    // 3. Bass: True 4th-Order Linkwitz-Riley Parallel Bi-Amp (0-deg in-phase @ 140 Hz — zero sub cancellation!)
     const bInput = ctx.createGain();
     bInput.gain.value = 1.0;
 
-    // Clean Sub Fundamental Path (never muddies even under Drive preset!)
-    const bSubLp = ctx.createBiquadFilter();
-    bSubLp.type = 'lowpass';
-    bSubLp.frequency.value = 155;
-    bSubLp.Q.value = 0.8;
+    // Clean Sub Fundamental Path (2x cascaded 12 dB/oct LP @ 140 Hz, Q=0.7071 -> LR4)
+    const bSubLp1 = ctx.createBiquadFilter();
+    bSubLp1.type = 'lowpass';
+    bSubLp1.frequency.value = 140;
+    bSubLp1.Q.value = 0.7071;
+    const bSubLp2 = ctx.createBiquadFilter();
+    bSubLp2.type = 'lowpass';
+    bSubLp2.frequency.value = 140;
+    bSubLp2.Q.value = 0.7071;
     const bSubGain = ctx.createGain();
-    bInput.connect(bSubLp);
-    bSubLp.connect(bSubGain);
+    bInput.connect(bSubLp1);
+    bSubLp1.connect(bSubLp2);
+    bSubLp2.connect(bSubGain);
     bSubGain.connect(instChannels.bass);
 
-    // Saturated Mid/Clank Path
-    const bMidHp = ctx.createBiquadFilter();
-    bMidHp.type = 'highpass';
-    bMidHp.frequency.value = 135;
-    bMidHp.Q.value = 0.7;
+    // Saturated Mid/Clank Path (2x cascaded 12 dB/oct HP @ 140 Hz, Q=0.7071 -> LR4 in-phase with Sub!)
+    const bMidHp1 = ctx.createBiquadFilter();
+    bMidHp1.type = 'highpass';
+    bMidHp1.frequency.value = 140;
+    bMidHp1.Q.value = 0.7071;
+    const bMidHp2 = ctx.createBiquadFilter();
+    bMidHp2.type = 'highpass';
+    bMidHp2.frequency.value = 140;
+    bMidHp2.Q.value = 0.7071;
     const bPreGain = ctx.createGain();
     const bShaper = ctx.createWaveShaper();
     bShaper.oversample = '2x';
@@ -522,8 +610,9 @@ export class AudioEngine {
     bLp.Q.value = 0.85;
     const bGritOutGain = ctx.createGain();
 
-    bInput.connect(bMidHp);
-    bMidHp.connect(bPreGain);
+    bInput.connect(bMidHp1);
+    bMidHp1.connect(bMidHp2);
+    bMidHp2.connect(bPreGain);
     bPreGain.connect(bShaper);
     bShaper.connect(bClankEq);
     bClankEq.connect(bLp);
@@ -565,13 +654,14 @@ export class AudioEngine {
     }
     instFxInputs.vocals = vocalIn;
 
-    // 5. Strings: Silky HP -> LP + Global Dual-Tap Modulated Stereo Ensemble Chorus (turns 1 osc into lush orchestra!)
+    // 5. Strings: Warm Bowed Cinematic Ensemble (LP 2850 Hz avoids harsh 80s organ spikes!)
     const strHp = ctx.createBiquadFilter();
     strHp.type = 'highpass';
-    strHp.frequency.value = 165;
+    strHp.frequency.value = 185;
     const strLp = ctx.createBiquadFilter();
     strLp.type = 'lowpass';
-    strLp.frequency.value = 5200;
+    strLp.frequency.value = 2850;
+    strLp.Q.value = 0.65;
     strHp.connect(strLp);
     strLp.connect(instChannels.strings);
 
@@ -593,9 +683,9 @@ export class AudioEngine {
     strLfo.start(0);
 
     const strWetL = ctx.createGain();
-    strWetL.gain.value = 0.34;
+    strWetL.gain.value = 0.22;
     const strWetR = ctx.createGain();
-    strWetR.gain.value = 0.34;
+    strWetR.gain.value = 0.22;
     strLp.connect(strDelL);
     strLp.connect(strDelR);
     strDelL.connect(strWetL);
@@ -646,16 +736,16 @@ export class AudioEngine {
     wwAirFilter.connect(wwLp);
     extraInputs.woodwindAir = wwAirFilter;
 
-    // 8. Synth: Crisp EDM Filter + Stereo Supersaw Micro-Width Bus
+    // 8. Synth: Controlled Smooth Lead/Pad Filter (avoids blaring accordion chords on rock drops!)
     const synLp = ctx.createBiquadFilter();
     synLp.type = 'lowpass';
-    synLp.frequency.value = 7200;
-    synLp.Q.value = 1.25;
+    synLp.frequency.value = 3400;
+    synLp.Q.value = 0.9;
     synLp.connect(instChannels.synth);
     const synDel = ctx.createDelay(0.03);
     synDel.delayTime.value = 0.0085;
     const synWet = ctx.createGain();
-    synWet.gain.value = 0.30;
+    synWet.gain.value = 0.18;
     synLp.connect(synDel);
     synDel.connect(synWet);
     if (typeof ctx.createStereoPanner === 'function') {
@@ -764,7 +854,7 @@ export class AudioEngine {
 
       // Master bus + gentle transparent safety limiter (AI stems connect directly here — 0 coloration!)
       this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.value = 0.86;
+      this.masterGain.gain.value = this.masterMuted ? 0.0 : this.masterVolume;
       this.masterLimiter = this.ctx.createDynamicsCompressor();
       this.masterLimiter.threshold.value = -2.5;
       this.masterLimiter.knee.value = 8;
@@ -803,23 +893,31 @@ export class AudioEngine {
     return (this.instFxInputs && this.instFxInputs[id]) || (this.instChannels && this.instChannels[id]) || this.masterGain;
   }
 
+  getCompressorReductionDb() {
+    return this.synthComp && Number.isFinite(this.synthComp.reduction) ? this.synthComp.reduction : 0;
+  }
+
   /**
-   * Registers an active synth voice with automatic voice-stealing (PC <= 32, Mobile <= 18)
-   * and guarantees explicit `.disconnect()` on `onended` to eliminate WebAudio node leaks & GC lag.
+   * Registers an active synth voice with release-first voice stealing (never prematurely steals
+   * a held long note when already-releasing voices are available) and explicit `.disconnect()`.
    */
-  _registerVoice(src, gain, stopAt, extraNodes = null) {
+  _registerVoice(src, gain, stopAt, extraNodes = null, noteOffAt = stopAt) {
     const ctx = this.ctx;
     const now = ctx ? ctx.currentTime : 0;
 
     // Purge already-finished entries first
-    while (this.activeVoices.length > 0 && this.activeVoices[0].stopAt <= now) {
-      this.activeVoices.shift();
+    for (let i = this.activeVoices.length - 1; i >= 0; i--) {
+      if (this.activeVoices[i].stopAt <= now) {
+        this.activeVoices.splice(i, 1);
+      }
     }
 
-    // Voice stealing: gracefully silence & release the oldest active voice when at cap
+    // Voice stealing: prefer voices already past noteOffAt (in release tail), else oldest
     while (this.activeVoices.length >= this.maxVoices) {
-      const oldest = this.activeVoices.shift();
-      if (oldest) oldest.steal();
+      let stealIdx = this.activeVoices.findIndex((v) => v.noteOffAt <= now);
+      if (stealIdx === -1) stealIdx = 0;
+      const [victim] = this.activeVoices.splice(stealIdx, 1);
+      if (victim) victim.steal();
     }
 
     let cleaned = false;
@@ -840,6 +938,7 @@ export class AudioEngine {
 
     const entry = {
       stopAt,
+      noteOffAt,
       steal: () => {
         if (cleaned) return;
         const t = this.ctx ? this.ctx.currentTime : 0;
@@ -905,6 +1004,14 @@ export class AudioEngine {
       }
       this.stemNodes = null;
     }
+    if (this.sf2StemNodes) {
+      for (const node of Object.values(this.sf2StemNodes)) {
+        try { node.src.stop(); } catch (_) {}
+        try { node.src.disconnect(); } catch (_) {}
+        try { node.gain.disconnect(); } catch (_) {}
+      }
+      this.sf2StemNodes = null;
+    }
     if (hiddenVideo && !hiddenVideo.paused) {
       hiddenVideo.pause();
     }
@@ -922,89 +1029,190 @@ export class AudioEngine {
       }
       this.stemBuffers = null;
     }
+    this.releaseSf2StemBuffers();
     this.audioBuffer = null;
   }
 
+  releaseSf2StemBuffers(onlyInstId = null) {
+    if (!this.sf2StemBuffers) return;
+    if (onlyInstId) {
+      this.sf2StemBuffers[onlyInstId] = null;
+      if (this.sf2StemNodes && this.sf2StemNodes[onlyInstId]) {
+        try { this.sf2StemNodes[onlyInstId].src.stop(); } catch (_) {}
+        try { this.sf2StemNodes[onlyInstId].src.disconnect(); } catch (_) {}
+        try { this.sf2StemNodes[onlyInstId].gain.disconnect(); } catch (_) {}
+        delete this.sf2StemNodes[onlyInstId];
+      }
+      return;
+    }
+    for (const key of Object.keys(this.sf2StemBuffers)) {
+      this.sf2StemBuffers[key] = null;
+    }
+    this.sf2StemBuffers = null;
+  }
+
+  setSf2StemBuffer(instId, audioBuffer) {
+    if (!this.sf2StemBuffers) this.sf2StemBuffers = {};
+    this.sf2StemBuffers[instId] = audioBuffer;
+  }
+
+  hasSf2StemBuffer(instId) {
+    return !!(this.sf2StemBuffers && this.sf2StemBuffers[instId]);
+  }
+
   /**
-   * Starts multi-stem, single-buffer, or video audio synchronized at `offset` with `playbackRate`.
+   * Resolves the authoritative single audio source for a logical instrument track:
+   * - `'stem'`: physical separated AI/DSP stem (only when `sourceMode === 'tauriStems'`)
+   * - `'sf2'`: RustySynth per-track SF2 stem (or WebAudio SF2 fallback if stem not rendered)
+   * - `'synth'`: built-in lightweight WebAudio synthesizer
+   */
+  getEffectiveTrackSource(instId, state) {
+    const requested = (state && state.trackSources && state.trackSources[instId]) || null;
+    if (state && state.sourceMode === 'tauriStems') {
+      if (requested === 'stem' || requested === 'sf2' || requested === 'synth') {
+        return requested;
+      }
+      if (state.mixMode === 'synth') return (this.sf2StemBuffers || this.hasActiveSf2()) ? 'sf2' : 'synth';
+      return 'stem';
+    }
+    if (requested === 'sf2' || requested === 'synth') return requested;
+    return (this.sf2StemBuffers || this.hasActiveSf2()) ? 'sf2' : 'synth';
+  }
+
+  /**
+   * Returns true if the AudioClockScheduler should fire real-time notes for `instId`.
+   * Guarantees ZERO accidental stacking of physical stem + synth, and ZERO stacking of
+   * pre-rendered RustySynth SF2 track stem + real-time WebAudio notes!
+   */
+  shouldScheduleNoteForTrack(instId, state) {
+    if (!state) return false;
+    if (state.sourceMode === 'audioBuffer' || state.sourceMode === 'videoStream') return false;
+    const isDrumSolo = typeof state.solo === 'string' && state.solo.startsWith('drum:');
+    const audible = state.solo
+      ? (isDrumSolo ? instId === 'drums' : state.solo === instId)
+      : !(state.mute && state.mute[instId]);
+    if (!audible) return false;
+
+    const src = this.getEffectiveTrackSource(instId, state);
+    if (src === 'stem') {
+      // Only allow hybrid synth layer when user explicitly picked legacy hybrid mode
+      return state.sourceMode === 'tauriStems' && state.mixMode === 'hybrid';
+    }
+    if (src === 'sf2') {
+      // If RustySynth pre-rendered WAV stem for this track is loaded, it plays via sf2StemNodes (0 real-time note scheduling!)
+      if (this.hasSf2StemBuffer(instId)) return false;
+      // Otherwise fall back to real-time WebAudio SF2 / lightweight synth
+      return true;
+    }
+    return src === 'synth';
+  }
+
+  /**
+   * Starts physical AI stems AND pre-rendered RustySynth SF2 per-track stems synchronized
+   * on the exact same AudioContext anchor timestamp; returns `anchorCtxTime`.
    */
   startExternal(sourceMode, offset, playbackRate, state, hiddenVideo) {
     this.stopAllExternal(hiddenVideo);
     this.playbackRate = playbackRate;
     const safeOffset = Math.max(0, offset);
+    const ctx = this.ensureCtx();
+    const anchorNow = ctx.currentTime + 0.025;
+    this.startOffset = safeOffset;
+    this.startCtxTime = anchorNow;
 
     if (sourceMode === 'tauriStems' && this.stemBuffers) {
-      if (state.mixMode === 'synth') {
-        this.startOffset = safeOffset;
-        this.startCtxTime = this.ensureCtx().currentTime;
-        return;
-      }
-      const ctx = this.ensureCtx();
-      const now = ctx.currentTime + 0.02;
       const nodes = {};
       for (const [stemKey, buf] of Object.entries(this.stemBuffers)) {
         if (!buf) continue;
         const src = ctx.createBufferSource();
         src.buffer = buf;
-        src.playbackRate.setValueAtTime(playbackRate, now);
+        src.playbackRate.setValueAtTime(playbackRate, anchorNow);
         const gain = ctx.createGain();
-        gain.gain.setValueAtTime(this._computeStemGain(stemKey, state), now);
+        gain.gain.setValueAtTime(this._computeStemGain(stemKey, state), anchorNow);
         src.connect(gain);
         gain.connect(this.masterGain);
         if (safeOffset < buf.duration) {
-          src.start(now, safeOffset);
+          src.start(anchorNow, safeOffset);
         }
         nodes[stemKey] = { src, gain };
       }
       this.stemNodes = nodes;
-      this.startOffset = safeOffset;
-      this.startCtxTime = now;
     } else if (sourceMode === 'audioBuffer' && this.audioBuffer) {
-      const ctx = this.ensureCtx();
-      const now = ctx.currentTime + 0.015;
       const src = ctx.createBufferSource();
       src.buffer = this.audioBuffer;
-      src.playbackRate.setValueAtTime(playbackRate, now);
+      src.playbackRate.setValueAtTime(playbackRate, anchorNow);
       src.connect(this.masterGain);
       if (safeOffset < this.audioBuffer.duration) {
-        src.start(now, safeOffset);
+        src.start(anchorNow, safeOffset);
       }
       this.audioSource = src;
-      this.startOffset = safeOffset;
-      this.startCtxTime = now;
     } else if (sourceMode === 'videoStream' && hiddenVideo) {
-      this.ensureCtx();
       hiddenVideo.playbackRate = playbackRate;
       hiddenVideo.currentTime = safeOffset;
       hiddenVideo.play().catch(() => {});
     }
+
+    // Start pre-rendered RustySynth SF2 per-track stems locked to the exact same `anchorNow`!
+    if ((sourceMode === 'tauriStems' || sourceMode === 'synth') && this.sf2StemBuffers) {
+      const sf2Nodes = {};
+      for (const [instId, buf] of Object.entries(this.sf2StemBuffers)) {
+        if (!buf) continue;
+        const src = ctx.createBufferSource();
+        src.buffer = buf;
+        src.playbackRate.setValueAtTime(playbackRate, anchorNow);
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(this._computeSf2StemGain(instId, state), anchorNow);
+        src.connect(gain);
+        gain.connect(this.masterGain);
+        if (safeOffset < buf.duration) {
+          src.start(anchorNow, safeOffset);
+        }
+        sf2Nodes[instId] = { src, gain };
+      }
+      this.sf2StemNodes = sf2Nodes;
+    }
+
+    return anchorNow;
   }
 
   getExternalPlaybackTime(sourceMode, hiddenVideo, fallbackTime) {
     if (sourceMode === 'videoStream' && hiddenVideo) {
       return hiddenVideo.currentTime || 0;
     }
-    if ((sourceMode === 'tauriStems' || sourceMode === 'audioBuffer') && this.ctx) {
+    if (this.ctx) {
       const elapsed = Math.max(0, this.ctx.currentTime - this.startCtxTime);
       return this.startOffset + elapsed * this.playbackRate;
     }
     return fallbackTime;
   }
 
+  _computeSf2StemGain(instId, state) {
+    if (!state) return 0;
+    if (this.getEffectiveTrackSource(instId, state) !== 'sf2') return 0;
+    const isDrumSolo = typeof state.solo === 'string' && state.solo.startsWith('drum:');
+    const audible = state.solo
+      ? (isDrumSolo ? instId === 'drums' : state.solo === instId)
+      : !(state.mute && state.mute[instId]);
+    if (!audible) return 0;
+    return state.volumes && state.volumes[instId] !== undefined ? state.volumes[instId] : 1.0;
+  }
+
   _computeStemGain(stemKey, state) {
+    if (!state || state.sourceMode !== 'tauriStems') return 0;
     const isDrumSolo = typeof state.solo === 'string' && state.solo.startsWith('drum:');
     const isAudible = (id) => {
       if (state.solo) {
         if (isDrumSolo) return id === 'drums';
         return state.solo === id;
       }
-      return !state.mute[id];
+      return !(state.mute && state.mute[id]);
     };
-    const vol = (id) => (state.volumes[id] ?? 1.0);
+    const vol = (id) => (state.volumes && state.volumes[id] !== undefined ? state.volumes[id] : 1.0);
     const mixScale = state.mixMode === 'hybrid' ? 0.85 : 1.0;
 
     // Physical DrumSep kit sub-stems: kick / snare / hihat / drums_other
     if (stemKey === 'kick' || stemKey === 'snare' || stemKey === 'hihat' || stemKey === 'drums_other') {
+      if (this.getEffectiveTrackSource('drums', state) !== 'stem') return 0;
       const subMute = (state.drumSubMute && state.drumSubMute[stemKey]) || false;
       let audible;
       if (state.solo) {
@@ -1012,42 +1220,55 @@ export class AudioEngine {
         else if (isDrumSolo) audible = state.solo === `drum:${stemKey}`;
         else audible = false;
       } else {
-        audible = !state.mute.drums && !subMute;
+        audible = !(state.mute && state.mute.drums) && !subMute;
       }
       return audible ? vol('drums') * mixScale : 0;
     }
 
+    // Shared physical `other` stem: strings / brass / woodwind / synth share ONE physical audio track.
+    // Play it AT MOST ONCE using the max volume of audible tracks routed to `'stem'`, and NEVER when
+    // all populated tracks in this group are routed to `'sf2'` or `'synth'`!
     if (stemKey === 'other') {
       if (isDrumSolo) return 0;
       const subIds = ['strings', 'brass', 'woodwind', 'synth'];
-      // Ignore empty 0-note sub-tracks (e.g. brass=0, woodwind=0) so they NEVER hold the shared
-      // physical `other` stem audible after the user mutes active tracks like synth & strings!
       const populated = subIds.filter((id) => state.notes && Array.isArray(state.notes[id]) && state.notes[id].length > 0);
       const effectiveIds = populated.length > 0 ? populated : ['synth'];
-      let activeVolSum = 0;
-      let activeCount = 0;
+      let maxVol = 0;
+      let anyStemAudible = false;
       for (const id of effectiveIds) {
-        if (isAudible(id)) {
-          activeVolSum += vol(id);
-          activeCount++;
+        if (this.getEffectiveTrackSource(id, state) === 'stem' && isAudible(id)) {
+          anyStemAudible = true;
+          const v = vol(id);
+          if (v > maxVol) maxVol = v;
         }
       }
-      if (activeCount === 0) return 0;
-      return (activeVolSum / activeCount) * (0.55 + 0.45 * (activeCount / effectiveIds.length)) * mixScale;
+      return anyStemAudible ? maxVol * mixScale : 0;
     }
+
+    if (this.getEffectiveTrackSource(stemKey, state) !== 'stem') return 0;
     return isAudible(stemKey) ? vol(stemKey) * mixScale : 0;
   }
 
   /**
-   * Live real-time Mute / Solo / Volume update on active 6-stem GainNodes with zero glitching!
+   * Live real-time Mute / Solo / Volume / Source update on BOTH AI stems & RustySynth SF2 track stems
+   * with zero re-rendering and zero glitching!
    */
   updateLiveStemGains(state) {
-    if (!this.stemNodes || !this.ctx) return;
+    if (!this.ctx) return;
     const now = this.ctx.currentTime;
-    for (const [stemKey, node] of Object.entries(this.stemNodes)) {
-      const target = state.mixMode === 'synth' ? 0 : this._computeStemGain(stemKey, state);
-      node.gain.gain.cancelScheduledValues(now);
-      node.gain.gain.setTargetAtTime(target, now, 0.02);
+    if (this.stemNodes) {
+      for (const [stemKey, node] of Object.entries(this.stemNodes)) {
+        const target = this._computeStemGain(stemKey, state);
+        node.gain.gain.cancelScheduledValues(now);
+        node.gain.gain.setTargetAtTime(target, now, 0.018);
+      }
+    }
+    if (this.sf2StemNodes) {
+      for (const [instId, node] of Object.entries(this.sf2StemNodes)) {
+        const target = this._computeSf2StemGain(instId, state);
+        node.gain.gain.cancelScheduledValues(now);
+        node.gain.gain.setTargetAtTime(target, now, 0.018);
+      }
     }
   }
 
@@ -1202,28 +1423,128 @@ export class AudioEngine {
     }
   }
 
-  _scheduleNoteOnGraph(ctx, graph, instId, note, volume, startAt, rate = 1.0, isOffline = false) {
+  /**
+   * Sanitizes erratic SFX/drum-fill pitch curves (especially cached pre-v2.6 synth partials
+   * where sub-bass impacts/noise bursts produced wild zig-zag laser glides!).
+   * Preserves genuine smooth sirens, guitar bends, and vocal slides 100%.
+   */
+  _sanitizePitchCurve(instId, baseMidi, dur, curve) {
+    if (!Array.isArray(curve) || curve.length < 2) {
+      return { curve: null, gainMul: 1.0 };
+    }
+    const offs = [];
+    for (let i = 0; i < curve.length; i++) {
+      const pt = curve[i];
+      if (pt && pt.length >= 2 && Number.isFinite(Number(pt[1]))) {
+        offs.push(Number(pt[1]));
+      }
+    }
+    if (offs.length < 2) return { curve: null, gainMul: 1.0 };
+    const lo = Math.min(...offs);
+    const hi = Math.max(...offs);
+    const span = hi - lo;
+    let totalPath = 0;
+    let maxStep = 0;
+    let reversals = 0;
+    let lastDir = 0;
+    for (let i = 1; i < offs.length; i++) {
+      const dp = offs[i] - offs[i - 1];
+      const adp = Math.abs(dp);
+      totalPath += adp;
+      if (adp > maxStep) maxStep = adp;
+      if (adp >= 0.35) {
+        const dir = dp > 0 ? 1 : -1;
+        if (lastDir !== 0 && dir !== lastDir) reversals++;
+        lastDir = dir;
+      }
+    }
+    if (instId === 'synth') {
+      const isLowRumbleSweep = (baseMidi + lo < 48) && span >= 1.2;
+      const isChaoticZigZag = span >= 1.4 && (maxStep > 3.0 || totalPath > span * 2.25 + 0.8 || reversals > Math.max(2, Math.floor(dur * 2.4)));
+      if (isLowRumbleSweep || isChaoticZigZag) {
+        // Neutralize cached sub-boom/SFX noise laser artifact cleanly
+        return { curve: null, gainMul: 0.22 };
+      }
+    } else if (maxStep > 4.5 && span > 6.0) {
+      // Clamp sudden tracking octave glitches on melodic tracks
+      return { curve: null, gainMul: 0.85 };
+    }
+    return { curve, gainMul: 1.0 };
+  }
+
+  _sf2ProgramForInst(instId, overrideProgram = null) {
+    if (Number.isInteger(overrideProgram) && overrideProgram >= 0 && overrideProgram <= 127) {
+      return overrideProgram;
+    }
+    if (instId === 'guitar') {
+      return this.guitarTone === 'clean' ? 27 : (this.guitarTone === 'high_gain' ? 30 : 29);
+    }
+    if (instId === 'bass') {
+      return this.bassTone === 'picked' ? 34 : (this.bassTone === 'drive' ? 38 : 33);
+    }
+    return (SF2_INST_CONFIG[instId] && SF2_INST_CONFIG[instId].prog) ?? 0;
+  }
+
+  _scheduleNoteOnGraph(ctx, graph, instId, note, volume, startAt, rate = 1.0, isOffline = false, opts = {}) {
     const vel = Math.max(0.01, Math.min(1.3, (note.velocity || 0.7) * Math.max(0, Math.min(1.5, volume))));
     if (vel <= 0.01) return;
     const safeRate = Math.max(0.25, Number(rate) || 1.0);
-    const register = (src, gain, stopAt, extra = null) => {
-      if (!isOffline) this._registerVoice(src, gain, stopAt, extra);
+    const register = (src, gain, stopAt, extra = null, noteOffAt = stopAt) => {
+      if (!isOffline) this._registerVoice(src, gain, stopAt, extra, noteOffAt);
     };
+
+    const rawDur = (Number(note.duration) || (instId === 'drums' ? 0.24 : 0.36)) / safeRate;
+    const midi = instId === 'drums'
+      ? Number(note.midi || drumTypeToMidi(note.type || 'hihat') || 42)
+      : Number(note.midi || 60);
+
+    const sanitized = instId === 'drums'
+      ? { curve: null, gainMul: 1.0 }
+      : this._sanitizePitchCurve(instId, midi, rawDur, note.pitch_curve || null);
+    const curve = sanitized.curve;
+    const effVel = vel * sanitized.gainMul;
+    if (effVel <= 0.012) return;
+
+    // Optional real-time WebAudio SF2 path (bypassed when caller explicitly requests lightweight `'synth'`!)
+    const allowWebSf2 = opts.forceBuiltinSynth ? false : (this.useSf2 && this.sf2Player);
+    if (allowWebSf2 && graph.instChannels && graph.instChannels[instId]) {
+      const cfg = SF2_INST_CONFIG[instId] || SF2_INST_CONFIG.piano;
+      const isDrum = instId === 'drums';
+      const prog = this._sf2ProgramForInst(instId, opts.program ?? null);
+      // No artificial 4.2s cap: preserve 6s/12s+ sustained notes faithfully up to 60s!
+      const dur = isDrum ? Math.max(0.10, rawDur) : Math.min(Math.max(rawDur, 0.05), 60.0);
+      const ok = this.sf2Player.scheduleNote(ctx, graph.instChannels[instId], {
+        bank: cfg.bank,
+        program: prog,
+        midi,
+        velocity: Math.min(1.15, effVel),
+        startAt,
+        duration: dur,
+        gainScale: cfg.gain,
+        pitchCurve: curve,
+        playbackRate: safeRate,
+        registerVoice: register,
+        isOffline,
+        isDrum
+      });
+      if (ok) return;
+    }
+
     const allowExtraVoice = isOffline || (!this.isMobile && this.activeVoices.length < this.maxVoices - 6);
-    const allowTransient = isOffline || (this.activeVoices.length < this.maxVoices - 4 && vel >= 0.30);
+    const allowTransient = isOffline || (this.activeVoices.length < this.maxVoices - 4 && effVel >= 0.28);
 
     if (instId === 'drums') {
       const type = note.type || 'hihat';
       const fx = graph.drumFxInputs;
-      const v = Math.max(0.15, vel);
+      const v = Math.max(0.15, effVel);
       if (type === 'kick') {
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
-        const stopAt = startAt + 0.30;
+        const stopAt = startAt + 0.32;
         osc.type = 'sine';
-        osc.frequency.setValueAtTime(165, startAt);
-        osc.frequency.exponentialRampToValueAtTime(46, startAt + 0.095);
-        gain.gain.setValueAtTime(0.62 * v, startAt);
+        osc.frequency.setValueAtTime(160, startAt);
+        osc.frequency.exponentialRampToValueAtTime(44, startAt + 0.105);
+        gain.gain.setValueAtTime(0.76 * v, startAt);
         gain.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.01);
         osc.connect(gain);
         gain.connect(fx.kick || fx.direct);
@@ -1237,7 +1558,7 @@ export class AudioEngine {
           click.buffer = graph.noiseBuffer;
           const cg = ctx.createGain();
           const cStop = startAt + 0.016;
-          cg.gain.setValueAtTime(0.22 * v, startAt);
+          cg.gain.setValueAtTime(0.28 * v, startAt);
           cg.gain.exponentialRampToValueAtTime(0.0001, cStop);
           click.connect(cg);
           cg.connect(fx.kickClick);
@@ -1252,7 +1573,7 @@ export class AudioEngine {
         osc.type = 'triangle';
         osc.frequency.setValueAtTime(type === 'tom_high' ? 245 : 162, startAt);
         osc.frequency.exponentialRampToValueAtTime(type === 'tom_high' ? 128 : 80, startAt + 0.16);
-        gain.gain.setValueAtTime(0.38 * v, startAt);
+        gain.gain.setValueAtTime(0.42 * v, startAt);
         gain.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.01);
         osc.connect(gain);
         gain.connect(fx.direct);
@@ -1263,8 +1584,8 @@ export class AudioEngine {
         const noise = ctx.createBufferSource();
         noise.buffer = graph.noiseBuffer;
         const ng = ctx.createGain();
-        const stopAt = startAt + 0.17;
-        ng.gain.setValueAtTime(0.32 * v, startAt);
+        const stopAt = startAt + 0.20;
+        ng.gain.setValueAtTime(0.42 * v, startAt);
         ng.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.01);
         noise.connect(ng);
         ng.connect(fx.snare);
@@ -1274,11 +1595,11 @@ export class AudioEngine {
 
         const osc = ctx.createOscillator();
         const og = ctx.createGain();
-        const oStop = startAt + 0.13;
+        const oStop = startAt + 0.14;
         osc.type = 'triangle';
-        osc.frequency.setValueAtTime(225, startAt);
+        osc.frequency.setValueAtTime(220, startAt);
         osc.frequency.exponentialRampToValueAtTime(132, startAt + 0.065);
-        og.gain.setValueAtTime(0.28 * v, startAt);
+        og.gain.setValueAtTime(0.32 * v, startAt);
         og.gain.exponentialRampToValueAtTime(0.0001, oStop - 0.01);
         osc.connect(og);
         og.connect(fx.direct);
@@ -1288,10 +1609,10 @@ export class AudioEngine {
       } else {
         const noise = ctx.createBufferSource();
         noise.buffer = graph.noiseBuffer;
-        const dur = type === 'crash' ? 0.56 : type === 'ride' ? 0.30 : 0.068;
+        const dur = type === 'crash' ? 0.92 : type === 'ride' ? 0.42 : 0.085;
         const stopAt = startAt + dur + 0.02;
         const ng = ctx.createGain();
-        ng.gain.setValueAtTime((type === 'crash' ? 0.22 : type === 'ride' ? 0.15 : 0.13) * v, startAt);
+        ng.gain.setValueAtTime((type === 'crash' ? 0.30 : type === 'ride' ? 0.20 : 0.17) * v, startAt);
         ng.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.01);
         noise.connect(ng);
         ng.connect(type === 'crash' ? fx.crash : type === 'ride' ? fx.ride : fx.hihat);
@@ -1302,32 +1623,36 @@ export class AudioEngine {
       return;
     }
 
-    const midi = Number(note.midi || 60);
     const freq = this._midiToFreq(midi);
-    const rawDur = (Number(note.duration) || 0.36) / safeRate;
-    const v = Math.max(0.12, vel);
+    const v = Math.max(0.12, effVel);
     const dest = (graph.instFxInputs && graph.instFxInputs[instId]) || graph.instChannels[instId];
-    const curve = note.pitch_curve || null;
 
+    // All melodic instruments below separate natural instrument decay from explicit note-off release
+    // at `noteOffAt = startAt + dur` — NEVER prematurely truncating 6s/12s+ long notes!
     if (instId === 'piano') {
-      const dur = Math.min(Math.max(rawDur, 0.05), 3.0);
+      const dur = Math.min(Math.max(rawDur, 0.05), 60.0);
       const osc = ctx.createOscillator();
       if (graph.waves.piano) osc.setPeriodicWave(graph.waves.piano);
       else osc.type = 'triangle';
       osc.frequency.setValueAtTime(freq, startAt);
 
       const gain = ctx.createGain();
-      const peak = 0.26 * v;
-      // Realistic pitch-dependent piano decay: lower strings sustain longer, upper keys decay crisper
-      const sustainHold = midi < 55 ? 0.56 : (midi > 76 ? 0.32 : 0.44);
-      const stopAt = startAt + dur + 0.18;
+      const peak = 0.25 * v;
+      // Natural string decay time constant by register (bass strings ring longer than treble)
+      const natTau = midi < 52 ? 3.8 : (midi > 76 ? 1.3 : 2.3);
+      const noteOffAt = startAt + dur;
+      const releaseSec = 0.16;
+      const stopAt = noteOffAt + releaseSec + 0.02;
+      const levelAtOff = Math.max(0.002, peak * Math.exp(-dur / natTau));
+
       gain.gain.setValueAtTime(0.0001, startAt);
       gain.gain.linearRampToValueAtTime(peak, startAt + 0.004);
-      gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak * sustainHold), startAt + Math.min(0.28, dur * 0.48));
-      gain.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.02);
+      gain.gain.setTargetAtTime(0.0005, startAt + 0.004, natTau);
+      gain.gain.setValueAtTime(levelAtOff, noteOffAt);
+      gain.gain.exponentialRampToValueAtTime(0.0001, noteOffAt + releaseSec);
       osc.connect(gain);
       gain.connect(dest);
-      register(osc, gain, stopAt);
+      register(osc, gain, stopAt, null, noteOffAt);
       osc.start(startAt);
       osc.stop(stopAt);
 
@@ -1341,61 +1666,65 @@ export class AudioEngine {
         hg.gain.exponentialRampToValueAtTime(0.0001, hEnd);
         ham.connect(hg);
         hg.connect(graph.extraInputs.pianoHammer);
-        register(ham, hg, hEnd + 0.004);
+        register(ham, hg, hEnd + 0.004, null, hEnd);
         ham.start(startAt);
         ham.stop(hEnd + 0.004);
       }
     } else if (instId === 'guitar') {
-      const dur = Math.min(Math.max(rawDur, 0.08), 3.0);
+      const dur = Math.min(Math.max(rawDur, 0.06), 60.0);
       const isHighGain = this.guitarTone === 'high_gain';
       const isCrunch = this.guitarTone === 'crunch';
-      // Push enough hot signal into the 2-stage tube shaper so real saturation & sustain compression engage!
-      const peak = (isHighGain ? 0.46 : (isCrunch ? 0.38 : 0.24)) * v;
-      const sustainRatio = isHighGain ? 0.90 : (isCrunch ? 0.78 : 0.48);
-      const stopAt = startAt + dur + 0.16;
+      const peak = (isHighGain ? 0.44 : (isCrunch ? 0.38 : 0.24)) * v;
+      const sustainRatio = isHighGain ? 0.88 : (isCrunch ? 0.78 : 0.46);
+      const natTau = isHighGain ? 5.5 : (isCrunch ? 3.8 : 2.2);
+      const noteOffAt = startAt + dur;
+      const releaseSec = 0.14;
+      const stopAt = noteOffAt + releaseSec + 0.02;
+      const heldEnd = Math.max(0.002, peak * sustainRatio * Math.exp(-Math.max(0, dur - 0.25) / natTau));
 
       const osc = ctx.createOscillator();
       if (graph.waves.guitar) osc.setPeriodicWave(graph.waves.guitar);
       else osc.type = 'sawtooth';
       osc.frequency.setValueAtTime(freq, startAt);
-      this._applyPitchCurve(osc, midi, startAt, dur, curve, safeRate, isHighGain || isCrunch ? 11 : 6);
+      this._applyPitchCurve(osc, midi, startAt, dur, curve, safeRate, isHighGain || isCrunch ? 10 : 5);
 
       const gain = ctx.createGain();
       gain.gain.setValueAtTime(0.0001, startAt);
       gain.gain.linearRampToValueAtTime(peak, startAt + 0.004);
-      gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak * sustainRatio), startAt + Math.min(0.28, dur * 0.45));
-      gain.gain.setValueAtTime(Math.max(0.0002, peak * sustainRatio * 0.92), startAt + Math.max(0.04, dur * 0.85));
-      gain.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.02);
+      const decayPt = startAt + Math.min(0.26, dur * 0.45);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak * sustainRatio), decayPt);
+      gain.gain.exponentialRampToValueAtTime(heldEnd, Math.max(decayPt + 0.01, noteOffAt));
+      gain.gain.exponentialRampToValueAtTime(0.0001, noteOffAt + releaseSec);
 
       osc.connect(gain);
       gain.connect(dest);
-      register(osc, gain, stopAt);
+      register(osc, gain, stopAt, null, noteOffAt);
       osc.start(startAt);
       osc.stop(stopAt);
 
-      // Second micro-detuned string/double-track oscillator (+/- 7.5 cents) for real fat growling beating!
       if (allowExtraVoice && (isHighGain || isCrunch)) {
         const osc2 = ctx.createOscillator();
         if (graph.waves.guitar) osc2.setPeriodicWave(graph.waves.guitar);
         else osc2.type = 'sawtooth';
         osc2.detune.setValueAtTime(isHighGain ? 8.5 : 6.5, startAt);
         osc2.frequency.setValueAtTime(freq, startAt);
-        this._applyPitchCurve(osc2, midi, startAt, dur, curve, safeRate, 11);
+        this._applyPitchCurve(osc2, midi, startAt, dur, curve, safeRate, 10);
 
         const g2 = ctx.createGain();
-        const pk2 = peak * (isHighGain ? 0.68 : 0.52);
+        const pk2 = peak * (isHighGain ? 0.65 : 0.52);
+        const heldEnd2 = Math.max(0.002, pk2 * sustainRatio * Math.exp(-Math.max(0, dur - 0.25) / natTau));
         g2.gain.setValueAtTime(0.0001, startAt);
         g2.gain.linearRampToValueAtTime(pk2, startAt + 0.007);
-        g2.gain.exponentialRampToValueAtTime(Math.max(0.0002, pk2 * sustainRatio), startAt + Math.min(0.30, dur * 0.48));
-        g2.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.02);
+        g2.gain.exponentialRampToValueAtTime(Math.max(0.0002, pk2 * sustainRatio), decayPt + 0.005);
+        g2.gain.exponentialRampToValueAtTime(heldEnd2, Math.max(decayPt + 0.015, noteOffAt));
+        g2.gain.exponentialRampToValueAtTime(0.0001, noteOffAt + releaseSec);
         osc2.connect(g2);
         g2.connect(dest);
-        register(osc2, g2, stopAt);
+        register(osc2, g2, stopAt, null, noteOffAt);
         osc2.start(startAt);
         osc2.stop(stopAt);
       }
 
-      // Authentic plectrum/pick attack transient burst
       if (allowTransient && graph.guitarAmp && graph.guitarAmp.pickInput) {
         const pick = ctx.createBufferSource();
         pick.buffer = graph.noiseBuffer;
@@ -1406,12 +1735,12 @@ export class AudioEngine {
         pg.gain.exponentialRampToValueAtTime(0.0001, pickEnd);
         pick.connect(pg);
         pg.connect(graph.guitarAmp.pickInput);
-        register(pick, pg, pickEnd + 0.005);
+        register(pick, pg, pickEnd + 0.005, null, pickEnd);
         pick.start(startAt);
         pick.stop(pickEnd + 0.005);
       }
     } else if (instId === 'bass') {
-      const dur = Math.min(Math.max(rawDur, 0.09), 2.8);
+      const dur = Math.min(Math.max(rawDur, 0.06), 60.0);
       const osc = ctx.createOscillator();
       if (graph.waves.bass) osc.setPeriodicWave(graph.waves.bass);
       else osc.type = 'sawtooth';
@@ -1419,59 +1748,70 @@ export class AudioEngine {
       this._applyPitchCurve(osc, midi, startAt, dur, curve, safeRate, 0);
 
       const gain = ctx.createGain();
-      const peak = 0.36 * v;
-      const stopAt = startAt + dur + 0.12;
+      const peak = 0.25 * v;
+      const noteOffAt = startAt + dur;
+      const releaseSec = 0.10;
+      const stopAt = noteOffAt + releaseSec + 0.02;
+      const natEnd = Math.max(0.003, peak * 0.76 * Math.exp(-Math.max(0, dur - 0.18) / 3.2));
       gain.gain.setValueAtTime(0.0001, startAt);
       gain.gain.linearRampToValueAtTime(peak, startAt + (this.bassTone === 'picked' ? 0.004 : 0.008));
-      gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak * 0.72), startAt + dur * 0.68);
-      gain.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.02);
+      const midPt = startAt + Math.min(0.20, dur * 0.45);
+      gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak * 0.76), midPt);
+      gain.gain.exponentialRampToValueAtTime(natEnd, Math.max(midPt + 0.01, noteOffAt));
+      gain.gain.exponentialRampToValueAtTime(0.0001, noteOffAt + releaseSec);
 
       osc.connect(gain);
       gain.connect(dest);
-      register(osc, gain, stopAt);
+      register(osc, gain, stopAt, null, noteOffAt);
       osc.start(startAt);
       osc.stop(stopAt);
     } else if (instId === 'vocals') {
-      const dur = Math.min(Math.max(rawDur, 0.14), 3.4);
+      const dur = Math.min(Math.max(rawDur, 0.08), 60.0);
       const osc = ctx.createOscillator();
       osc.type = 'sawtooth';
       osc.frequency.setValueAtTime(freq, startAt);
-      this._applyPitchCurve(osc, midi, startAt, dur, curve, safeRate, 13);
+      this._applyPitchCurve(osc, midi, startAt, dur, curve, safeRate, 12);
 
       const gain = ctx.createGain();
-      const peak = 0.25 * v;
-      const stopAt = startAt + dur + 0.16;
+      const peak = 0.24 * v;
+      const noteOffAt = startAt + dur;
+      const releaseSec = 0.16;
+      const stopAt = noteOffAt + releaseSec + 0.02;
+      const atkEnd = startAt + Math.min(0.055, dur * 0.24);
       gain.gain.setValueAtTime(0.0001, startAt);
-      gain.gain.linearRampToValueAtTime(peak, startAt + Math.min(0.055, dur * 0.24));
-      gain.gain.setValueAtTime(peak * 0.86, startAt + dur * 0.76);
-      gain.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.02);
+      gain.gain.linearRampToValueAtTime(peak, atkEnd);
+      gain.gain.setValueAtTime(peak * 0.88, Math.max(atkEnd + 0.005, noteOffAt));
+      gain.gain.exponentialRampToValueAtTime(0.0001, noteOffAt + releaseSec);
       osc.connect(gain);
       gain.connect(dest);
-      register(osc, gain, stopAt);
+      register(osc, gain, stopAt, null, noteOffAt);
       osc.start(startAt);
       osc.stop(stopAt);
     } else if (instId === 'strings') {
-      const dur = Math.min(Math.max(rawDur, 0.18), 4.5);
+      const dur = Math.min(Math.max(rawDur, 0.10), 60.0);
       const osc = ctx.createOscillator();
       if (graph.waves.strings) osc.setPeriodicWave(graph.waves.strings);
       else osc.type = 'sawtooth';
       osc.frequency.setValueAtTime(freq, startAt);
-      this._applyPitchCurve(osc, midi, startAt, dur, curve, safeRate, 9);
+      this._applyPitchCurve(osc, midi, startAt, dur, curve, safeRate, 8);
 
       const gain = ctx.createGain();
-      const peak = 0.16 * v;
-      const stopAt = startAt + dur + 0.28;
+      const peak = 0.11 * v;
+      const noteOffAt = startAt + dur;
+      const releaseSec = 0.26;
+      const stopAt = noteOffAt + releaseSec + 0.02;
+      const atkEnd = startAt + Math.min(0.12, dur * 0.30);
       gain.gain.setValueAtTime(0.0001, startAt);
-      gain.gain.linearRampToValueAtTime(peak, startAt + Math.min(0.12, dur * 0.30));
-      gain.gain.setValueAtTime(peak * 0.86, startAt + dur * 0.76);
-      gain.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.02);
+      gain.gain.linearRampToValueAtTime(peak, atkEnd);
+      gain.gain.setValueAtTime(peak * 0.88, Math.max(atkEnd + 0.005, noteOffAt));
+      gain.gain.exponentialRampToValueAtTime(0.0001, noteOffAt + releaseSec);
       osc.connect(gain);
       gain.connect(dest);
-      register(osc, gain, stopAt);
+      register(osc, gain, stopAt, null, noteOffAt);
       osc.start(startAt);
       osc.stop(stopAt);
     } else if (instId === 'brass') {
-      const dur = Math.min(Math.max(rawDur, 0.12), 2.5);
+      const dur = Math.min(Math.max(rawDur, 0.08), 60.0);
       const osc = ctx.createOscillator();
       if (graph.waves.brass) osc.setPeriodicWave(graph.waves.brass);
       else osc.type = 'sawtooth';
@@ -1479,38 +1819,43 @@ export class AudioEngine {
       this._applyPitchCurve(osc, midi, startAt, dur, curve, safeRate, 7);
 
       const gain = ctx.createGain();
-      const peak = 0.21 * v;
-      const stopAt = startAt + dur + 0.14;
+      const peak = 0.20 * v;
+      const noteOffAt = startAt + dur;
+      const releaseSec = 0.14;
+      const stopAt = noteOffAt + releaseSec + 0.02;
+      const atkEnd = startAt + Math.min(0.028, dur * 0.25);
       gain.gain.setValueAtTime(0.0001, startAt);
-      gain.gain.linearRampToValueAtTime(peak, startAt + 0.028);
-      gain.gain.setValueAtTime(peak * 0.86, startAt + dur * 0.72);
-      gain.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.02);
+      gain.gain.linearRampToValueAtTime(peak, atkEnd);
+      gain.gain.setValueAtTime(peak * 0.88, Math.max(atkEnd + 0.005, noteOffAt));
+      gain.gain.exponentialRampToValueAtTime(0.0001, noteOffAt + releaseSec);
       osc.connect(gain);
       gain.connect(dest);
-      register(osc, gain, stopAt);
+      register(osc, gain, stopAt, null, noteOffAt);
       osc.start(startAt);
       osc.stop(stopAt);
     } else if (instId === 'woodwind') {
-      const dur = Math.min(Math.max(rawDur, 0.12), 2.6);
+      const dur = Math.min(Math.max(rawDur, 0.08), 60.0);
       const osc = ctx.createOscillator();
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(freq, startAt);
-      this._applyPitchCurve(osc, midi, startAt, dur, curve, safeRate, 10);
+      this._applyPitchCurve(osc, midi, startAt, dur, curve, safeRate, 9);
 
       const gain = ctx.createGain();
-      const peak = 0.20 * v;
-      const stopAt = startAt + dur + 0.14;
+      const peak = 0.19 * v;
+      const noteOffAt = startAt + dur;
+      const releaseSec = 0.14;
+      const stopAt = noteOffAt + releaseSec + 0.02;
+      const atkEnd = startAt + Math.min(0.038, dur * 0.28);
       gain.gain.setValueAtTime(0.0001, startAt);
-      gain.gain.linearRampToValueAtTime(peak, startAt + 0.038);
-      gain.gain.setValueAtTime(peak * 0.84, startAt + dur * 0.74);
-      gain.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.02);
+      gain.gain.linearRampToValueAtTime(peak, atkEnd);
+      gain.gain.setValueAtTime(peak * 0.86, Math.max(atkEnd + 0.005, noteOffAt));
+      gain.gain.exponentialRampToValueAtTime(0.0001, noteOffAt + releaseSec);
       osc.connect(gain);
       gain.connect(dest);
-      register(osc, gain, stopAt);
+      register(osc, gain, stopAt, null, noteOffAt);
       osc.start(startAt);
       osc.stop(stopAt);
 
-      // Gentle breath-air chiff on flute/woodwind onset
       if (allowTransient && graph.extraInputs && graph.extraInputs.woodwindAir) {
         const air = ctx.createBufferSource();
         air.buffer = graph.noiseBuffer;
@@ -1521,12 +1866,12 @@ export class AudioEngine {
         ag.gain.exponentialRampToValueAtTime(0.0001, aEnd);
         air.connect(ag);
         ag.connect(graph.extraInputs.woodwindAir);
-        register(air, ag, aEnd + 0.005);
+        register(air, ag, aEnd + 0.005, null, aEnd);
         air.start(startAt);
         air.stop(aEnd + 0.005);
       }
     } else if (instId === 'synth') {
-      const dur = Math.min(Math.max(rawDur, 0.09), 3.0);
+      const dur = Math.min(Math.max(rawDur, 0.06), 60.0);
       const osc = ctx.createOscillator();
       if (graph.waves.synth) osc.setPeriodicWave(graph.waves.synth);
       else osc.type = 'sawtooth';
@@ -1534,19 +1879,21 @@ export class AudioEngine {
       this._applyPitchCurve(osc, midi, startAt, dur, curve, safeRate, 0);
 
       const gain = ctx.createGain();
-      const peak = 0.17 * v;
-      const stopAt = startAt + dur + 0.14;
+      const peak = 0.11 * v;
+      const noteOffAt = startAt + dur;
+      const releaseSec = 0.16;
+      const stopAt = noteOffAt + releaseSec + 0.02;
+      const atkEnd = startAt + Math.min(0.008, dur * 0.2);
       gain.gain.setValueAtTime(0.0001, startAt);
-      gain.gain.linearRampToValueAtTime(peak, startAt + 0.006);
-      gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak * 0.64), startAt + dur * 0.55);
-      gain.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.02);
+      gain.gain.linearRampToValueAtTime(peak, atkEnd);
+      gain.gain.setValueAtTime(peak * 0.78, Math.max(atkEnd + 0.005, noteOffAt));
+      gain.gain.exponentialRampToValueAtTime(0.0001, noteOffAt + releaseSec);
       osc.connect(gain);
       gain.connect(dest);
-      register(osc, gain, stopAt);
+      register(osc, gain, stopAt, null, noteOffAt);
       osc.start(startAt);
       osc.stop(stopAt);
 
-      // Dual-oscillator Supersaw richness (+/- 9 cents) on Desktop & offline export
       if (allowExtraVoice) {
         const osc2 = ctx.createOscillator();
         if (graph.waves.synth) osc2.setPeriodicWave(graph.waves.synth);
@@ -1555,23 +1902,29 @@ export class AudioEngine {
         osc2.frequency.setValueAtTime(freq, startAt);
         this._applyPitchCurve(osc2, midi, startAt, dur, curve, safeRate, 0);
         const g2 = ctx.createGain();
-        const pk2 = peak * 0.65;
+        const pk2 = peak * 0.45;
         g2.gain.setValueAtTime(0.0001, startAt);
-        g2.gain.linearRampToValueAtTime(pk2, startAt + 0.008);
-        g2.gain.exponentialRampToValueAtTime(Math.max(0.0002, pk2 * 0.64), startAt + dur * 0.55);
-        g2.gain.exponentialRampToValueAtTime(0.0001, stopAt - 0.02);
+        g2.gain.linearRampToValueAtTime(pk2, atkEnd + 0.002);
+        g2.gain.setValueAtTime(pk2 * 0.78, Math.max(atkEnd + 0.008, noteOffAt));
+        g2.gain.exponentialRampToValueAtTime(0.0001, noteOffAt + releaseSec);
         osc2.connect(g2);
         g2.connect(dest);
-        register(osc2, g2, stopAt);
+        register(osc2, g2, stopAt, null, noteOffAt);
         osc2.start(startAt);
         osc2.stop(stopAt);
       }
     }
   }
 
-  playNote(instId, note, volume = 1.0) {
+  playNote(instId, note, volume = 1.0, opts = {}) {
     const ctx = this.ensureCtx();
-    this._scheduleNoteOnGraph(ctx, this.liveGraph, instId, note, volume, ctx.currentTime, this.playbackRate, false);
+    this._scheduleNoteOnGraph(ctx, this.liveGraph, instId, note, volume, ctx.currentTime, this.playbackRate, false, opts);
+  }
+
+  playNoteAt(instId, note, volume = 1.0, startAt = null, rate = 1.0, opts = {}) {
+    const ctx = this.ensureCtx();
+    const when = startAt !== null ? Math.max(ctx.currentTime + 0.001, startAt) : ctx.currentTime;
+    this._scheduleNoteOnGraph(ctx, this.liveGraph, instId, note, volume, when, rate, false, opts);
   }
 
   playPiano(midi, duration = 0.5, velocity = 0.7, pitchCurve = null) {
@@ -1627,7 +1980,7 @@ export class AudioEngine {
 
     const offCtx = new OfflineAC(2, totalSamples, sr);
     const masterGain = offCtx.createGain();
-    masterGain.gain.value = 0.90;
+    masterGain.gain.value = this.masterMuted ? 0.0 : this.masterVolume;
     const limiter = offCtx.createDynamicsCompressor();
     limiter.threshold.value = -2.0;
     limiter.knee.value = 6;
@@ -1637,11 +1990,8 @@ export class AudioEngine {
     masterGain.connect(limiter);
     limiter.connect(offCtx.destination);
 
-    const useStems = state.sourceMode === 'tauriStems' && this.stemBuffers && state.mixMode !== 'synth';
-    const useSynth = state.sourceMode === 'synth'
-      || (state.sourceMode === 'tauriStems' && (state.mixMode === 'synth' || state.mixMode === 'hybrid'));
-
-    if (useStems) {
+    // 1. Physical AI/DSP stems (honors per-track `'stem'` routing + shared `other` deduplication!)
+    if (state.sourceMode === 'tauriStems' && this.stemBuffers) {
       const hasSubKit = !!(
         state.hasDrumSubStems &&
         state.drumSubStemsLoaded &&
@@ -1669,15 +2019,35 @@ export class AudioEngine {
       src.start(0);
     }
 
-    if (useSynth) {
+    // 2. Pre-rendered RustySynth SF2 per-track stems (honors per-track `'sf2'` routing!)
+    if (this.sf2StemBuffers) {
+      for (const [instId, buf] of Object.entries(this.sf2StemBuffers)) {
+        if (!buf) continue;
+        const gVal = this._computeSf2StemGain(instId, state);
+        if (gVal <= 0.001) continue;
+        const src = offCtx.createBufferSource();
+        src.buffer = buf;
+        const gain = offCtx.createGain();
+        gain.gain.value = gVal;
+        src.connect(gain);
+        gain.connect(masterGain);
+        src.start(0);
+      }
+    }
+
+    // 3. Per-track WebAudio synth (or WebAudio SF2 fallback for `'sf2'` tracks without a pre-rendered stem)
+    const instIds = ['piano', 'guitar', 'bass', 'vocals', 'strings', 'brass', 'woodwind', 'synth', 'drums'];
+    const scheduledTracks = instIds.filter((id) => this.shouldScheduleNoteForTrack(id, state));
+    if (scheduledTracks.length > 0) {
       const graph = this._createStudioSynthGraph(offCtx, masterGain);
-      const gainScale = (state.sourceMode === 'tauriStems' && state.mixMode === 'hybrid') ? 0.38 : 1.0;
-      const instIds = ['piano', 'guitar', 'bass', 'vocals', 'strings', 'brass', 'woodwind', 'synth', 'drums'];
-      for (const id of instIds) {
+      for (const id of scheduledTracks) {
         if (isTrackAudibleFn && !isTrackAudibleFn(id)) continue;
+        const effSrc = this.getEffectiveTrackSource(id, state);
+        const gainScale = (effSrc === 'stem' && state.mixMode === 'hybrid') ? 0.38 : 1.0;
         const arr = (state.notes && state.notes[id]) || [];
         const vol = (state.volumes && state.volumes[id] !== undefined ? state.volumes[id] : 1.0) * gainScale;
         if (vol <= 0.005) continue;
+        const progOverride = state.trackPrograms && state.trackPrograms[id] !== undefined ? state.trackPrograms[id] : null;
         for (let i = 0; i < arr.length; i++) {
           const n = arr[i];
           if (id === 'drums') {
@@ -1687,7 +2057,10 @@ export class AudioEngine {
           }
           const t0 = Math.max(0, Number(n.time) || 0);
           if (t0 > dur + 0.5) continue;
-          this._scheduleNoteOnGraph(offCtx, graph, id, n, vol, t0, 1.0, true);
+          this._scheduleNoteOnGraph(offCtx, graph, id, n, vol, t0, 1.0, true, {
+            forceBuiltinSynth: effSrc === 'synth',
+            program: progOverride
+          });
         }
       }
     }

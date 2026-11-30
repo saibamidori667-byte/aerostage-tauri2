@@ -15,6 +15,7 @@ import {
 } from './instruments.js';
 import { parseMidiFile, exportSongToMidiBytes } from './midi.js';
 import { AudioEngine, analyzeAudioBufferLocal } from './audioEngine.js';
+import { AudioClockScheduler } from './audioScheduler.js';
 import { Stage3D } from './stage3d.js';
 import { Daw2DView } from './daw2d.js';
 import { RipxRibbonView } from './ripxView.js';
@@ -77,6 +78,23 @@ const state = {
   localGpuAutoStop: savedEngineCfg.localGpuAutoStop !== false,
   guitarTone: GUITAR_TONE_PRESETS[savedEngineCfg.guitarTone] ? savedEngineCfg.guitarTone : 'crunch',
   bassTone: BASS_TONE_PRESETS[savedEngineCfg.bassTone] ? savedEngineCfg.bassTone : 'finger',
+  masterVolume: Number.isFinite(Number(savedEngineCfg.masterVolume))
+    ? Math.max(0, Math.min(1.25, Number(savedEngineCfg.masterVolume)))
+    : 0.82,
+  masterMuted: !!savedEngineCfg.masterMuted,
+  sf2Selection: savedEngineCfg.sf2Selection || 'auto', // 'auto' | 'builtin_synth' | entry.id
+  sf2Catalog: [],
+  activeSf2Id: null,
+  sf2TrackCacheKeys: {},
+  quantizeStrength: Number.isFinite(Number(savedEngineCfg.quantizeStrength))
+    ? Math.max(0, Math.min(1, Number(savedEngineCfg.quantizeStrength)))
+    : 0,
+  trackSources: Object.fromEntries(INSTRUMENTS.map((i) => [i.id, 'stem'])),
+  trackPrograms: Object.assign(
+    { piano: 0, guitar: 29, bass: 33, vocals: 52, strings: 48, brass: 61, woodwind: 73, synth: 81, drums: 0 },
+    savedEngineCfg.trackPrograms || {}
+  ),
+  rawNotes: createEmptyNotes(),
   mute: Object.fromEntries(INSTRUMENTS.map((i) => [i.id, false])),
   drumSubMute: { kick: false, snare: false, hihat: false, drums_other: false },
   hasDrumSubStems: false,
@@ -119,6 +137,11 @@ function saveEngineConfig() {
       localGpuAutoStop: state.localGpuAutoStop,
       guitarTone: state.guitarTone,
       bassTone: state.bassTone,
+      masterVolume: state.masterVolume,
+      masterMuted: state.masterMuted,
+      sf2Selection: state.sf2Selection,
+      quantizeStrength: state.quantizeStrength,
+      trackPrograms: state.trackPrograms,
       autoRotate: state.autoRotate,
       autoPauseOnBackground: state.autoPauseOnBackground
     }));
@@ -320,7 +343,18 @@ const els = {
   engineSelect: $('engine-select'),
   thermalSelect: $('thermal-select'),
   importOnnxBtn: $('import-onnx-btn'),
+  sf2Select: $('sf2-select'),
+  sf2StatusBadge: $('sf2-status-badge'),
+  importSf2PackBtn: $('import-sf2-pack-btn'),
   importSf2Btn: $('import-sf2-btn'),
+  quantizeSelect: $('quantize-select'),
+  masterMuteBtn: $('master-mute-btn'),
+  iconVolOn: $('icon-vol-on'),
+  iconVolOff: $('icon-vol-off'),
+  masterVolSlider: $('master-vol-slider'),
+  masterVolLabel: $('master-vol-label'),
+  settingsMasterVolSlider: $('settings-master-vol-slider'),
+  settingsMasterVolLabel: $('settings-master-vol-label'),
   volumeSlidersGrid: $('volume-sliders-grid'),
   resetMixBtn: $('reset-mix-btn'),
   autoRotateToggle: $('auto-rotate-toggle'),
@@ -725,6 +759,55 @@ const ripxView = new RipxRibbonView(
 // =============================================================================
 const leds = {};
 
+const SHARED_OTHER_TRACKS = new Set(['strings', 'brass', 'woodwind', 'synth']);
+
+const TRACK_GM_CHOICES = {
+  piano: [
+    [0, '大钢琴 (GM0)'], [1, '亮钢琴 (GM1)'], [4, '电钢琴 (GM4)'], [6, '羽管键琴 (GM6)']
+  ],
+  guitar: [
+    [29, '过载电吉他 (GM29)'], [30, '失真电吉他 (GM30)'], [27, '清音电吉他 (GM27)'],
+    [25, '钢弦木吉他 (GM25)'], [24, '尼龙木吉他 (GM24)']
+  ],
+  bass: [
+    [33, '指弹电贝斯 (GM33)'], [34, '拨片贝斯 (GM34)'], [38, '合成/失真贝斯 (GM38)'], [32, '原声贝斯 (GM32)']
+  ],
+  vocals: [
+    [52, '人声合唱 Aahs (GM52)'], [53, '人声 Oohs (GM53)'], [54, '合成人声 (GM54)'], [73, '长笛代唱 (GM73)']
+  ],
+  strings: [
+    [48, '弦乐群奏 (GM48)'], [49, '柔缓弦乐 (GM49)'], [89, '温暖合成垫 (GM89)'],
+    [18, '摇滚风琴 (GM18)'], [81, '锯齿主音 (GM81)']
+  ],
+  brass: [
+    [61, '铜管群奏 (GM61)'], [56, '小号 (GM56)'], [62, '合成铜管 (GM62)']
+  ],
+  woodwind: [
+    [73, '长笛 (GM73)'], [71, '单簧管 (GM71)'], [68, '双簧管 (GM68)']
+  ],
+  synth: [
+    [81, '锯齿主音 (GM81)'], [80, '方波主音 (GM80)'], [89, '温暖合成垫 (GM89)'],
+    [18, '摇滚风琴 (GM18)'], [48, '弦乐群奏 (GM48)'], [30, '失真电吉他 (GM30)']
+  ],
+  drums: [[0, 'GM 标准鼓组']]
+};
+
+function syncTrackSourceSelectsUI() {
+  if (!els.volumeSlidersGrid) return;
+  const hasStems = state.sourceMode === 'tauriStems';
+  els.volumeSlidersGrid.querySelectorAll('[data-track-source]').forEach((sel) => {
+    const id = sel.getAttribute('data-track-source');
+    const stemOpt = sel.querySelector('option[value="stem"]');
+    if (stemOpt) stemOpt.disabled = !hasStems;
+    const eff = audio.getEffectiveTrackSource(id, state);
+    sel.value = hasStems ? (state.trackSources[id] || eff) : (eff === 'stem' ? 'synth' : eff);
+  });
+  els.volumeSlidersGrid.querySelectorAll('[data-track-prog]').forEach((sel) => {
+    const id = sel.getAttribute('data-track-prog');
+    if (state.trackPrograms[id] !== undefined) sel.value = String(state.trackPrograms[id]);
+  });
+}
+
 function buildInstrumentMixerUI() {
   els.instPillsWrap.innerHTML = '';
   els.volumeSlidersGrid.innerHTML = '';
@@ -771,14 +854,33 @@ function buildInstrumentMixerUI() {
       showToast(state.solo ? `独奏模式：${inst.name}` : '已退出独奏模式');
     });
 
-    // Settings drawer volume slider
+    // Settings drawer per-track source + GM timbre + volume control row
+    const gmOpts = (TRACK_GM_CHOICES[inst.id] || [[0, '默认']])
+      .map(([p, name]) => `<option value="${p}"${state.trackPrograms[inst.id] === p ? ' selected' : ''}>${name}</option>`)
+      .join('');
+    const sharedBadge = SHARED_OTHER_TRACKS.has(inst.id)
+      ? '<span class="text-[9px] px-1 py-0.5 rounded bg-slate-800 text-slate-400 shrink-0" title="AI 6轨分离下弦乐/铜管/木管/合成器共用同一条 other 物理原声，不会重复叠加">共享other</span>'
+      : '';
     const row = document.createElement('div');
-    row.className = 'flex items-center gap-2 bg-slate-900/70 rounded-xl px-2.5 py-1.5 border border-slate-800';
+    row.className = 'flex flex-wrap items-center gap-1.5 bg-slate-900/70 rounded-xl px-2.5 py-1.5 border border-slate-800';
     row.innerHTML = `
-      <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${inst.color}"></span>
-      <span class="text-slate-200 w-12 shrink-0">${inst.name}</span>
-      <input type="range" min="0" max="150" step="5" value="100" data-vol-inst="${inst.id}" class="vol-slider flex-1 cursor-pointer" />
-      <span data-vol-label="${inst.id}" class="font-mono text-[10px] text-slate-400 w-9 text-right">100%</span>
+      <div class="flex items-center gap-1.5 min-w-[76px]">
+        <span class="w-2.5 h-2.5 rounded-full shrink-0" style="background:${inst.color}"></span>
+        <span class="text-slate-200 font-medium">${inst.name}</span>
+        ${sharedBadge}
+      </div>
+      <select data-track-source="${inst.id}" class="bg-slate-950/90 text-slate-200 rounded-lg px-1.5 py-0.5 border border-slate-700 text-[10px] cursor-pointer" title="选择该轨音源（仅播所选来源，不叠加）">
+        <option value="stem">原声分轨</option>
+        <option value="sf2">SF2 采样</option>
+        <option value="synth">轻量合成</option>
+      </select>
+      <select data-track-prog="${inst.id}" class="bg-slate-950/90 text-slate-300 rounded-lg px-1.5 py-0.5 border border-slate-700 text-[10px] cursor-pointer max-w-[125px]${inst.id === 'drums' ? ' opacity-60' : ''}" ${inst.id === 'drums' ? 'disabled' : ''} title="选择该轨 SF2 / MIDI 乐器音色">
+        ${gmOpts}
+      </select>
+      <div class="flex items-center gap-1.5 flex-1 min-w-[90px]">
+        <input type="range" min="0" max="150" step="5" value="100" data-vol-inst="${inst.id}" class="vol-slider flex-1 cursor-pointer" />
+        <span data-vol-label="${inst.id}" class="font-mono text-[10px] text-slate-400 w-8 text-right">100%</span>
+      </div>
     `;
     els.volumeSlidersGrid.appendChild(row);
   }
@@ -793,6 +895,51 @@ function buildInstrumentMixerUI() {
       audio.updateLiveStemGains(state);
     });
   });
+
+  els.volumeSlidersGrid.querySelectorAll('[data-track-source]').forEach((sel) => {
+    sel.addEventListener('change', async (e) => {
+      const id = sel.getAttribute('data-track-source');
+      const val = e.target.value;
+      if (val === 'stem' && state.sourceMode !== 'tauriStems') {
+        sel.value = state.trackSources[id] || 'synth';
+        showToast('当前曲目没有 AI 原声分轨，仅支持 SF2 或轻量合成');
+        return;
+      }
+      state.trackSources[id] = val;
+      if (val === 'sf2') {
+        await ensureRustySynthSf2Tracks([id], false);
+      }
+      audio.updateLiveStemGains(state);
+      updateMixModeUI();
+      if (state.playing) {
+        const cur = getAuthoritativeSongTime();
+        const anchor = audio.startExternal(state.sourceMode, cur, state.playbackRate, state, els.hiddenVideo);
+        audioScheduler.start(cur, state.playbackRate, anchor);
+      }
+    });
+  });
+
+  els.volumeSlidersGrid.querySelectorAll('[data-track-prog]').forEach((sel) => {
+    sel.addEventListener('change', async (e) => {
+      const id = sel.getAttribute('data-track-prog');
+      const prog = parseInt(e.target.value, 10);
+      if (!Number.isFinite(prog)) return;
+      state.trackPrograms[id] = prog;
+      if (id === 'guitar') {
+        state.guitarTone = prog === 27 ? 'clean' : (prog === 30 ? 'high_gain' : 'crunch');
+        audio.setGuitarTone(state.guitarTone);
+        if (els.guitarToneSelect) els.guitarToneSelect.value = state.guitarTone;
+      } else if (id === 'bass') {
+        state.bassTone = prog === 34 ? 'picked' : (prog === 38 ? 'drive' : 'finger');
+        audio.setBassTone(state.bassTone);
+        if (els.bassToneSelect) els.bassToneSelect.value = state.bassTone;
+      }
+      saveEngineConfig();
+      await invalidateAndRefreshSf2Tracks([id], false);
+    });
+  });
+
+  syncTrackSourceSelectsUI();
 }
 
 function syncTrackButtonsUI() {
@@ -846,17 +993,135 @@ function updateLoopUI() {
   }
 }
 
+function syncMasterVolumeUI() {
+  const pct = Math.round((state.masterVolume ?? 0.82) * 100);
+  const effectivePct = state.masterMuted ? 0 : pct;
+  if (els.masterVolSlider) els.masterVolSlider.value = String(effectivePct);
+  if (els.masterVolLabel) els.masterVolLabel.textContent = `${effectivePct}%`;
+  if (els.settingsMasterVolSlider) els.settingsMasterVolSlider.value = String(effectivePct);
+  if (els.settingsMasterVolLabel) els.settingsMasterVolLabel.textContent = `${effectivePct}%`;
+  const muted = state.masterMuted || pct <= 0;
+  if (els.iconVolOn) els.iconVolOn.classList.toggle('hidden', muted);
+  if (els.iconVolOff) els.iconVolOff.classList.toggle('hidden', !muted);
+}
+
 function updateMixModeUI() {
   const show = state.sourceMode === 'tauriStems';
   els.mixModeBtn.classList.toggle('hidden', !show);
   if (!show) return;
-  const labels = { stems: 'AI原声分轨', synth: '9乐器合成', hybrid: '原声+合成' };
-  els.mixModeBtn.textContent = labels[state.mixMode] || 'AI原声分轨';
+  const srcs = new Set(INSTRUMENTS.map((i) => audio.getEffectiveTrackSource(i.id, state)));
+  if (srcs.size > 1) {
+    els.mixModeBtn.textContent = '逐轨混搭';
+    return;
+  }
+  const only = srcs.values().next().value;
+  if (only === 'stem') els.mixModeBtn.textContent = 'AI原声分轨';
+  else if (only === 'sf2') els.mixModeBtn.textContent = (audio.sf2StemBuffers || audio.hasActiveSf2()) ? 'SF2采样音源' : '轻量合成(回退)';
+  else els.mixModeBtn.textContent = '内置轻量合成';
+}
+
+function getAuthoritativeSongTime() {
+  if (!state.playing) return state.currentTime;
+  if (state.sourceMode === 'videoStream' && els.hiddenVideo) {
+    return els.hiddenVideo.currentTime || 0;
+  }
+  if (state.sourceMode === 'audioBuffer') {
+    return audio.getExternalPlaybackTime(state.sourceMode, els.hiddenVideo, state.currentTime);
+  }
+  return audioScheduler.getCurrentSongTime();
+}
+
+const audioScheduler = new AudioClockScheduler({
+  getNowSec: () => audio.ensureCtx().currentTime,
+  getState: () => state,
+  isTrackNoteScheduled: (instId, st) => audio.shouldScheduleNoteForTrack(instId, st),
+  scheduleNoteAt: (instId, note, whenSec, rate) => {
+    if (instId === 'drums') {
+      const piece = note.type === 'kick' ? 'kick' : (note.type === 'snare' ? 'snare' : 'hihat');
+      if (state.drumSubMute && state.drumSubMute[piece]) return;
+      if (typeof state.solo === 'string' && state.solo.startsWith('drum:') && state.solo !== `drum:${piece}`) return;
+    }
+    const effSrc = audio.getEffectiveTrackSource(instId, state);
+    const gainScale = (effSrc === 'stem' && state.mixMode === 'hybrid') ? 0.38 : 1.0;
+    const vol = (state.volumes[instId] ?? 1.0) * gainScale;
+    audio.playNoteAt(instId, note, vol, whenSec, rate, {
+      forceBuiltinSynth: effSrc === 'synth',
+      program: state.trackPrograms[instId]
+    });
+  },
+  stopAllVoices: () => audio.stopAllSynthVoices(),
+  onLoopWrap: (targetA) => seekTo(targetA),
+  onSongEnded: () => {
+    state.currentTime = state.duration;
+    pausePlayback();
+  }
+});
+
+function cloneTrackNotes(notesMap) {
+  const out = createEmptyNotes();
+  for (const inst of INSTRUMENTS) {
+    out[inst.id] = (notesMap[inst.id] || []).map((n) => {
+      const copy = Object.assign({}, n);
+      if (Array.isArray(n.pitch_curve)) copy.pitch_curve = n.pitch_curve.map((pt) => pt.slice());
+      if (Array.isArray(n.amplitude_envelope)) copy.amplitude_envelope = n.amplitude_envelope.map((pt) => pt.slice());
+      return copy;
+    });
+  }
+  return out;
+}
+
+function quantizeTrackNotesFromRaw(rawMap, bpm, beatOffset, strength) {
+  const q = Math.max(0, Math.min(1, Number(strength) || 0));
+  if (q <= 0.001) return cloneTrackNotes(rawMap);
+  const stepSec = 60.0 / Math.max(40, Math.min(240, Number(bpm) || 120)) / 4.0; // 1/16th grid
+  const offset = Number(beatOffset) || 0;
+  const snap = (t) => {
+    const k = Math.round((t - offset) / stepSec);
+    const gridT = Math.max(0, offset + k * stepSec);
+    return t + (gridT - t) * q;
+  };
+  const out = createEmptyNotes();
+  for (const inst of INSTRUMENTS) {
+    const isDrum = inst.id === 'drums';
+    const minDur = inst.id === 'piano' ? 0.04 : 0.065;
+    out[inst.id] = (rawMap[inst.id] || []).map((n) => {
+      const copy = Object.assign({}, n);
+      const t0 = Math.max(0, snap(Number(n.time) || 0));
+      copy.time = Number(t0.toFixed(4));
+      if (!isDrum) {
+        const end0 = (Number(n.time) || 0) + Math.max(minDur, Number(n.duration) || 0.2);
+        const end1 = Math.max(t0 + minDur, snap(end0));
+        copy.duration = Number((end1 - t0).toFixed(4));
+      }
+      if (Array.isArray(n.pitch_curve)) copy.pitch_curve = n.pitch_curve.map((pt) => pt.slice());
+      if (Array.isArray(n.amplitude_envelope)) copy.amplitude_envelope = n.amplitude_envelope.map((pt) => pt.slice());
+      return copy;
+    }).sort((a, b) => a.time - b.time);
+  }
+  return out;
+}
+
+async function applyQuantizeToActiveSong(silent = false) {
+  state.notes = quantizeTrackNotesFromRaw(state.rawNotes, state.bpm, state.beatOffset, state.quantizeStrength);
+  resetPlayedFlags(state.currentTime);
+  audioScheduler.resetCursors(state.currentTime);
+  ripxView.clearSelection();
+  ripxView.syncLayersPanel();
+  const sf2Ids = INSTRUMENTS.map((i) => i.id).filter((id) => audio.getEffectiveTrackSource(id, state) === 'sf2');
+  if (sf2Ids.length > 0) {
+    await invalidateAndRefreshSf2Tracks(sf2Ids, true);
+  }
+  if (!silent) {
+    const pct = Math.round(state.quantizeStrength * 100);
+    showToast(pct <= 0 ? '已切换至「忠实还原」（0% 量化，原始演奏时间）' : `已切换至「整理乐谱」（${pct}% 1/16 量化，可随时无损还原）`);
+  }
 }
 
 function pausePlayback() {
   if (!state.playing) return;
+  state.currentTime = getAuthoritativeSongTime();
   state.playing = false;
+  audioScheduler.stop(true);
   audio.stopAllExternal(els.hiddenVideo);
   updatePlayButtonUI();
   syncMediaSession();
@@ -870,9 +1135,8 @@ function startPlayback() {
     resetPlayedFlags(0);
   }
   state.playing = true;
-  if (state.sourceMode !== 'synth') {
-    audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
-  }
+  const anchor = audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
+  audioScheduler.start(state.currentTime, state.playbackRate, anchor);
   updatePlayButtonUI();
   syncMediaSession();
 }
@@ -885,8 +1149,12 @@ function togglePlay() {
 function seekTo(sec) {
   state.currentTime = Math.max(0, Math.min(state.duration, sec));
   resetPlayedFlags(state.currentTime);
-  if (state.playing && state.sourceMode !== 'synth') {
-    audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
+  if (state.playing) {
+    audioScheduler.stop(true);
+    const anchor = audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
+    audioScheduler.start(state.currentTime, state.playbackRate, anchor);
+  } else {
+    audioScheduler.seek(state.currentTime, false);
   }
   els.seekSlider.value = state.currentTime;
   els.timeCurrent.textContent = formatTime(state.currentTime);
@@ -895,30 +1163,45 @@ function seekTo(sec) {
 
 function applyLoadedSong({ notes, duration, bpm, beatOffset = 0, title, sourceMode, badgeText }) {
   state.playing = false;
+  audioScheduler.stop(true);
   audio.stopAllExternal(els.hiddenVideo);
+  audio.releaseSf2StemBuffers();
+  state.sf2TrackCacheKeys = {};
   state.sourceMode = sourceMode;
   state.loopA = null;
   state.loopB = null;
   updateLoopUI();
 
   for (const inst of INSTRUMENTS) {
-    const arr = notes[inst.id] || [];
+    const arr = (notes[inst.id] || []).slice();
     arr.sort((a, b) => a.time - b.time);
-    state.notes[inst.id] = arr;
+    state.rawNotes[inst.id] = arr;
   }
   state.duration = Math.max(1, duration || 20);
   state.bpm = Math.round(bpm || 120);
   state.beatOffset = Number(beatOffset) || 0;
+  state.notes = quantizeTrackNotesFromRaw(state.rawNotes, state.bpm, state.beatOffset, state.quantizeStrength);
+
+  // Default single source per track (never double-stacks stem + synth!)
+  const defaultSrc = sourceMode === 'tauriStems'
+    ? (state.mixMode === 'synth' ? 'sf2' : 'stem')
+    : (state.sf2Selection === 'builtin_synth' ? 'synth' : 'sf2');
+  for (const inst of INSTRUMENTS) {
+    state.trackSources[inst.id] = defaultSrc;
+  }
+
   state.title = decodeDisplayTitle(title || '本地曲目');
-  state.fullModeBadge = badgeText || '内置 9 轨合成';
+  state.fullModeBadge = badgeText || '内置轻量合成';
   state.shortModeBadge = makeShortModeBadge(state.fullModeBadge);
   state.currentTime = 0;
   state.daw.scrollX = 0;
   state.ripx.scrollX = 0;
   resetPlayedFlags(0);
+  audioScheduler.resetCursors(0);
   ripxView.autoCenterPitch();
   ripxView.clearSelection();
   syncTrackButtonsUI();
+  syncTrackSourceSelectsUI();
 
   els.seekSlider.max = state.duration;
   els.seekSlider.value = 0;
@@ -930,6 +1213,9 @@ function applyLoadedSong({ notes, duration, bpm, beatOffset = 0, title, sourceMo
   updateMixModeUI();
   updatePlayButtonUI();
   syncMediaSession();
+  if (typeof syncSoundFontForCurrentSong === 'function') {
+    void syncSoundFontForCurrentSong(true);
+  }
 }
 
 function rebuildSongSelectDropdown() {
@@ -1295,6 +1581,334 @@ async function importModelPackFromPath(selectedPath) {
   } catch (err) {
     hideAnalyzeOverlay();
     showToast(`模型导入失败：${err}`, 5200);
+  }
+}
+
+// =============================================================================
+// 5B. REAL-TIME SOUNDFONT2 (.SF2) DISCOVERY, PLATFORM AUTO-SELECT & IMPORT
+// =============================================================================
+let sf2LoadSeq = 0;
+
+function pickAutoSoundFont(catalog, notes) {
+  if (!catalog || catalog.length === 0) return null;
+  const mobile = audio.isMobile;
+  if (mobile) {
+    // Mobile: prefer built-in/compact SF2 (<= 12 MB) for instant startup & low RAM
+    const compact = catalog.find((c) => c.tier === 'compact' || (Number(c.size_mb) > 0 && Number(c.size_mb) <= 12));
+    if (compact) return compact;
+    return catalog.slice().sort((a, b) => (a.size_mb || 0) - (b.size_mb || 0))[0];
+  }
+
+  // Desktop: inspect active song profile to choose the most expressive studio bank!
+  const gCount = (notes && notes.guitar ? notes.guitar.length : 0);
+  const dCount = (notes && notes.drums ? notes.drums.length : 0);
+  const pCount = (notes && notes.piano ? notes.piano.length : 0);
+  const isRockHeavy = gCount >= 20 && dCount >= 20 && (state.guitarTone !== 'clean' || gCount >= pCount);
+
+  if (isRockHeavy) {
+    const rockBank = catalog.find((c) => c.style === 'rock');
+    if (rockBank) return rockBank;
+  }
+  const studioAllround = catalog.find((c) => c.style === 'allround' || c.file_name.toLowerCase().includes('generaluser'));
+  if (studioAllround) return studioAllround;
+  const hdOrStudio = catalog.find((c) => c.tier === 'hd' || c.tier === 'studio');
+  if (hdOrStudio) return hdOrStudio;
+  return catalog[0];
+}
+
+function rebuildSf2SelectUI() {
+  if (!els.sf2Select) return;
+  const prev = state.sf2Selection || 'auto';
+  els.sf2Select.innerHTML = '';
+
+  const optAuto = document.createElement('option');
+  optAuto.value = 'auto';
+  optAuto.textContent = audio.isMobile
+    ? '自动选择（优先内置轻量 SF2 · 省内存）'
+    : '自动选择（按曲风优选录音室 SF2 音色库）';
+  els.sf2Select.appendChild(optAuto);
+
+  for (const entry of state.sf2Catalog) {
+    const opt = document.createElement('option');
+    opt.value = entry.id;
+    const tag = entry.source === 'user' ? '已导入' : (entry.source === 'builtin' ? '手机内置' : '软件内置');
+    const mb = entry.size_mb ? ` · ${Number(entry.size_mb).toFixed(1)} MB` : '';
+    opt.textContent = `${entry.name} [${tag}${mb}]`;
+    els.sf2Select.appendChild(opt);
+  }
+
+  const optSynth = document.createElement('option');
+  optSynth.value = 'builtin_synth';
+  optSynth.textContent = '仅使用内置 WebAudio 物理合成器（零内存）';
+  els.sf2Select.appendChild(optSynth);
+
+  const validVals = new Set(Array.from(els.sf2Select.options).map((o) => o.value));
+  els.sf2Select.value = validVals.has(prev) ? prev : 'auto';
+}
+
+function updateSf2StatusBadge(text, active = false) {
+  if (!els.sf2StatusBadge) return;
+  els.sf2StatusBadge.textContent = text;
+  els.sf2StatusBadge.className = active
+    ? 'text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200 border border-amber-400/35 truncate max-w-[200px]'
+    : 'text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 truncate max-w-[200px]';
+}
+
+async function discoverAvailableSoundFonts() {
+  const merged = [];
+  const seenFiles = new Set();
+
+  if (isTauriApp) {
+    try {
+      const list = await window.__TAURI__.core.invoke('list_soundfonts');
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          const key = String(item.file_name || '').toLowerCase();
+          if (key && !seenFiles.has(key)) {
+            seenFiles.add(key);
+            merged.push(item);
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  // Also check APK / web built-in /soundfonts/manifest.json (Android mobile built-in TimGM6mb!)
+  try {
+    const resp = await fetch('/soundfonts/manifest.json');
+    if (resp.ok) {
+      const arr = await resp.json();
+      if (Array.isArray(arr)) {
+        for (const item of arr) {
+          const key = String(item.file_name || '').toLowerCase();
+          if (key && !seenFiles.has(key)) {
+            seenFiles.add(key);
+            merged.push(item);
+          }
+        }
+      }
+    }
+  } catch (_) {}
+
+  state.sf2Catalog = merged;
+  rebuildSf2SelectUI();
+  return merged;
+}
+
+async function maybeExtractMobileBuiltinSf2() {
+  if (!isTauriApp) return;
+  try {
+    const resp = await fetch('/soundfonts/manifest.json');
+    if (!resp.ok) return;
+    const arr = await resp.json();
+    if (!Array.isArray(arr) || arr.length === 0) return;
+    const existing = await window.__TAURI__.core.invoke('list_soundfonts').catch(() => []);
+    const existingSet = new Set((existing || []).map((e) => String(e.file_name || '').toLowerCase()));
+    const BaseDir = (window.__TAURI__.fs && window.__TAURI__.fs.BaseDirectory)
+      || (window.__TAURI__.path && window.__TAURI__.path.BaseDirectory);
+    if (!BaseDir || BaseDir.AppData === undefined) return;
+    for (const item of arr) {
+      const fn = String(item.file_name || '');
+      if (!fn || existingSet.has(fn.toLowerCase()) || !item.url) continue;
+      const r = await fetch(item.url);
+      if (!r.ok) continue;
+      const bytes = new Uint8Array(await r.arrayBuffer());
+      try {
+        await window.__TAURI__.fs.mkdir('soundfonts', { baseDir: BaseDir.AppData, recursive: true });
+      } catch (_) {}
+      await window.__TAURI__.fs.writeFile(`soundfonts/${fn}`, bytes, { baseDir: BaseDir.AppData });
+    }
+  } catch (_) {}
+}
+
+let sf2RenderSeq = 0;
+
+/**
+ * Renders requested tracks via Rust RustySynth with deterministic content-hashed caching,
+ * decoding ONLY newly changed tracks into `audio.sf2StemBuffers` while keeping all other
+ * tracks untouched. Mute / solo / volume sliders never trigger re-rendering!
+ */
+async function ensureRustySynthSf2Tracks(instIds, silent = true) {
+  if (!isTauriApp || state.sf2Selection === 'builtin_synth') return false;
+  const activeMeta = audio.getActiveSf2Meta();
+  const sf2Path = activeMeta && activeMeta.path ? activeMeta.path : '';
+  if (!sf2Path) return false;
+
+  const wanted = (instIds && instIds.length ? instIds : INSTRUMENTS.map((i) => i.id)).filter((id) => {
+    const list = state.notes && state.notes[id];
+    return Array.isArray(list) && list.length > 0 && audio.getEffectiveTrackSource(id, state) === 'sf2';
+  });
+  if (wanted.length === 0) return true;
+
+  const seq = ++sf2RenderSeq;
+  const tracksPayload = wanted.map((id) => ({
+    inst_id: id,
+    program: state.trackPrograms[id] ?? 0,
+    duration: state.duration,
+    notes: id === 'drums' ? [] : (state.notes[id] || []),
+    drums: id === 'drums' ? (state.notes.drums || []) : []
+  }));
+
+  try {
+    if (!silent) updateSf2StatusBadge(`RustySynth 渲染 ${wanted.length} 轨...`, false);
+    const rendered = await window.__TAURI__.core.invoke('render_sf2_tracks', {
+      sf2Path,
+      tracks: tracksPayload
+    });
+    if (seq !== sf2RenderSeq) return false;
+
+    const ctx = audio.ensureCtx();
+    let decodedCount = 0;
+    for (const item of rendered || []) {
+      if (state.sf2TrackCacheKeys[item.inst_id] === item.cache_key && audio.hasSf2StemBuffer(item.inst_id)) {
+        continue;
+      }
+      const url = window.__TAURI__.core.convertFileSrc(item.wav_path);
+      const resp = await fetch(url);
+      if (!resp.ok) continue;
+      const buf = await ctx.decodeAudioData(await resp.arrayBuffer());
+      if (seq !== sf2RenderSeq) return false;
+      audio.setSf2StemBuffer(item.inst_id, buf);
+      state.sf2TrackCacheKeys[item.inst_id] = item.cache_key;
+      decodedCount++;
+    }
+
+    const shortName = (activeMeta.file_name || 'SF2').replace(/\.sf2$/i, '');
+    const mb = activeMeta.size_mb ? ` (${Number(activeMeta.size_mb).toFixed(1)}MB)` : '';
+    updateSf2StatusBadge(`RustySynth: ${shortName}${mb}`, true);
+    updateMixModeUI();
+    if (decodedCount > 0 && state.playing) {
+      const cur = getAuthoritativeSongTime();
+      const anchor = audio.startExternal(state.sourceMode, cur, state.playbackRate, state, els.hiddenVideo);
+      audioScheduler.start(cur, state.playbackRate, anchor);
+    }
+    return true;
+  } catch (err) {
+    console.warn('[SF2 RustySynth] per-track render failed, keeping lightweight fallback:', err);
+    if (!silent) showToast(`SF2 逐轨渲染失败（已自动回退轻量合成）：${err}`, 4000);
+    return false;
+  }
+}
+
+async function invalidateAndRefreshSf2Tracks(instIds, silent = true) {
+  for (const id of instIds) {
+    delete state.sf2TrackCacheKeys[id];
+    audio.releaseSf2StemBuffers(id);
+  }
+  const activeSf2Ids = instIds.filter((id) => audio.getEffectiveTrackSource(id, state) === 'sf2');
+  if (activeSf2Ids.length > 0) {
+    await ensureRustySynthSf2Tracks(activeSf2Ids, silent);
+  }
+}
+
+async function syncSoundFontForCurrentSong(silent = true) {
+  const seq = ++sf2LoadSeq;
+  if (state.sf2Selection === 'builtin_synth') {
+    audio.setUseSf2(false);
+    audio.releaseSf2StemBuffers();
+    state.sf2TrackCacheKeys = {};
+    state.activeSf2Id = null;
+    updateSf2StatusBadge('内置轻量合成器（免采样）', false);
+    updateMixModeUI();
+    return;
+  }
+
+  const catalog = state.sf2Catalog || [];
+  let chosen = null;
+  if (state.sf2Selection === 'auto') {
+    chosen = pickAutoSoundFont(catalog, state.notes);
+  } else {
+    chosen = catalog.find((c) => c.id === state.sf2Selection) || pickAutoSoundFont(catalog, state.notes);
+  }
+
+  if (!chosen) {
+    audio.setUseSf2(false);
+    audio.releaseSf2StemBuffers();
+    state.sf2TrackCacheKeys = {};
+    state.activeSf2Id = null;
+    updateSf2StatusBadge('未装 SF2（内置轻量合成）', false);
+    updateMixModeUI();
+    return;
+  }
+
+  audio.setUseSf2(true);
+  const bankChanged = state.activeSf2Id !== chosen.id || !audio.hasActiveSf2();
+  if (bankChanged) {
+    updateSf2StatusBadge(`正在加载 ${chosen.file_name}...`, false);
+    try {
+      const fetchUrl = chosen.url
+        ? chosen.url
+        : (isTauriApp && chosen.path ? window.__TAURI__.core.convertFileSrc(chosen.path) : null);
+      if (!fetchUrl) throw new Error('无效的音色库路径');
+      const resp = await fetch(fetchUrl);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const buf = await resp.arrayBuffer();
+      if (seq !== sf2LoadSeq) return;
+      const info = audio.loadSf2FromArrayBuffer(buf, chosen);
+      state.activeSf2Id = chosen.id;
+      audio.releaseSf2StemBuffers();
+      state.sf2TrackCacheKeys = {};
+      const mb = (info.byteLength / 1048576).toFixed(1);
+      const shortName = chosen.file_name.replace(/\.sf2$/i, '');
+      updateSf2StatusBadge(`SF2: ${shortName} (${mb}MB)`, true);
+      updateMixModeUI();
+      if (!silent) {
+        showToast(`已切换 SF2 音色库：${chosen.name}（${mb} MB · ${info.presetCount} 音色）`, 3800);
+      }
+    } catch (err) {
+      if (seq !== sf2LoadSeq) return;
+      console.warn('[SF2] load failed, falling back to built-in lightweight synth:', err);
+      audio.setUseSf2(false);
+      state.activeSf2Id = null;
+      updateSf2StatusBadge('加载失败（已回退轻量合成）', false);
+      updateMixModeUI();
+      if (!silent) showToast(`SF2 音色库加载失败：${err.message || err}`, 4200);
+      return;
+    }
+  }
+
+  // Trigger RustySynth per-track rendering for any track currently routed to `'sf2'`
+  const sf2Ids = INSTRUMENTS.map((i) => i.id).filter((id) => audio.getEffectiveTrackSource(id, state) === 'sf2');
+  if (sf2Ids.length > 0 && isTauriApp && chosen.path) {
+    await ensureRustySynthSf2Tracks(sf2Ids, silent);
+  }
+}
+
+async function refreshSoundFontsAndAutoLoad(silent = true) {
+  await maybeExtractMobileBuiltinSf2();
+  await discoverAvailableSoundFonts();
+  await syncSoundFontForCurrentSong(silent);
+}
+
+async function importSoundFontPackFromPath(selectedPath) {
+  if (!isTauriApp) {
+    showToast('请在桌面或手机客户端导入 .sf2 或 .zip 音色库压缩包');
+    return;
+  }
+  const baseName = selectedPath.split(/[\\/]/).pop() || selectedPath;
+  const isZip = baseName.toLowerCase().endsWith('.zip');
+  try {
+    els.settingsModal.classList.add('hidden');
+    els.settingsModal.classList.remove('flex');
+    showAnalyzeOverlay(
+      isZip ? `正在解压导入 SF2 音色包：${baseName}` : `正在导入 SF2 音色库：${baseName}`,
+      '校验 SoundFont2 文件头并写入本地音色库目录...',
+      45
+    );
+    const report = await window.__TAURI__.core.invoke('import_soundfont_pack', { filePath: selectedPath });
+    els.analyzeBar.style.width = '100%';
+    hideAnalyzeOverlay();
+    state.sf2Selection = 'auto';
+    saveEngineConfig();
+    await refreshSoundFontsAndAutoLoad(false);
+    const listStr = (report && report.imported_files && report.imported_files.length)
+      ? report.imported_files.join('、')
+      : baseName;
+    const mbStr = report && report.total_mb ? `（${Number(report.total_mb).toFixed(1)} MB）` : '';
+    showToast(`SF2 音色库导入成功：${listStr}${mbStr}，已自动启用！`, 4800);
+  } catch (err) {
+    hideAnalyzeOverlay();
+    showToast(`SF2 导入失败：${err}`, 4800);
   }
 }
 
@@ -1909,19 +2523,41 @@ async function processTauriSelectedPath(selected) {
       return;
     }
 
-    // 0B. One-click AI model / model-pack (.zip / .onnx) import via Drag & Drop or Import button!
-    if (lower.endsWith('.onnx') || lower.endsWith('.zip')) {
-      let modelTarget = selected;
+    // 0B. One-click SoundFont2 (.sf2) or SoundFont Pack (.zip) import via Drag & Drop or Import button!
+    if (lower.endsWith('.sf2')) {
+      let sf2Target = selected;
       if (selected.startsWith('content://')) {
-        showAnalyzeOverlay(`正在读取模型包：${baseName}`, '复制到应用临时缓存以便解压...', 20);
+        showAnalyzeOverlay(`正在读取 SF2 音色库：${baseName}`, '复制到应用临时缓存以便校验...', 20);
         const bytes = await window.__TAURI__.fs.readFile(selected);
         const BaseDir = (window.__TAURI__.fs && window.__TAURI__.fs.BaseDirectory)
           || (window.__TAURI__.path && window.__TAURI__.path.BaseDirectory);
-        const tmpName = lower.endsWith('.zip') ? 'import_model_tmp.zip' : 'import_model_tmp.onnx';
-        await window.__TAURI__.fs.writeFile(tmpName, bytes, { baseDir: BaseDir.AppCache });
-        modelTarget = `__APPCACHE__/${tmpName}`;
+        await window.__TAURI__.fs.writeFile('import_sf2_tmp.sf2', bytes, { baseDir: BaseDir.AppCache });
+        sf2Target = '__APPCACHE__/import_sf2_tmp.sf2';
       }
-      await importModelPackFromPath(modelTarget);
+      await importSoundFontPackFromPath(sf2Target);
+      return;
+    }
+
+    // 0C. One-click AI model / SoundFont pack (.zip / .onnx) import via Drag & Drop or Import button!
+    if (lower.endsWith('.onnx') || lower.endsWith('.zip')) {
+      const looksLikeSf2Zip = lower.endsWith('.zip') && (lower.includes('sf2') || lower.includes('soundfont'));
+      let packTarget = selected;
+      if (selected.startsWith('content://')) {
+        showAnalyzeOverlay(`正在读取扩展包：${baseName}`, '复制到应用临时缓存以便解压...', 20);
+        const bytes = await window.__TAURI__.fs.readFile(selected);
+        const BaseDir = (window.__TAURI__.fs && window.__TAURI__.fs.BaseDirectory)
+          || (window.__TAURI__.path && window.__TAURI__.path.BaseDirectory);
+        const tmpName = looksLikeSf2Zip
+          ? 'import_sf2_tmp.zip'
+          : (lower.endsWith('.zip') ? 'import_model_tmp.zip' : 'import_model_tmp.onnx');
+        await window.__TAURI__.fs.writeFile(tmpName, bytes, { baseDir: BaseDir.AppCache });
+        packTarget = `__APPCACHE__/${tmpName}`;
+      }
+      if (looksLikeSf2Zip) {
+        await importSoundFontPackFromPath(packTarget);
+      } else {
+        await importModelPackFromPath(packTarget);
+      }
       return;
     }
 
@@ -2019,16 +2655,16 @@ async function openTauriNativeImport() {
       multiple: false,
       filters: [
         {
-          name: '音视频 / MIDI / AI模型包',
+          name: '音视频 / MIDI / 音色库 / 模型包',
           extensions: [
             'mp3', 'wav', 'flac', 'ogg', 'oga', 'opus', 'm4a', 'm4b', 'aac', 'alac', 'aiff', 'aif', 'caf',
             'mp4', 'm4v', 'mov', 'mkv', 'mka', 'webm', '3gp', 'avi', 'wmv', 'flv', 'ts', 'wma', 'amr', 'ac3',
-            'mid', 'midi', 'kar', 'zip', 'onnx'
+            'mid', 'midi', 'kar', 'sf2', 'zip', 'onnx'
           ]
         },
         {
-          name: 'AI 模型包 (.zip / .onnx)',
-          extensions: ['zip', 'onnx']
+          name: 'SF2 音色库 / AI 模型包 (.sf2 / .zip / .onnx)',
+          extensions: ['sf2', 'zip', 'onnx']
         }
       ]
     });
@@ -2055,6 +2691,25 @@ async function handleBrowserImportedFile(file) {
     const drmMsg = detectDrmEncryptedNameOrBytes(decodedName, headU8);
     if (drmMsg) {
       showToast(drmMsg, 5200);
+      return;
+    }
+
+    if (name.endsWith('.sf2')) {
+      const buf = await file.arrayBuffer();
+      const info = audio.loadSf2FromArrayBuffer(buf, {
+        id: `browser:${name}`,
+        name: decodedName.replace(/\.sf2$/i, ''),
+        file_name: decodedName,
+        size_mb: Number((buf.byteLength / 1048576).toFixed(2)),
+        source: 'user',
+        tier: 'custom',
+        style: 'custom'
+      });
+      state.activeSf2Id = `browser:${name}`;
+      audio.setUseSf2(true);
+      updateSf2StatusBadge(`SF2: ${decodedName.replace(/\.sf2$/i, '')} (${(info.byteLength / 1048576).toFixed(1)}MB)`, true);
+      updateMixModeUI();
+      showToast(`已加载实时 SF2 音色库：${info.name}（${info.presetCount} 音色）`, 4200);
       return;
     }
 
@@ -2477,6 +3132,9 @@ async function applyRipxHarmonicEdit(action, semitones = 0) {
         audio.auditionNoteFromStem(instId, note);
         showToast(`原声谐波移调完成：${midiToName(prevMidi)} → ${midiToName(note.midi)}`);
       }
+      // Keep rawNotes synced and invalidate ONLY this edited track's SF2 cache!
+      state.rawNotes[instId] = (state.notes[instId] || []).map((n) => Object.assign({}, n));
+      void invalidateAndRefreshSf2Tracks([instId], true);
     } catch (err) {
       if (action === 'shift') {
         note.midi = prevMidi;
@@ -2487,7 +3145,7 @@ async function applyRipxHarmonicEdit(action, semitones = 0) {
       ripxEditBusy = false;
     }
   } else {
-    // Pure MIDI / Demo / Browser mode: direct instant note edit + studio synth audition
+    // Pure MIDI / Demo / Browser mode: direct instant note edit + SF2 cache invalidation
     if (action === 'mute') {
       const list = state.notes[instId] || [];
       const idx = list.indexOf(note);
@@ -2499,6 +3157,8 @@ async function applyRipxHarmonicEdit(action, semitones = 0) {
       audio.auditionNoteFromStem(instId, note);
       showToast(`已移调：${midiToName(prevMidi)} → ${midiToName(note.midi)}`);
     }
+    state.rawNotes[instId] = (state.notes[instId] || []).map((n) => Object.assign({}, n));
+    void invalidateAndRefreshSf2Tracks([instId], true);
   }
 }
 
@@ -2717,10 +3377,14 @@ els.songSelect.addEventListener('change', async (e) => {
 const RATES = [1.0, 0.75, 0.5, 1.25, 1.5];
 els.rateBtn.addEventListener('click', () => {
   const idx = RATES.indexOf(state.playbackRate);
+  const cur = getAuthoritativeSongTime();
+  state.currentTime = cur;
   state.playbackRate = RATES[(idx + 1) % RATES.length];
   els.rateBtn.textContent = `${state.playbackRate.toFixed(state.playbackRate % 1 === 0 ? 1 : 2)}x`;
-  if (state.playing && state.sourceMode !== 'synth') {
-    audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
+  if (state.playing) {
+    audioScheduler.stop(true);
+    const anchor = audio.startExternal(state.sourceMode, cur, state.playbackRate, state, els.hiddenVideo);
+    audioScheduler.start(cur, state.playbackRate, anchor);
   }
   showToast(`播放速度：${els.rateBtn.textContent}`);
 });
@@ -2746,19 +3410,35 @@ els.abBtn.addEventListener('click', () => {
 });
 
 // Mix mode switcher (AI Stems / 9-Inst Synth / Hybrid)
-const MIX_MODES = ['stems', 'synth', 'hybrid'];
-els.mixModeBtn.addEventListener('click', () => {
-  const idx = MIX_MODES.indexOf(state.mixMode);
-  state.mixMode = MIX_MODES[(idx + 1) % MIX_MODES.length];
+const QUICK_SOURCE_MODES = ['stem', 'sf2', 'synth'];
+els.mixModeBtn.addEventListener('click', async () => {
+  const curSrc = audio.getEffectiveTrackSource('guitar', state);
+  const idx = QUICK_SOURCE_MODES.indexOf(curSrc);
+  const nextSrc = QUICK_SOURCE_MODES[(idx + 1) % QUICK_SOURCE_MODES.length];
+  state.mixMode = nextSrc === 'stem' ? 'stems' : 'synth';
+  for (const inst of INSTRUMENTS) {
+    state.trackSources[inst.id] = nextSrc;
+  }
+  syncTrackSourceSelectsUI();
   updateMixModeUI();
   syncTrackButtonsUI();
-  if (state.playing && state.sourceMode === 'tauriStems') {
-    audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
+  if (nextSrc === 'sf2') {
+    await ensureRustySynthSf2Tracks(INSTRUMENTS.map((i) => i.id), false);
+  }
+  if (state.playing) {
+    const cur = getAuthoritativeSongTime();
+    audioScheduler.stop(true);
+    const anchor = audio.startExternal(state.sourceMode, cur, state.playbackRate, state, els.hiddenVideo);
+    audioScheduler.start(cur, state.playbackRate, anchor);
   } else {
     audio.updateLiveStemGains(state);
   }
-  const desc = { stems: '仅播放 AI 6轨原声', synth: '仅播放 9 乐器扒谱合成器', hybrid: 'AI 6轨原声 + 9乐器合成增强' };
-  showToast(`混音模式：${desc[state.mixMode]}`);
+  const desc = {
+    stem: '全部轨道切换为 AI 原声分轨',
+    sf2: (audio.sf2StemBuffers || audio.hasActiveSf2()) ? '全部轨道切换为 SF2 采样音源' : '无 SF2 音色库，已回退为内置轻量合成',
+    synth: '全部轨道切换为内置轻量合成器'
+  };
+  showToast(`音源切换：${desc[nextSrc]}`);
 });
 
 els.exportMidiBtn.addEventListener('click', exportCurrentSongToMidi);
@@ -2779,21 +3459,37 @@ if (els.settingsExportMidiBtn) {
     exportCurrentSongToMidi();
   });
 }
+if (els.quantizeSelect) {
+  els.quantizeSelect.value = String(state.quantizeStrength || 0);
+  els.quantizeSelect.addEventListener('change', async (e) => {
+    const val = Math.max(0, Math.min(1, Number(e.target.value) || 0));
+    state.quantizeStrength = val;
+    saveEngineConfig();
+    await applyQuantizeToActiveSong(false);
+  });
+}
 if (els.guitarToneSelect) {
-  els.guitarToneSelect.addEventListener('change', (e) => {
+  els.guitarToneSelect.addEventListener('change', async (e) => {
     const v = e.target.value;
     state.guitarTone = GUITAR_TONE_PRESETS[v] ? v : 'crunch';
+    state.trackPrograms.guitar = GUITAR_TONE_PRESETS[state.guitarTone].gmProgram;
     audio.setGuitarTone(state.guitarTone);
+    syncTrackSourceSelectsUI();
     saveEngineConfig();
+    if (state.sf2Selection === 'auto') await syncSoundFontForCurrentSong(true);
+    await invalidateAndRefreshSf2Tracks(['guitar'], true);
     showToast(`电吉他音色已切换：${GUITAR_TONE_PRESETS[state.guitarTone].label}（同步 MIDI/SF2）`);
   });
 }
 if (els.bassToneSelect) {
-  els.bassToneSelect.addEventListener('change', (e) => {
+  els.bassToneSelect.addEventListener('change', async (e) => {
     const v = e.target.value;
     state.bassTone = BASS_TONE_PRESETS[v] ? v : 'finger';
+    state.trackPrograms.bass = BASS_TONE_PRESETS[state.bassTone].gmProgram;
     audio.setBassTone(state.bassTone);
+    syncTrackSourceSelectsUI();
     saveEngineConfig();
+    await invalidateAndRefreshSf2Tracks(['bass'], true);
     showToast(`贝斯音色已切换：${BASS_TONE_PRESETS[state.bassTone].label}（同步 MIDI/SF2）`);
   });
 }
@@ -3073,6 +3769,12 @@ els.thermalSelect.addEventListener('change', (e) => {
 
 els.resetMixBtn.addEventListener('click', () => {
   state.solo = null;
+  state.masterVolume = 0.82;
+  state.masterMuted = false;
+  audio.setMasterVolume(0.82);
+  audio.setMasterMuted(false);
+  syncMasterVolumeUI();
+  saveEngineConfig();
   for (const inst of INSTRUMENTS) {
     state.mute[inst.id] = false;
     state.volumes[inst.id] = 1.0;
@@ -3080,8 +3782,67 @@ els.resetMixBtn.addEventListener('click', () => {
   els.volumeSlidersGrid.querySelectorAll('.vol-slider').forEach((s) => { s.value = 100; });
   els.volumeSlidersGrid.querySelectorAll('[data-vol-label]').forEach((l) => { l.textContent = '100%'; });
   syncTrackButtonsUI();
-  showToast('已重置 9 乐器混音音量与静音状态');
+  showToast('已重置主音量（82%）及 9 乐器混音推子');
 });
+
+function handleMasterVolumeInput(rawPct) {
+  const pct = Math.max(0, Math.min(125, parseInt(rawPct, 10) || 0));
+  state.masterVolume = pct / 100;
+  state.masterMuted = pct <= 0;
+  audio.setMasterVolume(state.masterVolume);
+  audio.setMasterMuted(state.masterMuted);
+  syncMasterVolumeUI();
+  saveEngineConfig();
+}
+
+if (els.masterVolSlider) {
+  els.masterVolSlider.addEventListener('input', (e) => handleMasterVolumeInput(e.target.value));
+}
+if (els.settingsMasterVolSlider) {
+  els.settingsMasterVolSlider.addEventListener('input', (e) => handleMasterVolumeInput(e.target.value));
+}
+if (els.masterMuteBtn) {
+  els.masterMuteBtn.addEventListener('click', () => {
+    if (state.masterMuted || state.masterVolume <= 0) {
+      if (state.masterVolume <= 0) state.masterVolume = 0.82;
+      state.masterMuted = false;
+    } else {
+      state.masterMuted = true;
+    }
+    audio.setMasterVolume(state.masterVolume);
+    audio.setMasterMuted(state.masterMuted);
+    syncMasterVolumeUI();
+    saveEngineConfig();
+  });
+}
+
+if (els.sf2Select) {
+  els.sf2Select.addEventListener('change', async (e) => {
+    state.sf2Selection = e.target.value || 'auto';
+    saveEngineConfig();
+    await syncSoundFontForCurrentSong(false);
+  });
+}
+
+if (els.importSf2PackBtn) {
+  els.importSf2PackBtn.addEventListener('click', async () => {
+    if (!isTauriApp) {
+      showToast('请在桌面或手机客户端导入 .sf2 / .zip 音色库包');
+      return;
+    }
+    try {
+      const selected = await window.__TAURI__.dialog.open({
+        multiple: false,
+        filters: [{ name: 'SoundFont2 音色库 (.sf2 / .zip)', extensions: ['sf2', 'zip'] }]
+      });
+      if (!selected) return;
+      await importSoundFontPackFromPath(selected);
+    } catch (err) {
+      hideAnalyzeOverlay();
+      showToast(`导入 SF2 失败：${err}`);
+    }
+  });
+}
 
 els.importOnnxBtn.addEventListener('click', async () => {
   if (!isTauriApp) { showToast('请在 Tauri 桌面或手机客户端导入 .zip 模型包或 .onnx 模型'); return; }
@@ -3101,14 +3862,18 @@ els.importOnnxBtn.addEventListener('click', async () => {
 els.importSf2Btn.addEventListener('click', async () => {
   if (!isTauriApp) { showToast('SF2 SoundFont 高拟真渲染仅在 Tauri 客户端可用'); return; }
   try {
-    const sf2Path = await window.__TAURI__.dialog.open({
-      multiple: false,
-      filters: [{ name: 'SoundFont2', extensions: ['sf2'] }]
-    });
-    if (!sf2Path) return;
+    const activeMeta = audio.getActiveSf2Meta();
+    let sf2Path = activeMeta && activeMeta.path ? activeMeta.path : '';
+    if (!sf2Path) {
+      sf2Path = await window.__TAURI__.dialog.open({
+        multiple: false,
+        filters: [{ name: 'SoundFont2', extensions: ['sf2'] }]
+      });
+      if (!sf2Path) return;
+    }
     els.settingsModal.classList.add('hidden');
     els.settingsModal.classList.remove('flex');
-    showAnalyzeOverlay('正在用 SoundFont2 渲染 9 乐器音频', 'Rustysynth 离线高拟真合成中...', 55);
+    showAnalyzeOverlay('正在用 SoundFont2 离线精渲 9 乐器音频', 'Rustysynth 高拟真整轨渲染中...', 55);
     const gPreset = GUITAR_TONE_PRESETS[state.guitarTone] || GUITAR_TONE_PRESETS.crunch;
     const bPreset = BASS_TONE_PRESETS[state.bassTone] || BASS_TONE_PRESETS.finger;
     const wavPath = await window.__TAURI__.core.invoke('render_midi_with_sf2', {
@@ -3134,12 +3899,12 @@ els.importSf2Btn.addEventListener('click', async () => {
     audio.audioBuffer = await ctx.decodeAudioData(await resp.arrayBuffer());
     audio.stemBuffers = null;
     state.sourceMode = 'audioBuffer';
-    els.modeBadge.textContent = 'SF2 高拟真渲染';
+    els.modeBadge.textContent = 'SF2 离线精渲';
     updateMixModeUI();
     hideAnalyzeOverlay();
     seekTo(0);
     togglePlay();
-    showToast('SoundFont2 9乐器高拟真音频渲染完成！');
+    showToast('SoundFont2 9乐器离线精渲完成！');
   } catch (err) {
     hideAnalyzeOverlay();
     showToast(`SF2 渲染失败：${err}`);
@@ -3189,18 +3954,8 @@ window.addEventListener('keydown', (e) => {
 let lastDrawTime = 0;
 let rafId = null;
 
-function onTriggerNote(instId, note) {
-  const shouldPlaySynth = state.sourceMode === 'synth'
-    || (state.sourceMode === 'tauriStems' && (state.mixMode === 'synth' || state.mixMode === 'hybrid'));
-  if (!shouldPlaySynth) return;
-  if (instId === 'drums') {
-    const piece = note.type === 'kick' ? 'kick' : (note.type === 'snare' ? 'snare' : 'hihat');
-    if (state.drumSubMute && state.drumSubMute[piece]) return;
-    if (typeof state.solo === 'string' && state.solo.startsWith('drum:') && state.solo !== `drum:${piece}`) return;
-  }
-  const gainScale = state.sourceMode === 'tauriStems' && state.mixMode === 'hybrid' ? 0.38 : 1.0;
-  audio.playNote(instId, note, (state.volumes[instId] ?? 1.0) * gainScale);
-}
+// Visual-only callback: audio notes are strictly scheduled by AudioClockScheduler on AudioContext.currentTime!
+function noopVisualTrigger() {}
 
 function stopAnimationLoop() {
   if (rafId !== null) {
@@ -3278,20 +4033,18 @@ function animate(now) {
     state.fpsFrames = 0;
   }
 
-  // Advance master clock
+  // Read authoritative AudioContext playback position (NEVER advance music clock by rAF dt!)
   if (state.playing) {
-    if (state.sourceMode === 'synth' || (state.sourceMode === 'tauriStems' && state.mixMode === 'synth')) {
-      state.currentTime += dt * state.playbackRate;
-    } else {
-      state.currentTime = audio.getExternalPlaybackTime(state.sourceMode, els.hiddenVideo, state.currentTime + dt * state.playbackRate);
-    }
+    state.currentTime = getAuthoritativeSongTime();
 
-    // A-B Loop enforcement
-    if (state.loopA !== null && state.loopB !== null && state.currentTime >= state.loopB) {
-      seekTo(state.loopA);
-    } else if (state.currentTime >= state.duration) {
-      state.currentTime = state.duration;
-      pausePlayback();
+    // A-B Loop / end fallback for videoStream/audioBuffer (synth/stems already handled on audio clock)
+    if (state.sourceMode === 'videoStream' || state.sourceMode === 'audioBuffer') {
+      if (state.loopA !== null && state.loopB !== null && state.currentTime >= state.loopB) {
+        seekTo(state.loopA);
+      } else if (state.currentTime >= state.duration) {
+        state.currentTime = state.duration;
+        pausePlayback();
+      }
     }
 
     els.seekSlider.value = state.currentTime;
@@ -3309,7 +4062,7 @@ function animate(now) {
     now,
     dt,
     isTrackAudible,
-    onTriggerNote,
+    noopVisualTrigger,
     liveFreqBins,
     audio.streamAnalyser
   );
@@ -3330,6 +4083,9 @@ function animate(now) {
 // =============================================================================
 audio.setGuitarTone(state.guitarTone);
 audio.setBassTone(state.bassTone);
+audio.setMasterVolume(state.masterVolume);
+audio.setMasterMuted(state.masterMuted);
+syncMasterVolumeUI();
 buildInstrumentMixerUI();
 syncEngineModeUI();
 syncMobileSystemSettingsUI();
@@ -3342,4 +4098,5 @@ if (isTauriApp) {
   window.__TAURI__.core.invoke('set_local_gpu_auto_stop', { enabled: state.localGpuAutoStop }).catch(() => {});
   refreshRuntimeAndCacheUI();
 }
+void refreshSoundFontsAndAutoLoad(true);
 startAnimationLoop();

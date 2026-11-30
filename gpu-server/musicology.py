@@ -583,13 +583,35 @@ def promote_sweep_partials_to_synth_notes(
         pts = p.get("c") or []
         dur = float(p.get("d", 0.0))
         vel = float(p.get("v", 0.0))
-        if len(pts) < 4 or dur < 0.25 or vel < 0.35:
+        if len(pts) < 4 or dur < 0.30 or vel < 0.44:
             continue
         pitches = [float(pt[1]) for pt in pts if len(pt) >= 3 and math.isfinite(float(pt[1]))]
         if len(pitches) < 4:
             continue
-        span = max(pitches) - min(pitches)
-        if span < 1.2:
+        lo_m = min(pitches)
+        hi_m = max(pitches)
+        span = hi_m - lo_m
+        # Reject sub-C3 boom/impact rumble (< MIDI 48) and implausible >14st noise sweeps
+        if lo_m < 48.0 or span < 1.2 or span > 14.0:
+            continue
+        # Reject chaotic zig-zag SFX/drum-fill noise bursts: genuine synth sirens/glides move smoothly
+        total_path = 0.0
+        max_step = 0.0
+        reversals = 0
+        last_dir = 0
+        for idx in range(1, len(pitches)):
+            dp = pitches[idx] - pitches[idx - 1]
+            adp = abs(dp)
+            total_path += adp
+            if adp > max_step:
+                max_step = adp
+            if adp >= 0.35:
+                cur_dir = 1 if dp > 0 else -1
+                if last_dir != 0 and cur_dir != last_dir:
+                    reversals += 1
+                last_dir = cur_dir
+        max_reversals = max(2, int(dur * 2.2))
+        if max_step > 2.8 or total_path > span * 2.15 + 0.8 or reversals > max_reversals:
             continue
         cands.append((vel * math.sqrt(dur) * min(3.0, span), p, pitches[0], span))
 
@@ -795,43 +817,187 @@ def rescue_uncovered_strong_partials(
     return out
 
 
+def _has_physical_reattack(
+    stem_raw: np.ndarray,
+    prev_start: float,
+    prev_end: float,
+    next_time: float,
+    sr: int = 44100,
+) -> bool:
+    """
+    Detects whether `next_time` exhibits a genuine physical re-attack (pluck/strum/pick strike)
+    rather than a continuous-sustain dropout. Checks valley-to-attack energy surge across the boundary.
+    """
+    n_len = stem_raw.size
+    if n_len < 4410:
+        return False
+    t_idx = max(0, min(n_len - 1, int(next_time * sr)))
+    win_post = max(256, int(0.035 * sr))
+    post_end = min(n_len, t_idx + win_post)
+    if post_end <= t_idx + 128:
+        return False
+    post_rms = compute_rms(stem_raw[t_idx:post_end])
+    if post_rms < 1e-4:
+        return False
+
+    # Measure immediate pre-onset RMS [next_time - 35ms, next_time - 5ms]
+    pre_s0 = max(0, t_idx - int(0.035 * sr))
+    pre_s1 = max(pre_s0 + 128, t_idx - int(0.005 * sr))
+    pre_rms = compute_rms(stem_raw[pre_s0:min(n_len, pre_s1)])
+
+    # Scan minimum 12ms valley RMS in [max(prev_start + 20ms, prev_end - 35ms), next_time + 4ms]
+    v_start = max(int((prev_start + 0.020) * sr), int((prev_end - 0.035) * sr))
+    v_end = min(n_len, t_idx + int(0.004 * sr))
+    v_win = max(128, int(0.012 * sr))
+    valley_rms = pre_rms
+    if v_end > v_start + v_win:
+        pos = v_start
+        while pos + v_win <= v_end:
+            r = compute_rms(stem_raw[pos : pos + v_win])
+            if r < valley_rms:
+                valley_rms = r
+            pos += v_win // 2
+
+    # +3.0 dB energy jump from valley or +2.8 dB over pre-window -> genuine re-attack!
+    return (post_rms >= valley_rms * 1.42) or (post_rms >= pre_rms * 1.38)
+
+
 def merge_legato_notes(
     notes: List[Dict[str, Any]],
     max_gap_sec: float,
     min_dur: float = 0.085,
+    stem_raw: Optional[np.ndarray] = None,
+    preserve_reattacks: bool = False,
+    sr: int = 44100,
 ) -> List[Dict[str, Any]]:
     if len(notes) <= 1:
         return [n for n in notes if n["duration"] >= min_dur]
     ordered = sorted(notes, key=lambda n: (n["midi"], n["time"]))
+    has_audio = stem_raw is not None and stem_raw.size >= 4410
     merged: List[Dict[str, Any]] = []
     for n in ordered:
         if merged:
             last = merged[-1]
             prev_end = last["time"] + last["duration"]
-            if last["midi"] == n["midi"] and (n["time"] - prev_end) <= max_gap_sec:
-                dt_shift = max(0.0, float(n["time"]) - float(last["time"]))
-                new_end = max(prev_end, n["time"] + n["duration"])
-                last["duration"] = round(min(8.0, new_end - last["time"]), 4)
-                last["velocity"] = round(max(last["velocity"], n["velocity"]), 4)
-                next_curve = n.get("pitch_curve")
-                if next_curve:
-                    base = list(last.get("pitch_curve") or [])
-                    for pt in next_curve:
-                        st = round(float(pt[0]) + dt_shift, 3)
-                        if st <= last["duration"] + 0.02 and (not base or st > base[-1][0] + 0.015):
-                            base.append([st, pt[1], pt[2]])
-                    if len(base) > 56:
-                        step = (len(base) + 47) // 48
-                        compact = base[::step]
-                        if compact[-1][0] < base[-1][0]:
-                            compact.append(base[-1])
-                        base = compact
-                    last["pitch_curve"] = base
-                continue
+            gap = n["time"] - prev_end
+            if last["midi"] == n["midi"] and gap <= max_gap_sec:
+                reattack = False
+                if has_audio:
+                    reattack = _has_physical_reattack(stem_raw, last["time"], prev_end, n["time"], sr=sr)
+                elif preserve_reattacks:
+                    if gap > 0.028 and last["duration"] >= 0.080 and n["duration"] >= 0.080 and n["velocity"] >= last["velocity"] * 0.94:
+                        reattack = True
+                if not reattack:
+                    dt_shift = max(0.0, float(n["time"]) - float(last["time"]))
+                    new_end = max(prev_end, n["time"] + n["duration"])
+                    last["duration"] = round(min(30.0, new_end - last["time"]), 4)
+                    last["velocity"] = round(max(last["velocity"], n["velocity"]), 4)
+                    next_curve = n.get("pitch_curve")
+                    if next_curve:
+                        base = list(last.get("pitch_curve") or [])
+                        for pt in next_curve:
+                            st = round(float(pt[0]) + dt_shift, 3)
+                            if st <= last["duration"] + 0.02 and (not base or st > base[-1][0] + 0.015):
+                                base.append([st, pt[1], pt[2]])
+                        if len(base) > 56:
+                            step = (len(base) + 47) // 48
+                            compact = base[::step]
+                            if compact[-1][0] < base[-1][0]:
+                                compact.append(base[-1])
+                            base = compact
+                        last["pitch_curve"] = base
+                    continue
         merged.append(dict(n))
     merged = [n for n in merged if n["duration"] >= min_dur]
     merged.sort(key=lambda n: n["time"])
     return merged
+
+
+def _harmonic_energy_at_midi(seg: np.ndarray, midi: int, sr: int = 44100) -> float:
+    """Narrowband harmonic amplitude at f0, 2*f0, 3*f0 (isolates an individual note in a polyphonic stem)."""
+    n = seg.size
+    if n < 64:
+        return 0.0
+    f0 = 440.0 * (2.0 ** ((float(midi) - 69.0) / 12.0))
+    win = np.hanning(n).astype(np.float64)
+    xw = seg.astype(np.float64) * win
+    t = np.arange(n, dtype=np.float64) / float(sr)
+    total_e = 0.0
+    w_sum = 0.0
+    for h, w in ((1.0, 1.0), (2.0, 0.55), (3.0, 0.30)):
+        fh = f0 * h
+        if fh >= sr * 0.45:
+            break
+        ang = 2.0 * math.pi * fh * t
+        re = float(np.dot(xw, np.cos(ang)))
+        im = float(np.dot(xw, np.sin(ang)))
+        mag = math.hypot(re, im) / (n * 0.5 + 1e-9)
+        total_e += w * mag
+        w_sum += w
+    return total_e / max(w_sum, 1e-6)
+
+
+def calibrate_note_velocities_harmonic(
+    notes: List[Dict[str, Any]],
+    stem_raw: Optional[np.ndarray],
+    sr: int = 44100,
+) -> List[Dict[str, Any]]:
+    """
+    Separates detector confidence (`confidence`) from note-specific physical loudness (`velocity`)
+    using narrowband harmonic energy at each note's exact (f0, 2*f0, 3*f0) rather than raw neural
+    probability or shared broadband polyphonic stem RMS. Also extracts `amplitude_envelope` for long notes.
+    """
+    if not notes:
+        return notes
+    has_audio = stem_raw is not None and stem_raw.size >= 4410
+    energies: List[float] = []
+    for n in notes:
+        if "confidence" not in n or n["confidence"] is None:
+            n["confidence"] = round(max(0.05, min(1.0, float(n.get("velocity", 0.7)))), 4)
+        if not has_audio:
+            energies.append(0.0)
+            continue
+        t0 = float(n["time"])
+        dur = float(n["duration"])
+        s0 = max(0, min(stem_raw.size - 1, int(t0 * sr)))
+        win_sec = max(0.045, min(0.18, dur))
+        s1 = min(stem_raw.size, s0 + int(win_sec * sr))
+        energies.append(_harmonic_energy_at_midi(stem_raw[s0:s1], int(n["midi"]), sr=sr))
+
+    if not has_audio:
+        return notes
+
+    pos = [e for e in energies if e > 1e-6]
+    if not pos:
+        return notes
+    ref = float(np.percentile(pos, 95))
+    if ref <= 1e-6:
+        return notes
+
+    for n, e in zip(notes, energies):
+        ratio = max(0.0, e / ref)
+        # Compress physical dynamic ratio perceptually into [0.18, 0.98] without collapsing dynamics
+        phys_vel = 0.18 + 0.80 * (min(1.35, ratio) / 1.35) ** 0.58
+        n["velocity"] = round(max(0.16, min(0.98, phys_vel)), 4)
+
+        dur = float(n["duration"])
+        if dur >= 0.55:
+            steps = max(4, min(10, int(dur / 0.16)))
+            t0 = float(n["time"])
+            env_pts: List[List[float]] = []
+            peak_e = max(e, 1e-6)
+            for k in range(steps):
+                dt = (k / float(steps - 1)) * dur
+                c0 = max(0, min(stem_raw.size - 1, int((t0 + dt) * sr)))
+                c1 = min(stem_raw.size, c0 + int(0.05 * sr))
+                ek = _harmonic_energy_at_midi(stem_raw[c0:c1], int(n["midi"]), sr=sr)
+                if ek > peak_e:
+                    peak_e = ek
+                env_pts.append([round(dt, 3), ek])
+            n["amplitude_envelope"] = [
+                [pt[0], round(max(0.02, min(1.0, pt[1] / peak_e)), 3)] for pt in env_pts
+            ]
+    return notes
 
 
 def route_other_stem_notes(
@@ -839,15 +1005,15 @@ def route_other_stem_notes(
     other_stem_raw: Optional[np.ndarray] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """
-    Attack/glide-aware routing for `other` stem -> `strings` vs `synth` (never forces brass/woodwind):
-    - Sustained (`>= 0.45s`), smooth (`pitch_curve` span < 1.1 st), non-plucky notes route to `strings`;
-    - Percussive synth plucks, fast leads, arps, and pitch-gliding synths stay coherently on `synth`;
-    - Phrase coherence guard prevents fragmenting a synth-only track into a few stray `strings` notes.
+    Acoustic-cue routing for `other` stem -> `strings` vs `synth` (never forces brass/woodwind,
+    and never classifies solely on duration without marking low-confidence ambiguity):
+    - Uses onset swell ratio (`att_rms / body_rms`), HF brightness (ZCR), and pitch-glide span.
+    - Sets `timbre_hint`: `"strings"`, `"synth"`, or `"uncertain"` when acoustic evidence is ambiguous.
     """
-    pre = merge_legato_notes(other_notes, 0.110)
+    has_audio = other_stem_raw is not None and other_stem_raw.size >= 4410
+    pre = merge_legato_notes(other_notes, 0.110, stem_raw=other_stem_raw, preserve_reattacks=has_audio)
     strings: List[Dict[str, Any]] = []
     synth: List[Dict[str, Any]] = []
-    has_audio = other_stem_raw is not None and other_stem_raw.size >= 4410
 
     for n in pre:
         dur = float(n["duration"])
@@ -858,23 +1024,43 @@ def route_other_stem_notes(
             if offs:
                 glide_span = max(offs) - min(offs)
 
-        is_plucky_synth = False
-        if has_audio and 0.45 <= dur < 0.72:
+        bow_swell = False
+        sharp_attack = False
+        bright_zcr = False
+        if has_audio:
             t0 = float(n["time"])
             s0 = max(0, min(other_stem_raw.size - 1, int(t0 * 44100)))
-            s_att = min(other_stem_raw.size, s0 + 1323)  # first 30ms
-            s_mid0 = min(other_stem_raw.size, s0 + 4410)  # 100ms
-            s_mid1 = min(other_stem_raw.size, int((t0 + min(dur, 0.55)) * 44100))
+            s_att = min(other_stem_raw.size, s0 + int(0.040 * 44100))
+            s_mid0 = min(other_stem_raw.size, s0 + int(0.090 * 44100))
+            s_mid1 = min(other_stem_raw.size, int((t0 + min(dur, 0.50)) * 44100))
             if s_att > s0 + 64 and s_mid1 > s_mid0 + 256:
                 att_rms = compute_rms(other_stem_raw[s0:s_att])
-                body_rms = compute_rms(other_stem_raw[s_mid0:s_mid1])
-                if att_rms > body_rms * 1.45:
-                    is_plucky_synth = True
+                body_seg = other_stem_raw[s_mid0:s_mid1]
+                body_rms = compute_rms(body_seg)
+                if body_rms > 1e-5:
+                    ratio = att_rms / body_rms
+                    if ratio < 0.85:
+                        bow_swell = True
+                    elif ratio > 1.28:
+                        sharp_attack = True
+                    # High-frequency brightness indicator (zero-crossing rate)
+                    zc = float(np.mean(body_seg[:-1] * body_seg[1:] < 0))
+                    if zc > 0.16:
+                        bright_zcr = True
 
-        if dur >= 0.45 and glide_span < 1.10 and not is_plucky_synth:
-            strings.append(n)
-        else:
+        if glide_span >= 1.10 or sharp_attack or dur < 0.45:
+            n["timbre_hint"] = "synth"
             synth.append(n)
+        elif has_audio and bow_swell and not bright_zcr:
+            n["timbre_hint"] = "strings"
+            strings.append(n)
+        elif has_audio and bright_zcr:
+            n["timbre_hint"] = "uncertain"
+            synth.append(n)
+        else:
+            # Sustained without decisive bow-swell audio evidence: keep conservative placement & flag honestly
+            n["timbre_hint"] = "strings" if not has_audio else "uncertain"
+            strings.append(n)
 
     # Phrase coherence: if a dense synth track only leaked < 6 stray notes (< 5%) into strings, keep unified on synth
     total_n = len(strings) + len(synth)
@@ -882,7 +1068,10 @@ def route_other_stem_notes(
         synth.extend(strings)
         strings = []
 
-    return merge_legato_notes(strings, 0.130), merge_legato_notes(synth, 0.100)
+    return (
+        merge_legato_notes(strings, 0.090, stem_raw=other_stem_raw, preserve_reattacks=True),
+        merge_legato_notes(synth, 0.075, stem_raw=other_stem_raw, preserve_reattacks=True),
+    )
 
 
 def _local_stem_rms(stem: np.ndarray, start_sec: float, dur_sec: float, sr: int = 44100) -> float:
@@ -1157,18 +1346,16 @@ def run_stage3_musicology(
     duration: float,
     on_progress: Callable[[float, str], None],
     ripx_partials: Optional[List[Dict[str, Any]]] = None,
+    quantize_strength: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Full Stage 3 commercial musicology refinement:
       1. Beat tracking, real BPM & Beat-1 phase alignment (`beat_offset`)
-      2. 1/16th-note grid 75% soft quantization anchored to Beat 1
-      3. Instrument-specific articulation:
-         - Piano: NO same-pitch legato merge + strict 14ms key-rebound gap (preserves Rush E rapid strikes!)
-         - Guitar: tight <=30ms legato merge
-         - Bass / Vocals / Strings / Synth: smooth legato merge (100–130ms)
-      4. Promote strong continuous pitch-sweep/siren partials from `other` -> `synth`
-      5. 50ms cross-track same-MIDI deduplication
-      6. Krumhansl-Schmuckler key detection + surgical out-of-key weak-glitch removal
+      2. Optional 1/16th-note soft quantization (default `0.0` = Faithful Performance Timing;
+         non-destructive score quantization is available anytime in the UI!)
+      3. Onset-aware instrument articulation (preserves repeated guitar strums & bass attacks!)
+      4. Narrowband harmonic per-note physical velocity calibration + confidence separation
+      5. Smoothness-filtered sweep promotion + 50ms cross-track dedup + key glitch guard
     """
     on_progress(0.84, "阶段 3/4 · 节拍跟踪与第 1 拍相位对齐（BPM + Beat Offset）...")
     bpm, beat_times, beat_tracker_name = track_beats_and_bpm(
@@ -1179,26 +1366,40 @@ def run_stage3_musicology(
         sr=44100,
     )
     beat_offset = compute_beat_offset(beat_times, bpm)
-    grid_16th = build_16th_grid(beat_times, bpm, duration, beat_offset=beat_offset)
+    q_str = max(0.0, min(1.0, float(quantize_strength)))
 
-    on_progress(0.87, f"阶段 3/4 · 1/16 音符网格 75% 柔性量化 ({bpm:.1f} BPM) + 钢琴防连击与跨轨去重...")
-    # Piano preserves crisp staccato strikes down to 40ms; other tracks keep >= 85ms floor
-    piano_q = soft_quantize_notes_16th(raw_tracks["piano"], grid_16th, strength=0.75, min_dur=0.040)
-    guitar_q = soft_quantize_notes_16th(raw_tracks["guitar"], grid_16th, strength=0.75, min_dur=0.075)
-    bass_q = soft_quantize_notes_16th(raw_tracks["bass"], grid_16th, strength=0.75)
-    vocals_q = soft_quantize_notes_16th(raw_tracks["vocals"], grid_16th, strength=0.75)
-    other_q = soft_quantize_notes_16th(raw_tracks["other"], grid_16th, strength=0.75)
-    drums_q = soft_quantize_drums_16th(raw_tracks["drums"], grid_16th, strength=0.75)
+    if q_str > 0.001:
+        on_progress(0.87, f"阶段 3/4 · 1/16 音符网格 {int(round(q_str * 100))}% 量化 ({bpm:.1f} BPM) + 起音保护与跨轨去重...")
+        grid_16th = build_16th_grid(beat_times, bpm, duration, beat_offset=beat_offset)
+        piano_q = soft_quantize_notes_16th(raw_tracks["piano"], grid_16th, strength=q_str, min_dur=0.040)
+        guitar_q = soft_quantize_notes_16th(raw_tracks["guitar"], grid_16th, strength=q_str, min_dur=0.068)
+        bass_q = soft_quantize_notes_16th(raw_tracks["bass"], grid_16th, strength=q_str)
+        vocals_q = soft_quantize_notes_16th(raw_tracks["vocals"], grid_16th, strength=q_str)
+        other_q = soft_quantize_notes_16th(raw_tracks["other"], grid_16th, strength=q_str)
+        drums_q = soft_quantize_drums_16th(raw_tracks["drums"], grid_16th, strength=q_str)
+    else:
+        on_progress(0.87, f"阶段 3/4 · 忠实还原原始演奏时间 ({bpm:.1f} BPM) + 重复起音保护与谐波力度校准...")
+        piano_q = [dict(n) for n in raw_tracks["piano"]]
+        guitar_q = [dict(n) for n in raw_tracks["guitar"]]
+        bass_q = [dict(n) for n in raw_tracks["bass"]]
+        vocals_q = [dict(n) for n in raw_tracks["vocals"]]
+        other_q = [dict(n) for n in raw_tracks["other"]]
+        drums_q = [dict(d) for d in raw_tracks["drums"]]
 
-    # Articulation rules:
-    # - Piano: ZERO same-pitch legato merge! Enforce 14ms key-rebound gap for fast repeated strikes.
-    # - Guitar: tight <= 30ms legato merge so strums & riffs stay punchy.
-    # - Bass / Vocals / Strings / Synth: legato merge enabled (100–130ms).
+    # Onset-aware articulation rules (preserve genuine repeated strums / repeated bass plucks!):
     piano = enforce_piano_rearticulation_gap(piano_q, gap_sec=0.014, min_dur=0.035)
-    guitar = merge_legato_notes(guitar_q, 0.030, min_dur=0.068)
-    bass = merge_legato_notes(bass_q, 0.130)
-    vocals = merge_legato_notes(vocals_q, 0.130)
+    guitar = merge_legato_notes(guitar_q, 0.045, min_dur=0.065, stem_raw=gated_raw_monos.get("guitar"), preserve_reattacks=True)
+    bass = merge_legato_notes(bass_q, 0.110, min_dur=0.065, stem_raw=gated_raw_monos.get("bass"), preserve_reattacks=True)
+    vocals = merge_legato_notes(vocals_q, 0.115, stem_raw=gated_raw_monos.get("vocals"), preserve_reattacks=False)
     strings, synth = route_other_stem_notes(other_q, gated_raw_monos.get("other"))
+
+    # Separate detector confidence from note-specific physical harmonic loudness
+    piano = calibrate_note_velocities_harmonic(piano, gated_raw_monos.get("piano"))
+    guitar = calibrate_note_velocities_harmonic(guitar, gated_raw_monos.get("guitar"))
+    bass = calibrate_note_velocities_harmonic(bass, gated_raw_monos.get("bass"))
+    vocals = calibrate_note_velocities_harmonic(vocals, gated_raw_monos.get("vocals"))
+    strings = calibrate_note_velocities_harmonic(strings, gated_raw_monos.get("other"))
+    synth = calibrate_note_velocities_harmonic(synth, gated_raw_monos.get("other"))
 
     # Promote strong continuous pitch-sweeps / sirens (other -> synth) into clickable RipX notes
     synth = promote_sweep_partials_to_synth_notes(synth, ripx_partials)

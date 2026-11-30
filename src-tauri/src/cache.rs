@@ -5,9 +5,9 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-pub const CACHE_SCHEMA_VERSION: u32 = 3;
+pub const CACHE_SCHEMA_VERSION: u32 = 4;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NoteEvent {
     pub midi: u8,
     pub time: f32,
@@ -16,6 +16,15 @@ pub struct NoteEvent {
     /// Optional RipX-style continuous pitch/amplitude ribbon: `[[dt_sec, pitch_offset_semitones, amp_0_1], ...]`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pitch_curve: Option<Vec<[f32; 3]>>,
+    /// Detector activation / analysis confidence (`0.0..1.0`), kept strictly separate from physical velocity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f32>,
+    /// Separate per-note loudness contour `[[dt_sec, amp_0_1], ...]` for sustained notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amplitude_envelope: Option<Vec<[f32; 2]>>,
+    /// Honest timbre classification hint (`"strings" | "synth" | "uncertain"`) for shared `other` stem notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timbre_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -379,6 +388,7 @@ mod tests {
                 duration: 0.5,
                 velocity: 0.85,
                 pitch_curve: Some(vec![[0.0, 0.0, 0.7], [0.25, 0.18, 1.0], [0.5, -0.05, 0.5]]),
+                ..Default::default()
             }],
             bass: vec![],
             vocals: vec![],

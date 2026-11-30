@@ -22,12 +22,14 @@ import numpy as np
 from dsp_utils import prepare_gated_normalized_stem, reflow_drums_harmonics_to_guitar
 from musicology import (
     build_16th_grid,
+    calibrate_note_velocities_harmonic,
     deduplicate_cross_track_notes,
     detect_key_krumhansl_schmuckler,
     enforce_bass_monophonic_legato,
     filter_low_energy_stem_bleed,
     filter_out_of_key_glitches,
     merge_legato_notes,
+    promote_sweep_partials_to_synth_notes,
     refine_bpm_subframe,
     route_other_stem_notes,
     soft_quantize_notes_16th,
@@ -213,6 +215,51 @@ def test_guitar_low_energy_stem_bleed_filter():
     print("[PASS] Guitar physical-energy stem bleed verification filter")
 
 
+def test_onset_aware_merge_and_harmonic_velocity_and_sweep_filter():
+    sr = 44100
+    # 1. 4 repeated plucked bass attacks at 0.25, 0.50, 0.75, 1.00s -> MUST ALL SURVIVE!
+    plucked = np.zeros(sr * 2, dtype=np.float32)
+    for k in range(4):
+        s0 = int((0.25 + k * 0.25) * sr)
+        nlen = int(0.20 * sr)
+        t = np.arange(nlen, dtype=np.float32) / sr
+        env = np.minimum(1.0, t / 0.005) * np.exp(-t * 14.0)
+        plucked[s0 : s0 + nlen] += 0.7 * env * np.sin(2.0 * math.pi * 73.42 * t)
+    rep = [{"midi": 38, "time": 0.25 + k * 0.25, "duration": 0.18, "velocity": 0.85} for k in range(4)]
+    kept = merge_legato_notes(rep, 0.110, min_dur=0.065, stem_raw=plucked, preserve_reattacks=True)
+    assert len(kept) == 4, f"Expected 4 repeated bass attacks preserved, got {len(kept)}"
+
+    # 2. Continuous steady sustain split by 25ms dropout -> MUST MERGE!
+    t2 = np.arange(sr * 2, dtype=np.float32) / sr
+    steady = (0.6 * np.sin(2.0 * math.pi * 73.42 * t2)).astype(np.float32)
+    split_s = [
+        {"midi": 38, "time": 0.25, "duration": 0.45, "velocity": 0.80},
+        {"midi": 38, "time": 0.725, "duration": 0.50, "velocity": 0.78},
+    ]
+    merged = merge_legato_notes(split_s, 0.110, min_dur=0.065, stem_raw=steady, preserve_reattacks=True)
+    assert len(merged) == 1 and merged[0]["duration"] >= 0.95
+
+    # 3. Simultaneous polyphonic C4 (loud 0.70) + G4 (quiet 0.12) -> physical velocity separates them!
+    poly = (0.70 * np.sin(2.0 * math.pi * 261.63 * t2) + 0.12 * np.sin(2.0 * math.pi * 392.0 * t2)).astype(np.float32)
+    pnotes = [
+        {"midi": 60, "time": 0.2, "duration": 0.8, "velocity": 0.50},
+        {"midi": 67, "time": 0.2, "duration": 0.8, "velocity": 0.90},
+    ]
+    cal = calibrate_note_velocities_harmonic(pnotes, poly, sr=sr)
+    assert abs(cal[0]["confidence"] - 0.50) < 0.01 and abs(cal[1]["confidence"] - 0.90) < 0.01
+    assert cal[0]["velocity"] > cal[1]["velocity"] + 0.25
+    assert len(cal[0].get("amplitude_envelope") or []) >= 4
+
+    # 4. Chaotic low-register zig-zag SFX partial rejected while smooth high siren passes
+    partials = [
+        {"inst": "synth", "t": 35.0, "d": 0.65, "v": 0.75, "c": [[0.0, 40.0, 0.7], [0.1, 45.0, 0.7], [0.2, 39.0, 0.7], [0.3, 46.0, 0.7]]},
+        {"inst": "synth", "t": 10.0, "d": 1.0, "v": 0.80, "c": [[0.0, 64.0, 0.8], [0.3, 66.0, 0.8], [0.6, 68.0, 0.8], [0.9, 70.0, 0.8]]},
+    ]
+    promoted = promote_sweep_partials_to_synth_notes([], partials)
+    assert len(promoted) == 1 and promoted[0]["midi"] == 64
+    print("[PASS] Onset-aware merge + harmonic velocity calibration + sweep smoothness filter")
+
+
 if __name__ == "__main__":
     test_hpss_strict_energy_conservation()
     test_rms_gate_and_peak_norm()
@@ -223,4 +270,5 @@ if __name__ == "__main__":
     test_subframe_bpm_refinement_locks_exact_120_and_decimal()
     test_bass_5th_harmonic_and_monophonic_legato()
     test_guitar_low_energy_stem_bleed_filter()
-    print("\nALL 9 GPU-SERVER PIPELINE UNIT TESTS PASSED!")
+    test_onset_aware_merge_and_harmonic_velocity_and_sweep_filter()
+    print("\nALL 10 GPU-SERVER PIPELINE UNIT TESTS PASSED!")

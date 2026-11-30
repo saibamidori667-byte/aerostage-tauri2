@@ -309,9 +309,42 @@
             </div>
             <div class="flex flex-wrap gap-2 pt-1">
               <button id="import-onnx-btn" type="button" class="pill-btn px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-cyan-200 border border-cyan-500/30 cursor-pointer">一键导入模型 (.zip 压缩包 / .onnx)</button>
-              <button id="import-sf2-btn" type="button" class="pill-btn px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-amber-200 border border-amber-500/30 cursor-pointer">加载 .sf2 音色库渲染当前曲目</button>
             </div>
           </div>
+        </div>
+
+        <!-- Real-Time / Per-Track SoundFont2 (.sf2) Sampled Audio Engine -->
+        <div class="space-y-2 pt-2 border-t border-slate-800/80">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-semibold text-amber-300 uppercase tracking-wider">SF2 采样音源库（RustySynth 逐轨缓存 · 自动选优）</span>
+            <span id="sf2-status-badge" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 truncate max-w-[190px]">检测音色库...</span>
+          </div>
+          <div class="flex flex-col sm:flex-row gap-2">
+            <select id="sf2-select" class="flex-1 bg-slate-900 text-slate-100 rounded-xl px-2.5 py-1.5 border border-slate-700 text-xs">
+              <option value="auto">自动选择（手机轻量内置 / 电脑优先多采样库）</option>
+              <option value="builtin_synth">仅使用内置轻量合成器（免采样）</option>
+            </select>
+            <button id="import-sf2-pack-btn" type="button" class="pill-btn px-2.5 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-400/40 whitespace-nowrap cursor-pointer">
+              导入 .sf2 / .zip
+            </button>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
+            <span>手机端内置 GeneralUser GS（30.8 MB Permissive）；电脑端内置 GeneralUser GS 与 JNS-GM v2（CC0），支持拖入 .sf2 / .zip；无 SF2 时回退至内置轻量合成器。</span>
+            <button id="import-sf2-btn" type="button" class="text-[11px] text-amber-300 hover:text-amber-200 underline underline-offset-2 cursor-pointer whitespace-nowrap">整曲 SF2 离线混音</button>
+          </div>
+        </div>
+
+        <!-- Performance Timing & Quantization Mode (Non-Destructive) -->
+        <div class="space-y-2 pt-2 border-t border-slate-800/80">
+          <div class="flex items-center justify-between gap-2">
+            <span class="text-[11px] font-semibold text-emerald-300 uppercase tracking-wider">演奏时间还原与乐谱量化（无损切换）</span>
+          </div>
+          <select id="quantize-select" class="w-full bg-slate-900 text-slate-100 rounded-xl px-2.5 py-1.5 border border-slate-700 text-xs">
+            <option value="0">忠实还原（0% 量化 · 保留原始演奏时间 · 默认）</option>
+            <option value="0.35">整理乐谱 · 轻度对齐（35% 1/16 网格）</option>
+            <option value="0.75">整理乐谱 · 标准量化（75% 1/16 网格）</option>
+            <option value="1">整理乐谱 · 严格节拍对齐（100% 1/16 网格）</option>
+          </select>
         </div>
 
         <!-- Studio Guitar / Bass Tone Presets (Live Synth + SF2 + MIDI GM Program Sync) -->
@@ -348,13 +381,18 @@
           </div>
         </div>
 
-        <!-- 9-Instrument Fine Volume Sliders -->
+        <!-- Master Volume + Per-Track Source / GM Timbre / Volume Mixer -->
         <div class="space-y-2 pt-2 border-t border-slate-800/80">
           <div class="flex items-center justify-between">
-            <span class="text-[11px] font-semibold text-cyan-300 uppercase tracking-wider">9 乐器独立音量推子</span>
+            <span class="text-[11px] font-semibold text-cyan-300 uppercase tracking-wider">主音量 · 逐轨音源（原声 / SF2 / 轻量）与音色推子</span>
             <button id="reset-mix-btn" type="button" class="text-[11px] text-slate-400 hover:text-cyan-300 cursor-pointer">重置混音</button>
           </div>
-          <div id="volume-sliders-grid" class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2"></div>
+          <div class="flex items-center gap-2.5 bg-slate-900/75 rounded-xl px-2.5 py-2 border border-slate-800">
+            <span class="text-slate-200 font-medium whitespace-nowrap">全局主音量</span>
+            <input id="settings-master-vol-slider" type="range" min="0" max="125" step="1" value="82" class="flex-1 cursor-pointer" />
+            <span id="settings-master-vol-label" class="font-mono text-cyan-300 w-9 text-right shrink-0">82%</span>
+          </div>
+          <div id="volume-sliders-grid" class="grid grid-cols-1 gap-2"></div>
         </div>
 
         <!-- Mobile System Controls (Auto-Rotate / Background Pause / Battery Optimization) -->
@@ -510,6 +548,20 @@
         <span id="time-current" class="text-[11px] font-mono text-slate-300 w-8 sm:w-9 text-right shrink-0">0:00</span>
         <input id="seek-slider" type="range" min="0" max="100" step="0.05" value="0" class="flex-1 min-w-[60px] cursor-pointer" />
         <span id="time-total" class="text-[11px] font-mono text-slate-400 w-8 sm:w-9 shrink-0">0:00</span>
+
+        <!-- Master Volume Bar (Global output level for AI stems / SF2 / Synth) -->
+        <div id="master-vol-wrap" class="flex items-center gap-1 bg-slate-900/75 border border-slate-800 rounded-lg px-1.5 py-0.5 shrink-0" title="全局主音量（点击喇叭一键静音）">
+          <button id="master-mute-btn" type="button" class="text-cyan-300 hover:text-white flex items-center justify-center w-5 h-5 cursor-pointer shrink-0" aria-label="静音或取消静音">
+            <svg id="icon-vol-on" class="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M11 5L6 9H3v6h3l5 4V5zm4.54 3.46a5 5 0 010 7.08m2.83-9.9a9 9 0 010 12.72" />
+            </svg>
+            <svg id="icon-vol-off" class="w-3.5 h-3.5 hidden text-rose-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M11 5L6 9H3v6h3l5 4V5zm5 4l6 6m0-6l-6 6" />
+            </svg>
+          </button>
+          <input id="master-vol-slider" type="range" min="0" max="125" step="1" value="82" class="w-12 sm:w-16 md:w-20 cursor-pointer" />
+          <span id="master-vol-label" class="hidden md:inline text-[10px] font-mono text-slate-300 w-7 text-right">82%</span>
+        </div>
 
         <button id="rate-btn" type="button" class="pill-btn text-[11px] font-mono px-2 py-1 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-cyan-200 border border-slate-700 shrink-0 cursor-pointer" title="播放倍速（0.5x – 1.5x）">1.0x</button>
         <button id="ab-btn" type="button" class="pill-btn text-[11px] font-mono px-2 py-1 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700 shrink-0 cursor-pointer" title="设置 A-B 区间循环练习">A-B</button>

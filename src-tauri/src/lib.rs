@@ -1,11 +1,11 @@
-mod audio_decode;
-mod cache;
+pub mod audio_decode;
+pub mod cache;
 mod local_gpu_server;
 mod model_pack;
 mod remote_gpu;
 mod resynth;
 mod separator;
-mod synth;
+pub mod synth;
 mod transcriber;
 
 use cache::{
@@ -19,8 +19,11 @@ use separator::{
     SeparatedStems, ThermalProfile,
 };
 use serde::Serialize;
-use std::path::PathBuf;
-use synth::{OfflineSf2Synth, SynthRenderSong};
+use std::path::{Path, PathBuf};
+use synth::{
+    render_sf2_tracks_cached, OfflineSf2Synth, Sf2TrackRenderResult, SynthRenderSong,
+    TrackSf2Request,
+};
 use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Clone, Serialize)]
@@ -211,20 +214,28 @@ where
         false,
     );
 
-    // Articulation rules:
-    // - Piano: ZERO same-pitch legato merge! Enforce 14ms key-rebound gap for rapid repeated strikes.
-    // - Guitar: tight <= 30ms legato merge so strums & fast riffs stay crisp.
-    // - Bass / Vocals / Strings / Synth: smooth legato merge enabled (100–130ms).
+    // Onset-aware articulation rules (preserve repeated guitar strums & repeated bass attacks!):
     piano = transcriber::enforce_piano_rearticulation_gap(piano, 0.014, 0.035);
-    guitar = transcriber::merge_legato_notes_ex(guitar, 0.030, 0.068);
-    let mut bass = transcriber::merge_legato_notes(
+    guitar = transcriber::merge_legato_notes_with_stem(guitar, &g_guitar.audio, 0.045, 0.065, true);
+    let mut bass = transcriber::merge_legato_notes_with_stem(
         transcriber::suppress_bass_overtone_ghosts(bass_raw),
-        0.130,
+        &g_bass.audio,
+        0.110,
+        0.065,
+        true,
     );
-    let mut vocals = transcriber::merge_legato_notes(vocals_raw, 0.130);
+    let mut vocals = transcriber::merge_legato_notes_with_stem(vocals_raw, &g_vocals.audio, 0.115, 0.085, false);
 
-    // Faithful 6-stem routing for `other` -> smooth sustained `strings` vs plucky/gliding `synth`
+    // Acoustic-cue routing for `other` -> `strings` vs `synth` (with honest `timbre_hint`)
     let mut other_split = transcriber::route_other_stem_notes_with_stem(other_raw, &g_other.audio);
+
+    // Separate detector confidence from narrowband per-note physical harmonic loudness
+    transcriber::calibrate_note_velocities_harmonic(&mut piano, &g_piano.audio);
+    transcriber::calibrate_note_velocities_harmonic(&mut guitar, &g_guitar.audio);
+    transcriber::calibrate_note_velocities_harmonic(&mut bass, &g_bass.audio);
+    transcriber::calibrate_note_velocities_harmonic(&mut vocals, &g_vocals.audio);
+    transcriber::calibrate_note_velocities_harmonic(&mut other_split.strings, &g_other.audio);
+    transcriber::calibrate_note_velocities_harmonic(&mut other_split.synth, &g_other.audio);
 
     // Extract RipX harmonic partials first so strong continuous pitch sweeps / sirens (other -> synth)
     // and uncovered sliding/bending fundamentals (bass/guitar/vocals/piano) can be rescued cleanly!
@@ -879,6 +890,103 @@ async fn reset_ripx_stem_edits(
     .map_err(|e| e.to_string())?
 }
 
+fn resolve_soundfont_dirs(app: &AppHandle) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let user_dir = data_dir.join("soundfonts");
+    let mut res_dirs = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        res_dirs.push(res_dir.join("resources").join("soundfonts"));
+        res_dirs.push(res_dir.join("soundfonts"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            res_dirs.push(parent.join("resources").join("soundfonts"));
+            res_dirs.push(parent.join("soundfonts"));
+        }
+    }
+    Ok((user_dir, res_dirs))
+}
+
+#[tauri::command]
+async fn list_soundfonts(app: AppHandle) -> Result<Vec<model_pack::SoundFontEntry>, String> {
+    let (user_dir, res_dirs) = resolve_soundfont_dirs(&app)?;
+    tauri::async_runtime::spawn_blocking(move || model_pack::scan_soundfont_dirs(&user_dir, &res_dirs))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn import_soundfont_pack(
+    app: AppHandle,
+    file_path: String,
+) -> Result<model_pack::ImportSoundFontReport, String> {
+    let (user_dir, _) = resolve_soundfont_dirs(&app)?;
+    let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let src = if let Some(rel) = file_path.strip_prefix("__APPCACHE__/") {
+        cache_root.join(rel)
+    } else {
+        PathBuf::from(&file_path)
+    };
+    let is_tmp = file_path.starts_with("__APPCACHE__/import_sf2_tmp.");
+    tauri::async_runtime::spawn_blocking(move || {
+        let res = model_pack::import_soundfont_or_zip(&src, &user_dir);
+        if is_tmp {
+            let _ = std::fs::remove_file(&src);
+        }
+        res
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn delete_user_soundfont(app: AppHandle, file_name: String) -> Result<bool, String> {
+    let (user_dir, _) = resolve_soundfont_dirs(&app)?;
+    let clean = Path::new(&file_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "无效的音色库文件名".to_string())?
+        .to_string();
+    tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        let target = user_dir.join(clean);
+        if target.is_file() {
+            std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn render_sf2_tracks(
+    app: AppHandle,
+    sf2_path: String,
+    tracks: Vec<TrackSf2Request>,
+) -> Result<Vec<Sf2TrackRenderResult>, String> {
+    let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let (user_dir, res_dirs) = resolve_soundfont_dirs(&app)?;
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<Sf2TrackRenderResult>, String> {
+        let resolved_sf2 = if sf2_path.trim().is_empty() {
+            model_pack::scan_soundfont_dirs(&user_dir, &res_dirs)
+                .into_iter()
+                .next()
+                .map(|e| PathBuf::from(e.path))
+                .ok_or_else(|| "未找到已安装的 .sf2 音色库，请先导入 .sf2 文件".to_string())?
+        } else if let Some(rel) = sf2_path.strip_prefix("__APPDATA__/") {
+            user_dir.parent().unwrap_or(&user_dir).join(rel)
+        } else {
+            PathBuf::from(&sf2_path)
+        };
+        render_sf2_tracks_cached(&resolved_sf2, &cache_root, &tracks).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn render_midi_with_sf2(
     app: AppHandle,
@@ -886,12 +994,21 @@ async fn render_midi_with_sf2(
     song: SynthRenderSong,
 ) -> Result<String, String> {
     let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    let (user_dir, res_dirs) = resolve_soundfont_dirs(&app)?;
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
+        let resolved_sf2 = if sf2_path.trim().is_empty() {
+            model_pack::scan_soundfont_dirs(&user_dir, &res_dirs)
+                .into_iter()
+                .next()
+                .map(|e| PathBuf::from(e.path))
+                .ok_or_else(|| "未找到已安装的 .sf2 音色库，请先导入 .sf2 文件".to_string())?
+        } else {
+            PathBuf::from(&sf2_path)
+        };
         let out_dir = cache_root.join("sf2_renders");
         std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
         let out_wav = out_dir.join("rendered_band.wav");
-        let mut synth = OfflineSf2Synth::load(std::path::Path::new(&sf2_path), 44100)
-            .map_err(|e| e.to_string())?;
+        let mut synth = OfflineSf2Synth::load(&resolved_sf2, 44100).map_err(|e| e.to_string())?;
         synth.setup_9_instrument_band_ex(song.guitar_program, song.bass_program);
         synth
             .render_song_to_wav(&song, &out_wav)
@@ -1283,8 +1400,12 @@ pub fn run() {
             delete_cached_song,
             clear_cache,
             import_model_file,
+            list_soundfonts,
+            import_soundfont_pack,
+            delete_user_soundfont,
             apply_ripx_note_edit,
             reset_ripx_stem_edits,
+            render_sf2_tracks,
             render_midi_with_sf2
         ])
         .build(tauri::generate_context!())
