@@ -2578,9 +2578,9 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
   const cleanTitle = decodeDisplayTitle(title || baseName);
   await startAnalysisKeepAlive(`4060 后台解析：${cleanTitle}`, `正在连接 ${baseUrl} ...`);
   try {
-    // 1. NATIVE RUST TOKIO PIPELINE (for all http:// LAN 4060 endpoints in Tauri App!)
+    // 1. NATIVE RUST TOKIO PIPELINE (for both http:// LAN 4060 & https:// Modal Cloud in Tauri App!)
     // Runs completely outside Android WebView JS — locking screen or switching apps NEVER interrupts!
-    if (isTauriApp && targetPath && !browserFile && baseUrl.toLowerCase().startsWith('http://')) {
+    if (isTauriApp && targetPath && !browserFile && /^https?:\/\//i.test(baseUrl)) {
       const taskId = showAnalyzeOverlay(
         `远程 RTX 4060 高精解析：${cleanTitle}`,
         '正在通过 Rust 后台保活线程上传并轮询 4060 GPU...',

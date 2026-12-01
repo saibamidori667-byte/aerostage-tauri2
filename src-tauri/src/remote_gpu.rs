@@ -15,29 +15,38 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::TlsConnector;
 
 #[derive(Debug, Clone)]
 pub struct ParsedHttpUrl {
+    pub use_tls: bool,
     pub host: String,
     pub port: u16,
     pub base_path: String,
 }
 
-/// Parses an `http://host[:port][/prefix]` URL. Returns Err for non-`http://` schemes.
+/// Parses an `http://` or `https://` URL (`http[s]://host[:port][/prefix]`).
 pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
     let trimmed = raw.trim().trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("http://")
-        .ok_or_else(|| anyhow!("原生加速传输仅支持 http:// 局域网地址"))?;
+    let (use_tls, default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (true, 443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (false, 80u16, r)
+    } else {
+        bail!("原生加速传输仅支持 http:// 或 https:// 地址");
+    };
     let (authority, base_path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/').to_string()),
         None => (rest, String::new()),
     };
     if authority.is_empty() {
-        bail!("远程 4060 地址缺少主机名");
+        bail!("远程 GPU 地址缺少主机名");
     }
     let (host, port) = if authority.starts_with('[') {
         // IPv6 literal `[::1]:8765`
@@ -49,7 +58,7 @@ pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
         let p = if let Some(ps) = after.strip_prefix(':') {
             ps.parse::<u16>().context("无效的端口号")?
         } else {
-            80
+            default_port
         };
         (h, p)
     } else if let Some(colon) = authority.rfind(':') {
@@ -57,16 +66,57 @@ pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
         let p = authority[colon + 1..].parse::<u16>().context("无效的端口号")?;
         (h, p)
     } else {
-        (authority.to_string(), 80)
+        (authority.to_string(), default_port)
     };
     if host.is_empty() {
-        bail!("远程 4060 地址主机名为空");
+        bail!("远程 GPU 地址主机名为空");
     }
     Ok(ParsedHttpUrl {
+        use_tls,
         host,
         port,
         base_path,
     })
+}
+
+fn shared_tls_config() -> Arc<ClientConfig> {
+    static TLS_CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    Arc::clone(TLS_CFG.get_or_init(|| {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Arc::new(cfg)
+    }))
+}
+
+enum HttpTransport {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl HttpTransport {
+    async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.write_all(buf).await,
+            Self::Tls(s) => s.write_all(buf).await,
+        }
+    }
+
+    async fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush().await,
+            Self::Tls(s) => s.flush().await,
+        }
+    }
+
+    async fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf).await,
+            Self::Tls(s) => s.read(buf).await,
+        }
+    }
 }
 
 pub struct HttpResponse {
@@ -111,7 +161,7 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Performs a single HTTP/1.1 request over `tokio::net::TcpStream` with connect & I/O timeouts.
+/// Performs a single HTTP/1.1 or HTTPS request over Tokio `TcpStream` (+ `rustls` when TLS).
 pub async fn http_request(
     parsed: &ParsedHttpUrl,
     method: &str,
@@ -120,24 +170,97 @@ pub async fn http_request(
     body: Option<&[u8]>,
     io_timeout: Duration,
 ) -> Result<HttpResponse> {
+    let parsed_owned = parsed.clone();
+    let method_owned = method.to_string();
+    let rel_owned = rel_path.to_string();
+    let headers_owned: Vec<(String, String)> = extra_headers
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    let body_owned = body.map(|b| b.to_vec());
+
+    Box::pin(async move {
+        let mut resp = http_request_once(
+            &parsed_owned,
+            &method_owned,
+            &rel_owned,
+            &headers_owned,
+            body_owned.as_deref(),
+            io_timeout,
+        )
+        .await?;
+
+        // Follow 1 redirect for GET/HEAD cloud edge responses (e.g. Modal / CDN redirects)
+        if (method_owned.eq_ignore_ascii_case("GET") || method_owned.eq_ignore_ascii_case("HEAD"))
+            && matches!(resp.status, 301 | 302 | 307 | 308)
+        {
+            if let Some(loc) = resp.headers.get("location").cloned() {
+                if let Ok(redir_parsed) = parse_http_url(&loc) {
+                    resp = http_request_once(
+                        &redir_parsed,
+                        &method_owned,
+                        "",
+                        &headers_owned,
+                        None,
+                        io_timeout,
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(resp)
+    })
+    .await
+}
+
+async fn http_request_once(
+    parsed: &ParsedHttpUrl,
+    method: &str,
+    rel_path: &str,
+    extra_headers: &[(String, String)],
+    body: Option<&[u8]>,
+    io_timeout: Duration,
+) -> Result<HttpResponse> {
     let addr = if parsed.host.contains(':') {
         format!("[{}]:{}", parsed.host, parsed.port)
     } else {
         format!("{}:{}", parsed.host, parsed.port)
     };
-    let host_header = if parsed.port == 80 {
-        parsed.host.clone()
+    let is_default_port = (!parsed.use_tls && parsed.port == 80) || (parsed.use_tls && parsed.port == 443);
+    let host_header = if is_default_port {
+        if parsed.host.contains(':') {
+            format!("[{}]", parsed.host)
+        } else {
+            parsed.host.clone()
+        }
     } else {
         addr.clone()
     };
 
-    let full_path = format!("{}{}", parsed.base_path, rel_path);
+    let full_path = if parsed.base_path.is_empty() && rel_path.is_empty() {
+        "/".to_string()
+    } else {
+        format!("{}{}", parsed.base_path, rel_path)
+    };
 
     let fut = async {
-        let mut stream = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(&addr))
+        let tcp = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(&addr))
             .await
-            .map_err(|_| anyhow!("连接 4060 服务超时（{addr}）"))?
-            .with_context(|| format!("无法连接到 4060 服务（{addr}），请确认服务端已启动且局域网防火墙已放行"))?;
+            .map_err(|_| anyhow!("连接远程 GPU 服务超时（{addr}）"))?
+            .with_context(|| format!("无法连接到远程 GPU 服务（{addr}），请确认服务端已启动"))?;
+
+        let mut stream = if parsed.use_tls {
+            let server_name = ServerName::try_from(parsed.host.clone())
+                .map_err(|_| anyhow!("无效的 HTTPS 主机名: {}", parsed.host))?;
+            let connector = TlsConnector::from(shared_tls_config());
+            let tls = tokio::time::timeout(Duration::from_secs(15), connector.connect(server_name, tcp))
+                .await
+                .map_err(|_| anyhow!("HTTPS TLS 握手超时（{addr}）"))?
+                .with_context(|| format!("HTTPS TLS 握手失败（{addr}）"))?;
+            HttpTransport::Tls(Box::new(tls))
+        } else {
+            HttpTransport::Plain(tcp)
+        };
 
         let mut head = format!(
             "{method} {full_path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nAccept: */*\r\n"
@@ -689,16 +812,24 @@ mod tests {
     #[test]
     fn parses_lan_and_ipv6_http_urls() {
         let u1 = parse_http_url("http://192.168.1.100:8765/").unwrap();
+        assert!(!u1.use_tls);
         assert_eq!(u1.host, "192.168.1.100");
         assert_eq!(u1.port, 8765);
         assert_eq!(u1.base_path, "");
 
         let u2 = parse_http_url("http://[::1]:9000/gpu").unwrap();
+        assert!(!u2.use_tls);
         assert_eq!(u2.host, "::1");
         assert_eq!(u2.port, 9000);
         assert_eq!(u2.base_path, "/gpu");
 
-        assert!(parse_http_url("https://example.com").is_err());
+        let u3 = parse_http_url("https://demo--aerostage-gpu-cloud-web-app.modal.run/").unwrap();
+        assert!(u3.use_tls);
+        assert_eq!(u3.host, "demo--aerostage-gpu-cloud-web-app.modal.run");
+        assert_eq!(u3.port, 443);
+        assert_eq!(u3.base_path, "");
+
+        assert!(parse_http_url("ftp://example.com").is_err());
     }
 
     #[test]

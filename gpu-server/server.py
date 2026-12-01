@@ -29,7 +29,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import numpy as np
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
@@ -157,7 +157,11 @@ def _stage_from_progress(p: float) -> str:
     return "stage4_export"
 
 
-def _process_job_sync(job: JobState, input_path: Path) -> None:
+def _process_job_sync(
+    job: JobState,
+    input_path: Path,
+    on_progress: Optional[Callable[[JobState], None]] = None,
+) -> None:
     t0 = time.perf_counter()
 
     def set_progress(p: float, msg: str) -> None:
@@ -166,6 +170,8 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
         job.stage = _stage_from_progress(job.progress)
         job.seq += 1
         job.message = msg
+        if on_progress is not None:
+            on_progress(job)
 
     # -------------------------------------------------------------------------
     # Stage 0: FFmpeg Decode to 44.1 kHz Stereo PCM
