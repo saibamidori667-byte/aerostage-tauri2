@@ -21,3 +21,8 @@ __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+release-assets/
+public/models/basic_pitch_nmp.onnx
+*.apk
+*.keystore
+*.jks

@@ -8,10 +8,20 @@ use std::time::{Duration, Instant};
 fn find_real_stems_and_sf2() -> (HashMap<String, String>, Option<String>, f32) {
     let mut stems = HashMap::new();
     let mut duration = 128.8f32;
-    let cached_dir = PathBuf::from(
-        r"C:\Users\tlipo\AppData\Local\com.aerostage.piano3d\aerostage_songs\a7baa542a26cfacd13f0_gpu",
-    );
-    if cached_dir.is_dir() {
+    let cached_dir = std::env::var("AEROSTAGE_TEST_SONG_DIR")
+        .ok()
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("LOCALAPPDATA")
+                .ok()
+                .map(|base| PathBuf::from(base).join("com.aerostage.piano3d").join("aerostage_songs"))
+                .and_then(|dir| {
+                    std::fs::read_dir(dir).ok()?.flatten()
+                        .map(|e| e.path())
+                        .find(|p| p.is_dir() && p.join("drums.mp3").is_file())
+                })
+        });
+    if let Some(cached_dir) = cached_dir.filter(|p| p.is_dir()) {
         for name in ["drums", "bass", "guitar", "piano", "vocals", "other"] {
             let p = cached_dir.join(format!("{name}.mp3"));
             if p.is_file() {
@@ -27,8 +37,10 @@ fn find_real_stems_and_sf2() -> (HashMap<String, String>, Option<String>, f32) {
         }
     }
     let sf2_candidates = [
-        PathBuf::from(r"d:\aerostage-tauri2-main\src-tauri\resources\soundfonts\GeneralUser-GS.sf2"),
-        PathBuf::from(r"d:\aerostage-tauri2-main\public\soundfonts\TimGM6mb.sf2"),
+        PathBuf::from("src-tauri/resources/soundfonts/GeneralUser-GS.sf2"),
+        PathBuf::from("resources/soundfonts/GeneralUser-GS.sf2"),
+        PathBuf::from("public/soundfonts/GeneralUser-GS.sf2"),
+        PathBuf::from("public/soundfonts/TimGM6mb.sf2"),
     ];
     let sf2 = sf2_candidates
         .into_iter()
