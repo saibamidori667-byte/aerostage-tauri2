@@ -4049,6 +4049,27 @@ els.settingsBtn.addEventListener('click', () => {
   void refreshAudioDiagnosticsUI();
 });
 
+let diagWindowBaseline = null;
+
+function captureDiagWindowBaseline(snap) {
+  const na = snap.nativeAudio;
+  return {
+    wallMs: Date.now(),
+    songSec: snap.songPositionSec || 0,
+    rustUnderruns: na ? Number(na.rust_underrun_count ?? na.underrun_count ?? 0) : 0,
+    deviceUnderruns: (na && na.device_underrun_supported && na.device_underrun_count !== null && na.device_underrun_count !== undefined)
+      ? Number(na.device_underrun_count)
+      : null,
+    deviceShortWrites: na ? Number(na.device_short_write_count ?? 0) : 0,
+    deviceZeroWrites: na ? Number(na.device_zero_write_count ?? 0) : 0,
+    deviceWriteErrors: na ? Number(na.device_write_error_count ?? 0) : 0,
+    threadExceptions: na ? Number(na.audio_thread_exception_count ?? 0) : 0,
+    webAudioSteals: Number(snap.voices?.totalSteals ?? 0),
+    rustBuiltinSteals: na ? Number(na.builtin_voice_steals ?? 0) : 0,
+    slowFrames: Number(snap.frame?.droppedFrames ?? 0)
+  };
+}
+
 async function buildDiagnosticsSnapshot() {
   const voiceDiag = audio.getVoiceDiagnostics();
   const schedDiag = audioScheduler.getTelemetry();
@@ -4071,7 +4092,7 @@ async function buildDiagnosticsSnapshot() {
       nativeDiag = await window.__TAURI__.core.invoke('native_audio_get_telemetry');
     } catch (_) {}
   }
-  return {
+  const snap = {
     timestamp: new Date().toISOString(),
     title: state.title,
     songPositionSec: Number((state.currentTime || 0).toFixed(3)),
@@ -4089,12 +4110,38 @@ async function buildDiagnosticsSnapshot() {
     nativeAudio: nativeDiag,
     progressRejectedStaleEvents: progressTracker.rejectedStaleCount
   };
+  if (!diagWindowBaseline) {
+    diagWindowBaseline = captureDiagWindowBaseline(snap);
+  }
+  const base = diagWindowBaseline;
+  const curRustUnderrun = nativeDiag ? Number(nativeDiag.rust_underrun_count ?? nativeDiag.underrun_count ?? 0) : 0;
+  const curDevUnderrun = (nativeDiag && nativeDiag.device_underrun_supported && nativeDiag.device_underrun_count !== null && nativeDiag.device_underrun_count !== undefined)
+    ? Number(nativeDiag.device_underrun_count)
+    : null;
+  snap.windowDelta = {
+    elapsedSec: Number(((Date.now() - base.wallMs) / 1000).toFixed(1)),
+    startSongSec: base.songSec,
+    endSongSec: snap.songPositionSec,
+    rustUnderruns: Math.max(0, curRustUnderrun - base.rustUnderruns),
+    deviceUnderruns: (curDevUnderrun !== null && base.deviceUnderruns !== null)
+      ? Math.max(0, curDevUnderrun - base.deviceUnderruns)
+      : null,
+    deviceShortWrites: Math.max(0, Number(nativeDiag?.device_short_write_count ?? 0) - base.deviceShortWrites),
+    deviceZeroWrites: Math.max(0, Number(nativeDiag?.device_zero_write_count ?? 0) - base.deviceZeroWrites),
+    deviceWriteErrors: Math.max(0, Number(nativeDiag?.device_write_error_count ?? 0) - base.deviceWriteErrors),
+    threadExceptions: Math.max(0, Number(nativeDiag?.audio_thread_exception_count ?? 0) - base.threadExceptions),
+    webAudioSteals: Math.max(0, Number(voiceDiag.totalSteals ?? 0) - base.webAudioSteals),
+    rustBuiltinSteals: Math.max(0, Number(nativeDiag?.builtin_voice_steals ?? 0) - base.rustBuiltinSteals),
+    slowFrames: Math.max(0, Number(frameDiag.droppedFrames ?? 0) - base.slowFrames)
+  };
+  return snap;
 }
 
 async function refreshAudioDiagnosticsUI() {
   if (!els.diagMetricsBox) return;
   const snap = await buildDiagnosticsSnapshot();
   const na = snap.nativeAudio;
+  const wd = snap.windowDelta;
   if (els.diagEngineBadge) {
     els.diagEngineBadge.textContent = na && na.active
       ? `Native Rust (${na.backend || 'audio'})`
@@ -4104,20 +4151,31 @@ async function refreshAudioDiagnosticsUI() {
   const sc = snap.scheduler;
   const vd = snap.voices;
   const lines = [
-    `真实帧率: ${f.fps} FPS | 帧时间 P50/P95/Max: ${f.frameP50Ms}/${f.frameP95Ms}/${f.frameMaxMs} ms (掉帧 ${f.droppedFrames})`,
+    `测试窗口: Δt=${wd.elapsedSec}s | 歌曲区间 ${formatTime(wd.startSongSec)} -> ${formatTime(wd.endSongSec)}`,
+    `真实帧率: ${f.fps} FPS | 帧时间 P50/P95/Max: ${f.frameP50Ms}/${f.frameP95Ms}/${f.frameMaxMs} ms (慢帧次数 ${f.droppedFrames}, 窗口 +${wd.slowFrames})`,
     `调度抖动 P95/Max: ${sc.schedJitterP95Ms}/${sc.schedJitterMaxMs} ms | 延迟音符: ${sc.lateNotes} (最大 ${sc.maxNoteDelayMs} ms) | 时钟卡顿: ${sc.audioClockStalls}`,
-    `内置声部(上限 ${vd.maxVoices}): 当前 ${vd.currentActiveVoices} / 峰值 ${vd.peakActiveVoices} | 抢占总计 ${vd.totalSteals} (持续音 ${vd.sustainedSteals} / 释放尾音 ${vd.releaseSteals})`,
+    `WebAudio 抢占(上限 ${vd.maxVoices}): 当前 ${vd.currentActiveVoices} / 峰值 ${vd.peakActiveVoices} | 总计 ${vd.totalSteals} (窗口 +${wd.webAudioSteals}; 持续音 ${vd.sustainedSteals} / 释放尾音 ${vd.releaseSteals})`,
+    `Rust 内置合成器抢占: ${na ? `${na.builtin_voice_steals} (窗口 +${wd.rustBuiltinSteals})` : '未采集'} | SF2 活跃 MIDI 音符数: ${na ? na.active_sf2_voices : '--'} | RustySynth 内部抢占: 未采集`,
     `AudioContext 延迟: base=${vd.baseLatencyMs ?? '--'}ms / out=${vd.outputLatencyMs ?? '--'}ms | WebPCM 内存: ${snap.memory.webAudioDecodedStemsMb} MB${snap.memory.jsHeapMb !== null ? ` | JS堆: ${snap.memory.jsHeapMb} MB` : ''}`
   ];
   if (na) {
+    const devUnderrunText = (na.device_underrun_supported && na.device_underrun_count !== null && na.device_underrun_count !== undefined)
+      ? `${na.device_underrun_count} (窗口 +${wd.deviceUnderruns ?? 0})`
+      : '未采集';
     lines.push(
-      `原生引擎: active=${na.active} | 欠载=${na.underrun_count} | 回调P95/Max=${na.callback_p95_us}/${na.callback_max_us} us | 有界缓冲RAM=${(na.estimated_ram_bytes / 1048576).toFixed(2)} MB | SF2声部=${na.active_sf2_voices}`
+      `Rust 内部欠载: ${na.rust_underrun_count ?? na.underrun_count} (窗口 +${wd.rustUnderruns}) | 回调P95/Max: ${na.callback_p95_us}/${na.callback_max_us} us | 有界缓冲RAM: ${(na.estimated_ram_bytes / 1048576).toFixed(2)} MB`
+    );
+    lines.push(
+      `设备侧欠载 (AudioTrack): ${devUnderrunText} | 短写次数: ${na.device_short_write_count ?? 0} (窗口 +${wd.deviceShortWrites}) | 零返回: ${na.device_zero_write_count ?? 0} (窗口 +${wd.deviceZeroWrites})`
+    );
+    lines.push(
+      `写入错误: 次数 ${na.device_write_error_count ?? 0} (窗口 +${wd.deviceWriteErrors}) / 最近错误码 ${na.device_last_write_error_code ?? 0} | 播放线程异常: ${na.audio_thread_exception_count ?? 0} (窗口 +${wd.threadExceptions})${na.audio_thread_last_error ? ` [${na.audio_thread_last_error}]` : ''}`
     );
   }
   // Highlight 2:23-2:33 (143s-153s) per-second table if populated
   const winRows = (vd.perSecond || []).filter((r) => r.sec >= 143 && r.sec <= 153);
   if (winRows.length > 0) {
-    lines.push('--- 2:23-2:33 每秒声部与抢占 ---');
+    lines.push('--- 2:23-2:33 每秒 WebAudio 声部与抢占 ---');
     for (const r of winRows) {
       lines.push(`  ${formatTime(r.sec)}: 峰值=${r.activePeak} 均=${r.activeAvg} 抢占=${r.stealsTotal} (持续=${r.stealsSustained} 尾音=${r.stealsRelease})`);
     }
@@ -4133,8 +4191,9 @@ if (els.diagResetBtn) {
     audio.resetVoiceDiagnostics();
     audioScheduler.resetTelemetry();
     frameStats.reset();
+    diagWindowBaseline = null;
     void refreshAudioDiagnosticsUI();
-    showToast('已清零音频/声部/帧时间统计');
+    showToast('已重置测试窗口基线与统计计数');
   });
 }
 if (els.diagExportJsonBtn) {
@@ -4694,7 +4753,7 @@ function animate(now) {
   if (fInfo.fpsUpdated) {
     const sum = frameStats.getSummary();
     els.perfBadge.textContent = `${Math.round(sum.fps)} FPS · ${sum.frameP95Ms.toFixed(0)}ms`;
-    els.perfBadge.title = `真实帧率 ${sum.fps} FPS | 帧时间 P50=${sum.frameP50Ms}ms P95=${sum.frameP95Ms}ms Max=${sum.frameMaxMs}ms | 掉帧=${sum.droppedFrames}`;
+    els.perfBadge.title = `真实帧率 ${sum.fps} FPS | 帧时间 P50=${sum.frameP50Ms}ms P95=${sum.frameP95Ms}ms Max=${sum.frameMaxMs}ms | 慢帧次数=${sum.droppedFrames}`;
   }
 
   // Read authoritative AudioContext playback position (NEVER advance music clock by rAF dt!)

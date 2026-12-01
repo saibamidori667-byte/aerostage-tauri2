@@ -246,6 +246,15 @@ object AeroStageNativeAudio {
     @JvmStatic external fun nativeGetPositionMs(): Long
     @JvmStatic external fun nativeGetDurationMs(): Long
     @JvmStatic external fun nativeGetRate(): Float
+    @JvmStatic external fun nativeReportDeviceDiagnostics(
+        deviceUnderruns: Long,
+        shortWrites: Long,
+        zeroWrites: Long,
+        writeErrors: Long,
+        lastWriteErrorCode: Int,
+        threadExceptions: Long,
+        lastThreadError: String?
+    )
 }
 """
 
@@ -313,6 +322,15 @@ class AeroStageMediaPlaybackService : Service() {
     private var receiverRegistered = false
     @Volatile private var currentTitle = "AeroStage 3D"
     @Volatile private var currentSubtitle = "原生音频引擎"
+
+    @Volatile private var deviceUnderrunBase = 0L
+    @Volatile private var lastTrackUnderrun = 0L
+    @Volatile private var deviceShortWriteCount = 0L
+    @Volatile private var deviceZeroWriteCount = 0L
+    @Volatile private var deviceWriteErrorCount = 0L
+    @Volatile private var deviceLastWriteErrorCode = 0
+    @Volatile private var audioThreadExceptionCount = 0L
+    @Volatile private var audioThreadLastError = ""
 
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
         when (change) {
@@ -427,6 +445,34 @@ class AeroStageMediaPlaybackService : Service() {
         super.onDestroy()
     }
 
+    private fun reportDeviceDiag(track: AudioTrack?) {
+        if (!AeroStageNativeAudio.loaded) return
+        val devUnderruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            if (track != null) {
+                try {
+                    val u = track.underrunCount.toLong().coerceAtLeast(0L)
+                    if (u >= lastTrackUnderrun) {
+                        lastTrackUnderrun = u
+                    }
+                } catch (_: Throwable) {}
+            }
+            deviceUnderrunBase + lastTrackUnderrun
+        } else {
+            -1L
+        }
+        try {
+            AeroStageNativeAudio.nativeReportDeviceDiagnostics(
+                devUnderruns,
+                deviceShortWriteCount,
+                deviceZeroWriteCount,
+                deviceWriteErrorCount,
+                deviceLastWriteErrorCode,
+                audioThreadExceptionCount,
+                audioThreadLastError.ifEmpty { null }
+            )
+        } catch (_: Throwable) {}
+    }
+
     private fun startAudioLoopIfNeeded() {
         if (audioLoopRunning || !AeroStageNativeAudio.loaded) return
         audioLoopRunning = true
@@ -464,42 +510,121 @@ class AeroStageMediaPlaybackService : Service() {
 
             val track = try {
                 trackBuilder.build()
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                audioThreadExceptionCount += 1L
+                audioThreadLastError = "${t.javaClass.simpleName}: ${t.message ?: "AudioTrack.build failed"}"
+                reportDeviceDiag(null)
                 audioLoopRunning = false
                 return@Thread
             }
             audioTrack = track
             val pcm = FloatArray(BLOCK_FRAMES * 2)
             var lastSyncMs = 0L
+            var lastDiagMs = 0L
             var lastKnownPlaying = false
+            var trackPlaying = false
 
             try {
-                track.play()
                 while (audioLoopRunning) {
                     val isPlaying = AeroStageNativeAudio.nativeIsPlaying()
                     if (isPlaying) {
+                        if (!trackPlaying) {
+                            track.play()
+                            trackPlaying = true
+                        }
                         val rendered = AeroStageNativeAudio.nativeRenderStereoPcm(pcm, BLOCK_FRAMES)
                         if (rendered > 0) {
-                            track.write(pcm, 0, rendered * 2, AudioTrack.WRITE_BLOCKING)
+                            val totalFloats = rendered * 2
+                            var offset = 0
+                            var zeroRetries = 0
+                            while (offset < totalFloats && audioLoopRunning && AeroStageNativeAudio.nativeIsPlaying()) {
+                                val written = track.write(
+                                    pcm,
+                                    offset,
+                                    totalFloats - offset,
+                                    AudioTrack.WRITE_BLOCKING
+                                )
+                                if (written > 0) {
+                                    offset += written
+                                    zeroRetries = 0
+                                    if (offset < totalFloats && audioLoopRunning && AeroStageNativeAudio.nativeIsPlaying()) {
+                                        deviceShortWriteCount += 1L
+                                    }
+                                } else if (written == 0) {
+                                    if (!audioLoopRunning || !AeroStageNativeAudio.nativeIsPlaying()) {
+                                        break
+                                    }
+                                    deviceZeroWriteCount += 1L
+                                    zeroRetries += 1
+                                    if (zeroRetries >= 20) {
+                                        reportDeviceDiag(track)
+                                        break
+                                    }
+                                    Thread.sleep(5)
+                                } else {
+                                    if (!audioLoopRunning) {
+                                        break
+                                    }
+                                    deviceWriteErrorCount += 1L
+                                    deviceLastWriteErrorCode = written
+                                    if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                                        audioThreadExceptionCount += 1L
+                                        audioThreadLastError = "AudioTrack ERROR_DEAD_OBJECT ($written)"
+                                    }
+                                    reportDeviceDiag(track)
+                                    if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                                        audioLoopRunning = false
+                                    } else {
+                                        Thread.sleep(25)
+                                    }
+                                    break
+                                }
+                            }
+                        } else {
+                            // Avoid busy-spin if nativeRenderStereoPcm returns 0
+                            Thread.sleep(5)
                         }
                     } else {
+                        if (trackPlaying) {
+                            try { track.pause() } catch (_: Throwable) {}
+                            try { track.flush() } catch (_: Throwable) {}
+                            trackPlaying = false
+                        }
                         // Sleep cleanly when paused so CPU/battery usage drops to ~0% while lock-screen session stays live
                         Thread.sleep(25)
                     }
                     val nowMs = System.currentTimeMillis()
+                    val diagInterval = if (isPlaying) 250L else 500L
+                    if (isPlaying != lastKnownPlaying || nowMs - lastDiagMs >= diagInterval) {
+                        lastDiagMs = nowMs
+                        reportDeviceDiag(track)
+                    }
                     if (isPlaying != lastKnownPlaying || (isPlaying && nowMs - lastSyncMs >= 1000L)) {
                         lastKnownPlaying = isPlaying
                         lastSyncMs = nowMs
                         refreshMediaSessionAndNotification()
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (ie: InterruptedException) {
+                if (audioLoopRunning) {
+                    audioThreadExceptionCount += 1L
+                    audioThreadLastError = "InterruptedException: ${ie.message ?: ""}"
+                    reportDeviceDiag(track)
+                }
+            } catch (t: Throwable) {
+                audioThreadExceptionCount += 1L
+                audioThreadLastError = "${t.javaClass.simpleName}: ${t.message ?: ""}"
+                reportDeviceDiag(track)
             } finally {
+                reportDeviceDiag(track)
+                deviceUnderrunBase += lastTrackUnderrun
+                lastTrackUnderrun = 0L
                 try { track.pause() } catch (_: Throwable) {}
                 try { track.flush() } catch (_: Throwable) {}
                 try { track.release() } catch (_: Throwable) {}
                 audioTrack = null
                 audioLoopRunning = false
+                reportDeviceDiag(null)
             }
         }, "AeroStage-NativeAudioTrack").apply { start() }
     }

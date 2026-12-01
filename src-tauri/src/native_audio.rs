@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -153,6 +153,15 @@ pub struct NativeAudioTelemetry {
     pub playing: bool,
     pub position_sec: f64,
     pub underrun_count: u64,
+    pub rust_underrun_count: u64,
+    pub device_underrun_supported: bool,
+    pub device_underrun_count: Option<u64>,
+    pub device_short_write_count: u64,
+    pub device_zero_write_count: u64,
+    pub device_write_error_count: u64,
+    pub device_last_write_error_code: i32,
+    pub audio_thread_exception_count: u64,
+    pub audio_thread_last_error: String,
     pub callback_count: u64,
     pub callback_p95_us: u64,
     pub callback_max_us: u64,
@@ -160,6 +169,7 @@ pub struct NativeAudioTelemetry {
     pub buffered_frames_min: usize,
     pub active_stem_streams: usize,
     pub active_sf2_voices: u32,
+    pub rustysynth_internal_steals: Option<u64>,
     pub builtin_voice_steals: u64,
     pub loop_wrap_count: u64,
     pub seek_restore_count: u64,
@@ -1213,6 +1223,14 @@ pub struct NativeAudioEngine {
 
     // Telemetry
     underrun_count: AtomicU64,
+    device_underrun_supported: AtomicBool,
+    device_underrun_count: AtomicU64,
+    device_short_write_count: AtomicU64,
+    device_zero_write_count: AtomicU64,
+    device_write_error_count: AtomicU64,
+    device_last_write_error_code: AtomicI32,
+    audio_thread_exception_count: AtomicU64,
+    audio_thread_last_error: Mutex<String>,
     callback_count: AtomicU64,
     callback_max_us: AtomicU64,
     callback_ring_us: Mutex<Vec<u64>>,
@@ -1252,6 +1270,14 @@ impl NativeAudioEngine {
                 },
             ),
             underrun_count: AtomicU64::new(0),
+            device_underrun_supported: AtomicBool::new(false),
+            device_underrun_count: AtomicU64::new(0),
+            device_short_write_count: AtomicU64::new(0),
+            device_zero_write_count: AtomicU64::new(0),
+            device_write_error_count: AtomicU64::new(0),
+            device_last_write_error_code: AtomicI32::new(0),
+            audio_thread_exception_count: AtomicU64::new(0),
+            audio_thread_last_error: Mutex::new(String::new()),
             callback_count: AtomicU64::new(0),
             callback_max_us: AtomicU64::new(0),
             callback_ring_us: Mutex::new(Vec::with_capacity(256)),
@@ -1596,6 +1622,36 @@ impl NativeAudioEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_device_diagnostics(
+        &self,
+        supported: bool,
+        underrun_count: u64,
+        short_writes: u64,
+        zero_writes: u64,
+        write_error_count: u64,
+        last_write_error_code: i32,
+        thread_exception_count: u64,
+        last_thread_error: Option<String>,
+    ) {
+        self.device_underrun_supported.store(supported, Ordering::Release);
+        if supported {
+            self.device_underrun_count.store(underrun_count, Ordering::Release);
+        }
+        self.device_short_write_count.store(short_writes, Ordering::Release);
+        self.device_zero_write_count.store(zero_writes, Ordering::Release);
+        self.device_write_error_count.store(write_error_count, Ordering::Release);
+        self.device_last_write_error_code.store(last_write_error_code, Ordering::Release);
+        self.audio_thread_exception_count.store(thread_exception_count, Ordering::Release);
+        if let Some(err) = last_thread_error {
+            if !err.is_empty() {
+                if let Ok(mut g) = self.audio_thread_last_error.lock() {
+                    *g = err;
+                }
+            }
+        }
+    }
+
     pub fn get_telemetry(&self) -> NativeAudioTelemetry {
         let backend = self
             .backend_name
@@ -1630,6 +1686,19 @@ impl NativeAudioEngine {
             })
             .unwrap_or(0);
 
+        let rust_underruns = self.underrun_count.load(Ordering::Relaxed);
+        let dev_supported = self.device_underrun_supported.load(Ordering::Acquire);
+        let dev_underruns = if dev_supported {
+            Some(self.device_underrun_count.load(Ordering::Acquire))
+        } else {
+            None
+        };
+        let last_thread_err = self
+            .audio_thread_last_error
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default();
+
         NativeAudioTelemetry {
             active,
             backend,
@@ -1637,7 +1706,16 @@ impl NativeAudioEngine {
             playing: self.playing.load(Ordering::Acquire),
             position_sec: self.position_frames.load(Ordering::Acquire) as f64
                 / ENGINE_SAMPLE_RATE as f64,
-            underrun_count: self.underrun_count.load(Ordering::Relaxed),
+            underrun_count: rust_underruns,
+            rust_underrun_count: rust_underruns,
+            device_underrun_supported: dev_supported,
+            device_underrun_count: dev_underruns,
+            device_short_write_count: self.device_short_write_count.load(Ordering::Acquire),
+            device_zero_write_count: self.device_zero_write_count.load(Ordering::Acquire),
+            device_write_error_count: self.device_write_error_count.load(Ordering::Acquire),
+            device_last_write_error_code: self.device_last_write_error_code.load(Ordering::Acquire),
+            audio_thread_exception_count: self.audio_thread_exception_count.load(Ordering::Acquire),
+            audio_thread_last_error: last_thread_err,
             callback_count: self.callback_count.load(Ordering::Relaxed),
             callback_p95_us: p95,
             callback_max_us: self.callback_max_us.load(Ordering::Relaxed),
@@ -1645,6 +1723,7 @@ impl NativeAudioEngine {
             buffered_frames_min: min_buf,
             active_stem_streams: n_streams,
             active_sf2_voices: self.active_sf2_voices.load(Ordering::Relaxed),
+            rustysynth_internal_steals: None,
             builtin_voice_steals: steals,
             loop_wrap_count: self.loop_wrap_count.load(Ordering::Relaxed),
             seek_restore_count: self.seek_restore_count.load(Ordering::Relaxed),
@@ -1987,7 +2066,7 @@ fn run_cpal_desktop_output_loop(engine: Arc<NativeAudioEngine>) -> Result<()> {
 #[cfg(target_os = "android")]
 mod android_jni {
     use super::*;
-    use jni::objects::{JClass, JFloatArray};
+    use jni::objects::{JClass, JFloatArray, JString};
     use jni::sys::{jboolean, jdouble, jfloat, jint, jlong};
     use jni::JNIEnv;
 
@@ -2083,6 +2162,35 @@ mod android_jni {
         _class: JClass,
     ) -> jfloat {
         global_native_audio().rate_x1000.load(Ordering::Acquire) as f32 / 1000.0
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_aerostage_piano3d_AeroStageNativeAudio_nativeReportDeviceDiagnostics(
+        mut env: JNIEnv,
+        _class: JClass,
+        device_underruns: jlong,
+        short_writes: jlong,
+        zero_writes: jlong,
+        write_errors: jlong,
+        last_write_error_code: jint,
+        thread_exceptions: jlong,
+        last_thread_error: JString,
+    ) {
+        let err_msg = if !last_thread_error.is_null() {
+            env.get_string(&last_thread_error).ok().map(|s| s.into())
+        } else {
+            None
+        };
+        global_native_audio().update_device_diagnostics(
+            device_underruns >= 0,
+            device_underruns.max(0) as u64,
+            short_writes.max(0) as u64,
+            zero_writes.max(0) as u64,
+            write_errors.max(0) as u64,
+            last_write_error_code,
+            thread_exceptions.max(0) as u64,
+            err_msg,
+        );
     }
 }
 
@@ -2183,5 +2291,37 @@ mod tests {
         assert_eq!(tele2.underrun_count, 0, "Expected 0 underruns on bounded stream, got {}", tele2.underrun_count);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn device_diagnostics_separation_and_reporting() {
+        let engine = NativeAudioEngine::new();
+        let t0 = engine.get_telemetry();
+        assert_eq!(t0.rust_underrun_count, 0);
+        assert!(!t0.device_underrun_supported);
+        assert_eq!(t0.device_underrun_count, None);
+        assert_eq!(t0.rustysynth_internal_steals, None);
+
+        engine.update_device_diagnostics(
+            true,
+            7,
+            3,
+            1,
+            2,
+            -6,
+            1,
+            Some("AudioTrack ERROR_DEAD_OBJECT (-6)".to_string()),
+        );
+        let t1 = engine.get_telemetry();
+        assert_eq!(t1.rust_underrun_count, 0);
+        assert!(t1.device_underrun_supported);
+        assert_eq!(t1.device_underrun_count, Some(7));
+        assert_eq!(t1.device_short_write_count, 3);
+        assert_eq!(t1.device_zero_write_count, 1);
+        assert_eq!(t1.device_write_error_count, 2);
+        assert_eq!(t1.device_last_write_error_code, -6);
+        assert_eq!(t1.audio_thread_exception_count, 1);
+        assert_eq!(t1.audio_thread_last_error, "AudioTrack ERROR_DEAD_OBJECT (-6)");
+        assert_eq!(t1.rustysynth_internal_steals, None);
     }
 }
