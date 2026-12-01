@@ -4737,6 +4737,11 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
+let lastTimeCurrentText = '';
+let lastSeekSliderStr = '';
+let lastChordBadgeText = '';
+const lastLedActive = Object.create(null);
+
 function animate(now) {
   if (document.hidden) {
     rafId = null;
@@ -4770,14 +4775,26 @@ function animate(now) {
       }
     }
 
-    els.seekSlider.value = state.currentTime;
-    els.timeCurrent.textContent = formatTime(state.currentTime);
+    const sliderStr = state.currentTime.toFixed(2);
+    if (sliderStr !== lastSeekSliderStr) {
+      lastSeekSliderStr = sliderStr;
+      els.seekSlider.value = state.currentTime;
+    }
+    const timeText = formatTime(state.currentTime);
+    if (timeText !== lastTimeCurrentText) {
+      lastTimeCurrentText = timeText;
+      els.timeCurrent.textContent = timeText;
+    }
   }
 
-  // Update live chord readout (~8 Hz to stay super lightweight)
+  // Update live chord readout (~8 Hz to stay super lightweight, skip DOM write if unchanged)
   if (now - state.lastChordUpdate > 125) {
     state.lastChordUpdate = now;
-    els.chordBadge.textContent = detectChordAtTime(state.notes, state.currentTime);
+    const nextChord = detectChordAtTime(state.notes, state.currentTime);
+    if (nextChord !== lastChordBadgeText) {
+      lastChordBadgeText = nextChord;
+      els.chordBadge.textContent = nextChord;
+    }
   }
 
   const hitFlags = stage3d.updateAndRender(
@@ -4791,7 +4808,11 @@ function animate(now) {
   );
 
   for (const inst of INSTRUMENTS) {
-    if (leds[inst.id]) leds[inst.id].classList.toggle('led-active', !!hitFlags[inst.id]);
+    const on = !!hitFlags[inst.id];
+    if (lastLedActive[inst.id] !== on) {
+      lastLedActive[inst.id] = on;
+      if (leds[inst.id]) leds[inst.id].classList.toggle('led-active', on);
+    }
   }
 
   if (state.viewMode === '2d') {

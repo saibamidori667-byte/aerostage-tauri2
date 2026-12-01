@@ -1,4 +1,4 @@
-import { INSTRUMENTS, BLACK_NOTE_SET, formatTime, midiToName } from './instruments.js';
+import { INSTRUMENTS, BLACK_NOTE_SET, formatTime, midiToName, lowerBoundByMaxEnd } from './instruments.js';
 
 function lowerBoundBy(arr, target, key) {
   let lo = 0;
@@ -428,7 +428,7 @@ export class RipxRibbonView {
         const panThreshold = downHit ? 9 : 6;
         if (Math.hypot(dx, dy) > panThreshold) {
           moved = true;
-          this.canvas.style.cursor = 'grabbing';
+          if (this.canvas.style.cursor !== 'grabbing') this.canvas.style.cursor = 'grabbing';
           if (Math.abs(dx) > 4) this._disableFollowUI();
           const maxScroll = Math.max(0, this.state.duration * this.state.ripx.pxPerSec - (rect.width - this._keyWidth()) + 120);
           this.state.ripx.scrollX = Math.max(0, Math.min(maxScroll, dragStartScrollX - dx));
@@ -536,23 +536,36 @@ export class RipxRibbonView {
     ctx.rect(keyW, this.RULER_H, plotW, H - this.RULER_H);
     ctx.clip();
 
-    // 2. Horizontal 88-key semitone grid
+    // 2. Horizontal 88-key semitone grid (batched into 2 paths!)
     for (let m = visMidiLo; m <= visMidiHi; m++) {
-      const yCenter = this._midiToY(m, H);
-      const yTop = yCenter - rowH * 0.5;
+      const yTop = this._midiToY(m, H) - rowH * 0.5;
       const isBlack = BLACK_NOTE_SET.has(m % 12);
       ctx.fillStyle = isBlack ? 'rgba(8, 12, 22, 0.94)' : 'rgba(16, 24, 40, 0.42)';
       ctx.fillRect(keyW, yTop, plotW, rowH);
-
-      ctx.strokeStyle = (m % 12 === 0) ? 'rgba(100, 116, 139, 0.42)' : 'rgba(30, 41, 59, 0.38)';
-      ctx.lineWidth = (m % 12 === 0) ? 1 : 0.65;
-      ctx.beginPath();
-      ctx.moveTo(keyW, yTop + rowH);
-      ctx.lineTo(W, yTop + rowH);
-      ctx.stroke();
     }
+    ctx.strokeStyle = 'rgba(100, 116, 139, 0.42)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let m = visMidiLo; m <= visMidiHi; m++) {
+      if (m % 12 !== 0) continue;
+      const yLine = this._midiToY(m, H) + rowH * 0.5;
+      ctx.moveTo(keyW, yLine);
+      ctx.lineTo(W, yLine);
+    }
+    ctx.stroke();
 
-    // 3. Musical Bar / Beat vertical grid
+    ctx.strokeStyle = 'rgba(30, 41, 59, 0.38)';
+    ctx.lineWidth = 0.65;
+    ctx.beginPath();
+    for (let m = visMidiLo; m <= visMidiHi; m++) {
+      if (m % 12 === 0) continue;
+      const yLine = this._midiToY(m, H) + rowH * 0.5;
+      ctx.moveTo(keyW, yLine);
+      ctx.lineTo(W, yLine);
+    }
+    ctx.stroke();
+
+    // 3. Musical Bar / Beat vertical grid (batched into 2 paths!)
     const bpm = Math.max(40, Math.min(240, this.state.bpm || 120));
     const beatSec = 60 / bpm;
     const startSec = Math.max(0, scrollX / pxPerSec);
@@ -560,18 +573,29 @@ export class RipxRibbonView {
     const firstBeat = Math.max(0, Math.floor(startSec / beatSec));
     const lastBeat = Math.ceil(endSec / beatSec) + 1;
 
+    ctx.strokeStyle = 'rgba(100, 116, 139, 0.36)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
     for (let b = firstBeat; b <= lastBeat; b++) {
-      const s = b * beatSec;
-      const x = Math.round(keyW + s * pxPerSec - scrollX) + 0.5;
+      if (b % 4 !== 0) continue;
+      const x = Math.round(keyW + b * beatSec * pxPerSec - scrollX) + 0.5;
       if (x < keyW - 2 || x > W + 2) continue;
-      const isBar = (b % 4 === 0);
-      ctx.strokeStyle = isBar ? 'rgba(100, 116, 139, 0.36)' : 'rgba(51, 65, 85, 0.20)';
-      ctx.lineWidth = isBar ? 1 : 0.65;
-      ctx.beginPath();
       ctx.moveTo(x, this.RULER_H);
       ctx.lineTo(x, H);
-      ctx.stroke();
     }
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(51, 65, 85, 0.20)';
+    ctx.lineWidth = 0.65;
+    ctx.beginPath();
+    for (let b = firstBeat; b <= lastBeat; b++) {
+      if (b % 4 === 0) continue;
+      const x = Math.round(keyW + b * beatSec * pxPerSec - scrollX) + 0.5;
+      if (x < keyW - 2 || x > W + 2) continue;
+      ctx.moveTo(x, this.RULER_H);
+      ctx.lineTo(x, H);
+    }
+    ctx.stroke();
 
     const visStartT = startSec - 1.5;
     const visEndT = endSec + 1.0;
@@ -676,9 +700,11 @@ export class RipxRibbonView {
       ctx.globalAlpha = 1.0;
     }
 
-    // 5B. Interactive Selectable Foreground Fundamental Ribbons (O(log N) binary-search scan!)
+    // 5B. Interactive Selectable Foreground Fundamental Ribbons (O(log N) max-end lookup + batched straight bars!)
     this._hitBoxes.length = 0;
     const activePianoKeys = new Map();
+    const straightNotes = [];
+    const specialNotes = [];
 
     for (let li = 0; li < RIPX_DRAW_ORDER.length; li++) {
       const instId = RIPX_DRAW_ORDER[li];
@@ -687,7 +713,9 @@ export class RipxRibbonView {
       const notes = this.state.notes[instId] || [];
       if (notes.length === 0) continue;
       const audible = isTrackAudible(instId);
-      const nStart = lowerBoundBy(notes, visStartT - 8.5, 'time');
+      const nStart = lowerBoundByMaxEnd(notes, visStartT);
+      straightNotes.length = 0;
+      specialNotes.length = 0;
 
       for (let i = nStart; i < notes.length; i++) {
         const n = notes[i];
@@ -704,14 +732,55 @@ export class RipxRibbonView {
         const isSel = this.selected && this.selected.note === n && this.selected.instId === instId;
         const vel = Math.max(0.25, Math.min(1.0, n.velocity || 0.75));
         const maxHalfH = Math.max(2.6, Math.min(rowH * 0.48, (0.28 + 0.22 * vel) * rowH));
+        const isHover = !isSel && audible && this.hoverHit && this.hoverHit.note === n && this.hoverHit.instId === instId;
 
         if (isHit) activePianoKeys.set(n.midi, inst.color);
 
         const curve = n.pitch_curve;
+        if ((!curve || curve.length < 2) && !isHit && !isSel && !isHover) {
+          const w = Math.max(5, x1 - x0);
+          straightNotes.push({ x0, yBase, w, maxHalfH });
+          if (audible) {
+            this._hitBoxes.push({ instId, note: n, index: i, x0, x1, y0: yBase - maxHalfH, y1: yBase + maxHalfH });
+          }
+        } else {
+          specialNotes.push({ n, i, x0, x1, yBase, isHit, isSel, isHover, vel, maxHalfH, curve });
+        }
+      }
+
+      if (straightNotes.length > 0) {
+        ctx.globalAlpha = audible ? 0.84 : 0.08;
+        ctx.fillStyle = inst.color;
+        ctx.beginPath();
+        for (let k = 0; k < straightNotes.length; k++) {
+          const b = straightNotes[k];
+          if (b.w < 8 || b.maxHalfH < 3.5) {
+            ctx.rect(b.x0, b.yBase - b.maxHalfH, b.w, b.maxHalfH * 2);
+          } else {
+            ctx.roundRect(b.x0, b.yBase - b.maxHalfH, b.w, b.maxHalfH * 2, Math.min(b.maxHalfH, 4));
+          }
+        }
+        ctx.fill();
+
+        if (audible) {
+          ctx.strokeStyle = inst.glow;
+          ctx.lineWidth = 0.9;
+          ctx.globalAlpha = 0.78;
+          ctx.beginPath();
+          for (let k = 0; k < straightNotes.length; k++) {
+            const b = straightNotes[k];
+            ctx.moveTo(b.x0 + 2, b.yBase);
+            ctx.lineTo(b.x0 + b.w - 2, b.yBase);
+          }
+          ctx.stroke();
+        }
+      }
+
+      for (let s = 0; s < specialNotes.length; s++) {
+        const { n, i, x0, x1, yBase, isHit, isSel, isHover, vel, maxHalfH, curve } = specialNotes[s];
         let minY = yBase - maxHalfH;
         let maxY = yBase + maxHalfH;
 
-        // Crisp high-contrast fundamental ribbons clearly distinguishable from dim background partials
         const baseAlpha = 0.64 + 0.30 * vel;
         ctx.globalAlpha = !audible ? 0.08 : (isHit || isSel ? 0.98 : baseAlpha);
         ctx.fillStyle = isHit ? inst.glow : inst.color;
@@ -765,8 +834,6 @@ export class RipxRibbonView {
           ctx.stroke();
         }
 
-        // Hover highlight & Selection frame + Live Vertical Pitch-Drag Ghost Preview
-        const isHover = !isSel && audible && this.hoverHit && this.hoverHit.note === n && this.hoverHit.instId === instId;
         if (isHover) {
           ctx.globalAlpha = 0.85;
           ctx.strokeStyle = 'rgba(224, 242, 254, 0.85)';

@@ -146,6 +146,37 @@ const HARMONIC_WEIGHTS = {
   woodwind: 0.7
 };
 
+const MAX_END_CACHE = new WeakMap();
+
+export function buildNoteMaxEndIndex(notes) {
+  if (!Array.isArray(notes) || notes.length === 0) return null;
+  const cached = MAX_END_CACHE.get(notes);
+  if (cached && cached.length === notes.length) return cached;
+  const maxEnds = new Float32Array(notes.length);
+  let curMax = -Infinity;
+  for (let i = 0; i < notes.length; i++) {
+    const n = notes[i];
+    const end = (n.time || 0) + (n.duration || n.d || 0.25);
+    if (end > curMax) curMax = end;
+    maxEnds[i] = curMax;
+  }
+  MAX_END_CACHE.set(notes, maxEnds);
+  return maxEnds;
+}
+
+export function lowerBoundByMaxEnd(notes, targetTime) {
+  if (!Array.isArray(notes) || notes.length === 0) return 0;
+  const maxEnds = buildNoteMaxEndIndex(notes);
+  let lo = 0;
+  let hi = notes.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (maxEnds[mid] < targetTime) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /**
  * Estimates the currently sounding musical chord at timestamp `t` across harmonic tracks.
  */
@@ -158,7 +189,8 @@ export function detectChordAtTime(notesByInst, t) {
   for (const [id, weight] of Object.entries(HARMONIC_WEIGHTS)) {
     const arr = notesByInst[id];
     if (!arr || arr.length === 0) continue;
-    for (let i = 0; i < arr.length; i++) {
+    const startIdx = lowerBoundByMaxEnd(arr, t - 0.05);
+    for (let i = startIdx; i < arr.length; i++) {
       const n = arr[i];
       if (n.time > t + 0.05) break;
       if (t >= n.time - 0.03 && t <= n.time + (n.duration || 0.2) + 0.04) {
