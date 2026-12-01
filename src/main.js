@@ -16,6 +16,7 @@ import {
 import { parseMidiFile, exportSongToMidiBytes } from './midi.js';
 import { AudioEngine, analyzeAudioBufferLocal } from './audioEngine.js';
 import { AudioClockScheduler } from './audioScheduler.js';
+import { ProgressTracker, FrameStatsTracker, deduplicateQuantizedTrack } from './stabilityUtils.js';
 import { Stage3D } from './stage3d.js';
 import { Daw2DView } from './daw2d.js';
 import { RipxRibbonView } from './ripxView.js';
@@ -64,7 +65,8 @@ const state = {
   loopB: null,
   ecoMode: false,
   autoRotate: savedEngineCfg.autoRotate !== false,
-  autoPauseOnBackground: savedEngineCfg.autoPauseOnBackground !== false,
+  // Default OFF so locking screen or switching apps keeps playing music continuously!
+  autoPauseOnBackground: savedEngineCfg.autoPauseOnBackground === true,
   isAnalyzing: false,
   sourceMode: 'synth', // 'synth' | 'tauriStems' | 'audioBuffer' | 'videoStream'
   mixMode: 'stems',    // 'stems' | 'synth' | 'hybrid' (when tauriStems active)
@@ -74,6 +76,9 @@ const state = {
   remoteUrl: savedEngineCfg.remoteUrl || 'http://192.168.1.100:8765',
   remoteToken: savedEngineCfg.remoteToken || '',
   remoteStemFormat: savedEngineCfg.remoteStemFormat === 'ogg' ? 'ogg' : 'mp3',
+  remoteTranscriptionMode: ['stems_default', 'dettato_mix', 'yourmt3_mix', 'muscriptor_mix'].includes(savedEngineCfg.remoteTranscriptionMode)
+    ? savedEngineCfg.remoteTranscriptionMode
+    : 'stems_default',
   localGpuProxy: savedEngineCfg.localGpuProxy || '',
   localGpuAutoStop: savedEngineCfg.localGpuAutoStop !== false,
   guitarTone: GUITAR_TONE_PRESETS[savedEngineCfg.guitarTone] ? savedEngineCfg.guitarTone : 'crunch',
@@ -98,6 +103,7 @@ const state = {
   mute: Object.fromEntries(INSTRUMENTS.map((i) => [i.id, false])),
   drumSubMute: { kick: false, snare: false, hihat: false, drums_other: false },
   hasDrumSubStems: false,
+  activeStemPaths: null,
   pendingDrumStemPaths: null,
   drumSubStemsLoaded: false,
   ripxPartials: [],
@@ -133,6 +139,7 @@ function saveEngineConfig() {
       remoteUrl: state.remoteUrl,
       remoteToken: state.remoteToken,
       remoteStemFormat: state.remoteStemFormat,
+      remoteTranscriptionMode: state.remoteTranscriptionMode,
       localGpuProxy: state.localGpuProxy,
       localGpuAutoStop: state.localGpuAutoStop,
       guitarTone: state.guitarTone,
@@ -325,6 +332,7 @@ const els = {
   remoteUrlInput: $('remote-url-input'),
   remoteTokenInput: $('remote-token-input'),
   remoteFormatSelect: $('remote-format-select'),
+  remoteTranscriptionModeSelect: $('remote-transcription-mode-select'),
   testRemoteBtn: $('test-remote-btn'),
   remoteHealthBox: $('remote-health-box'),
   local4060HostBox: $('local-4060-host-box'),
@@ -362,6 +370,12 @@ const els = {
   batteryOptRow: $('battery-opt-row'),
   batteryOptDesc: $('battery-opt-desc'),
   batteryOptBtn: $('battery-opt-btn'),
+  diagEngineBadge: $('diag-engine-badge'),
+  diagMetricsBox: $('diag-metrics-box'),
+  diagRefreshBtn: $('diag-refresh-btn'),
+  diagResetBtn: $('diag-reset-btn'),
+  diagExportJsonBtn: $('diag-export-json-btn'),
+  diagPrerenderSegBtn: $('diag-prerender-seg-btn'),
   cachedSongsList: $('cached-songs-list'),
   clearCacheBtn: $('clear-cache-btn'),
   analyzeOverlay: $('analyze-overlay'),
@@ -508,7 +522,7 @@ function syncMediaSession() {
     } catch (_) {}
   }
   const ab = getAndroidBridge();
-  if (ab && typeof ab.updateMediaNotification === 'function') {
+  if (ab && typeof ab.updateMediaNotification === 'function' && !(nativeClock && nativeClock.active)) {
     try { ab.updateMediaNotification(title, artist, !!state.playing); } catch (_) {}
   }
 }
@@ -521,20 +535,23 @@ const ANALYZE_STAGE_META = [
   { label: '步骤 5/5 · 回传与解码加载', min: 91, max: 100 }
 ];
 
+const progressTracker = new ProgressTracker();
+const frameStats = new FrameStatsTracker(120);
 let analyzeTimerId = null;
 let analyzeStartMs = 0;
-let analyzeLastTickMs = 0;
-let analyzeCurPct = 0;
-let analyzeStepPctVal = 0;
-let analyzeCurStage = 0;
 
-function inferAnalyzeStageAndStep(pct, desc) {
+function inferAnalyzeStageAndStep(pct, desc, explicitStage = null) {
   const s = String(desc || '');
   let stage = 0;
-  if (/阶段\s*1|RoFormer|htdemucs|分离|HPSS|频谱分轨/.test(s)) stage = 1;
+  if (explicitStage === 'load_audio') stage = 4;
+  else if (explicitStage === 'commit_cache' || explicitStage === 'stage4_export') stage = 4;
+  else if (explicitStage === 'musicology' || explicitStage === 'stage3_musicology' || explicitStage === 'download_stems') stage = 3;
+  else if (explicitStage === 'transcription' || explicitStage === 'stage2_transcription') stage = 2;
+  else if (explicitStage === 'separation' || explicitStage === 'stage1_separation') stage = 1;
+  else if (/阶段\s*1|RoFormer|htdemucs|分离|HPSS|频谱分轨/.test(s)) stage = 1;
   else if (/阶段\s*2|扒谱|转录|钢琴|吉他|贝斯|人声|DrumSep|鼓件|RipX/.test(s)) stage = 2;
   else if (/阶段\s*3|节拍|BPM|量化|调性|去重|乐理/.test(s)) stage = 3;
-  else if (/阶段\s*4|回传|解码|缓存|封装|提交|完成|母带|SoundFont/.test(s)) stage = 4;
+  else if (/阶段\s*4|回传|解码|缓存|封装|提交|完成|母带|SoundFont|播放器|音轨/.test(s)) stage = 4;
   else if (pct >= 90) stage = 4;
   else if (pct >= 79) stage = 3;
   else if (pct >= 46) stage = 2;
@@ -559,7 +576,7 @@ function inferAnalyzeStageAndStep(pct, desc) {
   if (stepPct === null) {
     const meta = ANALYZE_STAGE_META[stage];
     const span = Math.max(1, meta.max - meta.min);
-    stepPct = Math.max(5, Math.min(99, Math.round(((pct - meta.min) / span) * 100)));
+    stepPct = Math.max(0, Math.min(100, Math.round(((pct - meta.min) / span) * 100)));
   }
   if (pct >= 100) stepPct = 100;
   return { stage, stepPct };
@@ -580,17 +597,21 @@ function renderAnalyzeStagePills(activeStage) {
   });
 }
 
-function updateAnalyzeProgress(pct, desc = null) {
-  const safePct = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
-  analyzeCurPct = safePct;
-  analyzeLastTickMs = performance.now();
+function updateAnalyzeProgress(pct, desc = null, meta = {}) {
+  const res = progressTracker.apply({
+    taskId: meta.taskId || null,
+    stage: meta.stage || null,
+    seq: meta.seq ?? null,
+    pct
+  });
+  if (!res.accepted) return false;
+
+  const safePct = res.pct;
   if (desc !== null && desc !== undefined && els.analyzeDesc) {
     els.analyzeDesc.textContent = String(desc);
   }
   const curDesc = els.analyzeDesc ? els.analyzeDesc.textContent : '';
-  const { stage, stepPct } = inferAnalyzeStageAndStep(safePct, curDesc);
-  analyzeCurStage = stage;
-  analyzeStepPctVal = stepPct;
+  const { stage, stepPct } = inferAnalyzeStageAndStep(safePct, curDesc, res.stage);
 
   if (els.analyzeBar) els.analyzeBar.style.width = `${safePct}%`;
   if (els.analyzePct) els.analyzePct.textContent = `${safePct}%`;
@@ -599,20 +620,22 @@ function updateAnalyzeProgress(pct, desc = null) {
   if (els.analyzeStepPct) els.analyzeStepPct.textContent = `${stepPct}%`;
   if (els.analyzeStepBar) els.analyzeStepBar.style.width = `${stepPct}%`;
   renderAnalyzeStagePills(stage);
+  return true;
 }
 
-function showAnalyzeOverlay(title, desc, pct = 8) {
+function showAnalyzeOverlay(title, desc, pct = 4, stage = 'prepare_decode') {
+  const taskId = progressTracker.beginTask(pct, stage);
   els.analyzeOverlay.classList.remove('hidden');
   els.analyzeOverlay.classList.add('flex');
   els.analyzeTitle.textContent = title;
   analyzeStartMs = performance.now();
-  analyzeLastTickMs = analyzeStartMs;
   if (els.analyzeElapsed) els.analyzeElapsed.textContent = '已用 0:00';
   if (els.analyzeHeartbeat) els.analyzeHeartbeat.textContent = '实时运行中';
-  updateAnalyzeProgress(pct, desc);
+  updateAnalyzeProgress(pct, desc, { taskId, stage });
 
   if (analyzeTimerId) clearInterval(analyzeTimerId);
   let dotPhase = 0;
+  // Real elapsed-time & liveness indicator ONLY — NEVER fabricates or inflates percentages!
   analyzeTimerId = setInterval(() => {
     const now = performance.now();
     const sec = Math.max(0, Math.floor((now - analyzeStartMs) / 1000));
@@ -625,14 +648,8 @@ function showAnalyzeOverlay(title, desc, pct = 8) {
     if (els.analyzeHeartbeat) {
       els.analyzeHeartbeat.textContent = `实时运行中${'.'.repeat(dotPhase)}`;
     }
-    // Smooth asymptotic sub-step crawl during long blocking GPU/render ops so it never looks frozen
-    if (now - analyzeLastTickMs > 1400 && analyzeStepPctVal < 93 && analyzeCurPct < 99) {
-      analyzeStepPctVal = Math.min(93, analyzeStepPctVal + Math.max(0.4, (94 - analyzeStepPctVal) * 0.045));
-      const shown = Math.round(analyzeStepPctVal);
-      if (els.analyzeStepPct) els.analyzeStepPct.textContent = `${shown}%`;
-      if (els.analyzeStepBar) els.analyzeStepBar.style.width = `${shown}%`;
-    }
-  }, 450);
+  }, 500);
+  return taskId;
 }
 
 function hideAnalyzeOverlay() {
@@ -640,6 +657,7 @@ function hideAnalyzeOverlay() {
     clearInterval(analyzeTimerId);
     analyzeTimerId = null;
   }
+  progressTracker.endTask();
   els.analyzeOverlay.classList.add('hidden');
   els.analyzeOverlay.classList.remove('flex');
 }
@@ -748,7 +766,7 @@ const ripxView = new RipxRibbonView(
       audio.playPiano(midi, 0.55, 0.85 * (state.volumes.piano ?? 1.0));
     },
     onAuditionNote: (instId, note) => {
-      audio.auditionNoteFromStem(instId, note);
+      void auditionNoteWithLazyStem(instId, note);
     },
     onSelectNote: (sel) => syncRipxSelectionUI(sel)
   }
@@ -893,6 +911,7 @@ function buildInstrumentMixerUI() {
       const lbl = els.volumeSlidersGrid.querySelector(`[data-vol-label="${id}"]`);
       if (lbl) lbl.textContent = `${pct}%`;
       audio.updateLiveStemGains(state);
+      syncNativeAudioMix();
     });
   });
 
@@ -906,6 +925,11 @@ function buildInstrumentMixerUI() {
         return;
       }
       state.trackSources[id] = val;
+      if (nativeClock.active) {
+        syncNativeAudioMix();
+        updateMixModeUI();
+        return;
+      }
       if (val === 'sf2') {
         await ensureRustySynthSf2Tracks([id], false);
       }
@@ -935,6 +959,10 @@ function buildInstrumentMixerUI() {
         if (els.bassToneSelect) els.bassToneSelect.value = state.bassTone;
       }
       saveEngineConfig();
+      if (nativeClock.active) {
+        syncNativeAudioMix();
+        return;
+      }
       await invalidateAndRefreshSf2Tracks([id], false);
     });
   });
@@ -963,6 +991,7 @@ function syncTrackButtonsUI() {
   daw2d.syncHeaderButtons();
   ripxView.syncLayersPanel();
   audio.updateLiveStemGains(state);
+  syncNativeAudioMix();
 }
 
 // =============================================================================
@@ -1016,11 +1045,290 @@ function updateMixModeUI() {
   }
   const only = srcs.values().next().value;
   if (only === 'stem') els.mixModeBtn.textContent = 'AI原声分轨';
-  else if (only === 'sf2') els.mixModeBtn.textContent = (audio.sf2StemBuffers || audio.hasActiveSf2()) ? 'SF2采样音源' : '轻量合成(回退)';
+  else if (only === 'sf2') els.mixModeBtn.textContent = (nativeClock.active || audio.sf2StemBuffers || audio.hasActiveSf2()) ? 'SF2采样音源' : '轻量合成(回退)';
   else els.mixModeBtn.textContent = '内置轻量合成';
 }
 
+// =============================================================================
+// 5A. NATIVE RUST MULTI-TRACK STREAMING AUDIO & SF2 CLOCK BRIDGE
+// =============================================================================
+const nativeClock = {
+  active: false,
+  playing: false,
+  posSec: 0,
+  rate: 1.0,
+  syncedAtMs: 0,
+  backend: '',
+  pollId: null,
+  syncSeq: 0
+};
+
+function isNativeRuntimeAvailable() {
+  return typeof window !== 'undefined' && !!(window.__TAURI__ && window.__TAURI__.core);
+}
+
+function shouldUseNativeAudio() {
+  return isNativeRuntimeAvailable() && (state.sourceMode === 'tauriStems' || state.sourceMode === 'synth');
+}
+
+function resolveSf2PathForNative() {
+  if (state.sf2Selection === 'builtin_synth') return null;
+  const activeMeta = audio.getActiveSf2Meta();
+  if (activeMeta && activeMeta.path) return activeMeta.path;
+  const catalog = state.sf2Catalog || [];
+  let chosen = state.sf2Selection === 'auto'
+    ? pickAutoSoundFont(catalog, state.notes)
+    : (catalog.find((c) => c.id === state.sf2Selection) || pickAutoSoundFont(catalog, state.notes));
+  if (!chosen) return ''; // empty string lets Rust auto-scan soundfonts dirs
+  if (chosen.path) return chosen.path;
+  if (chosen.file_name) return `__APPDATA__/soundfonts/${chosen.file_name}`;
+  return '';
+}
+
+function buildNativeMixConfig() {
+  const sources = {};
+  const volumes = {};
+  const mutes = {};
+  const programs = {};
+  const hasStems = state.sourceMode === 'tauriStems' && !!(state.activeStemPaths && Object.keys(state.activeStemPaths).length > 0);
+  for (const inst of INSTRUMENTS) {
+    const id = inst.id;
+    let src = state.trackSources[id] || (hasStems ? 'stem' : 'sf2');
+    if (src === 'stem' && !hasStems) src = state.sf2Selection === 'builtin_synth' ? 'synth' : 'sf2';
+    if (src === 'sf2' && state.sf2Selection === 'builtin_synth') src = 'synth';
+    sources[id] = src;
+    volumes[id] = Number(state.volumes[id] ?? 1.0);
+    mutes[id] = !!state.mute[id];
+    programs[id] = Number(state.trackPrograms[id] ?? 0);
+  }
+  return {
+    master_volume: Number(state.masterVolume ?? 0.82),
+    master_muted: !!state.masterMuted,
+    sources,
+    volumes,
+    mutes,
+    drum_sub_mutes: {
+      kick: !!(state.drumSubMute && state.drumSubMute.kick),
+      snare: !!(state.drumSubMute && state.drumSubMute.snare),
+      hihat: !!(state.drumSubMute && state.drumSubMute.hihat),
+      drums_other: !!(state.drumSubMute && state.drumSubMute.drums_other)
+    },
+    solo: state.solo || null,
+    programs,
+    has_stems: hasStems,
+    hybrid_mode: state.mixMode === 'hybrid'
+  };
+}
+
+function syncNativeAudioMix() {
+  if (!nativeClock.active || !isNativeRuntimeAvailable()) return;
+  window.__TAURI__.core.invoke('native_audio_update_mix', { mix: buildNativeMixConfig() }).catch(() => {});
+}
+
+function startAndroidNativeMediaServiceIfNeeded() {
+  const ab = getAndroidBridge();
+  if (ab && typeof ab.startNativePlaybackService === 'function') {
+    const title = decodeDisplayTitle(state.title || 'AeroStage 3D');
+    const artist = `${state.bpm} BPM · ${state.shortModeBadge || '9乐器演奏台'}`;
+    try { ab.startNativePlaybackService(title, artist); } catch (_) {}
+  }
+}
+
+function stopAndroidNativeMediaServiceIfNeeded() {
+  const ab = getAndroidBridge();
+  if (ab && typeof ab.stopNativePlaybackService === 'function') {
+    try { ab.stopNativePlaybackService(); } catch (_) {}
+  }
+}
+
+function applyNativeStateSnapshot(ns) {
+  if (!ns || typeof ns !== 'object') return;
+  const now = performance.now();
+  const prevPos = nativeClock.posSec;
+  nativeClock.posSec = Number(ns.position_sec) || 0;
+  nativeClock.rate = Number(ns.playback_rate) || 1.0;
+  nativeClock.playing = !!ns.playing;
+  nativeClock.syncedAtMs = now;
+  if (ns.backend) nativeClock.backend = ns.backend;
+
+  // Detect external lock-screen / Android MediaSession Play/Pause/Seek changes!
+  if (Math.abs(nativeClock.posSec - prevPos) > 0.65) {
+    resetPlayedFlags(nativeClock.posSec);
+  }
+  if (nativeClock.playing !== state.playing) {
+    state.playing = nativeClock.playing;
+    state.currentTime = nativeClock.posSec;
+    updatePlayButtonUI();
+    els.seekSlider.value = state.currentTime;
+    els.timeCurrent.textContent = formatTime(state.currentTime);
+    syncMediaSession();
+  } else if (!state.playing) {
+    state.currentTime = nativeClock.posSec;
+  }
+}
+
+function ensureNativeStatePoller() {
+  if (nativeClock.pollId !== null) return;
+  nativeClock.pollId = setInterval(() => {
+    if (!nativeClock.active || document.hidden || !isNativeRuntimeAvailable()) return;
+    window.__TAURI__.core.invoke('native_audio_get_state')
+      .then((ns) => applyNativeStateSnapshot(ns))
+      .catch(() => {});
+  }, 160);
+}
+
+function deactivateNativeAudio() {
+  if (nativeClock.active && isNativeRuntimeAvailable()) {
+    window.__TAURI__.core.invoke('native_audio_pause').catch(() => {});
+  }
+  nativeClock.active = false;
+  nativeClock.playing = false;
+  stopAndroidNativeMediaServiceIfNeeded();
+}
+
+async function syncSongToNativeAudio({ preservePosition = false, autoPlay = false } = {}) {
+  if (!shouldUseNativeAudio()) {
+    deactivateNativeAudio();
+    return false;
+  }
+  const seq = ++nativeClock.syncSeq;
+  const savedPos = preservePosition ? Math.max(0, Math.min(state.duration, getAuthoritativeSongTime())) : 0;
+  const wasPlaying = preservePosition ? state.playing : autoPlay;
+
+  const tracks = {};
+  for (const inst of INSTRUMENTS) {
+    if (inst.id === 'drums') continue;
+    tracks[inst.id] = (state.notes[inst.id] || []).map((n) => ({
+      midi: Math.round(Number(n.midi) || 60),
+      time: Number(n.time) || 0,
+      duration: Math.max(0.04, Number(n.duration) || 0.2),
+      velocity: Math.max(0.1, Math.min(1.0, Number(n.velocity) || 0.72)),
+      pitch_curve: Array.isArray(n.pitch_curve) ? n.pitch_curve : null,
+      amplitude_envelope: Array.isArray(n.amplitude_envelope) ? n.amplitude_envelope : null,
+      confidence: Number.isFinite(Number(n.confidence)) ? Number(n.confidence) : null
+    }));
+  }
+  const drums = (state.notes.drums || []).map((d) => ({
+    type: d.type || 'hihat',
+    midi: Math.round(Number(d.midi) || 42),
+    time: Number(d.time) || 0,
+    duration: Math.max(0.08, Number(d.duration) || 0.14),
+    velocity: Math.max(0.1, Math.min(1.0, Number(d.velocity) || 0.8))
+  }));
+
+  const payload = {
+    title: decodeDisplayTitle(state.title || 'AeroStage 3D'),
+    artist: `${state.bpm} BPM · ${state.shortModeBadge || '9乐器演奏台'}`,
+    duration: Math.max(1, Number(state.duration) || 20),
+    bpm: Number(state.bpm) || 120,
+    stem_paths: state.sourceMode === 'tauriStems' && state.activeStemPaths ? state.activeStemPaths : {},
+    sf2_path: resolveSf2PathForNative(),
+    tracks,
+    drums,
+    mix: buildNativeMixConfig()
+  };
+
+  try {
+    const ns = await window.__TAURI__.core.invoke('native_audio_load_song', { payload });
+    if (seq !== nativeClock.syncSeq) return false;
+    if (!ns || !ns.active || ns.backend === 'cpal_unavailable') {
+      nativeClock.active = false;
+      return false;
+    }
+    nativeClock.active = true;
+    nativeClock.backend = ns.backend || 'native';
+    ensureNativeStatePoller();
+
+    // Stop any WebAudio voices/buffers so native Rust engine is the sole audio output!
+    audioScheduler.stop(true);
+    audio.stopAllExternal(els.hiddenVideo);
+
+    if (state.playbackRate !== 1.0) {
+      await window.__TAURI__.core.invoke('native_audio_set_rate', { rate: state.playbackRate }).catch(() => {});
+    }
+    if (state.loopA !== null && state.loopB !== null) {
+      await window.__TAURI__.core.invoke('native_audio_set_loop', {
+        loopA: state.loopA,
+        loopB: state.loopB
+      }).catch(() => {});
+    }
+    if (savedPos > 0.01) {
+      const sNs = await window.__TAURI__.core.invoke('native_audio_seek', { sec: savedPos }).catch(() => ns);
+      applyNativeStateSnapshot(sNs);
+    } else {
+      applyNativeStateSnapshot(ns);
+    }
+    if (wasPlaying || state.playing) {
+      startAndroidNativeMediaServiceIfNeeded();
+      const pNs = await window.__TAURI__.core.invoke('native_audio_play').catch(() => null);
+      if (pNs) applyNativeStateSnapshot(pNs);
+      state.playing = true;
+      updatePlayButtonUI();
+    }
+    updateMixModeUI();
+    return true;
+  } catch (err) {
+    console.warn('[AeroStage NativeAudio] load_song failed, keeping WebAudio fallback:', err);
+    nativeClock.active = false;
+    return false;
+  }
+}
+
+async function ensureSingleStemDecodedForRipx(stemKey) {
+  if (audio.stemBuffers && audio.stemBuffers[stemKey]) return true;
+  if (!isNativeRuntimeAvailable() || !state.activeStemPaths || !state.activeStemPaths[stemKey]) return false;
+  try {
+    const ctx = audio.ensureCtx();
+    const url = window.__TAURI__.core.convertFileSrc(state.activeStemPaths[stemKey]);
+    const resp = await fetchWithTimeout(url, {}, 25000);
+    if (!resp.ok) return false;
+    const decoded = await ctx.decodeAudioData(await resp.arrayBuffer());
+    if (!audio.stemBuffers) audio.stemBuffers = {};
+    audio.stemBuffers[stemKey] = decoded;
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+async function auditionNoteWithLazyStem(instId, note) {
+  const stemKey = INST_TO_STEM_KEY[instId] || 'other';
+  if (state.sourceMode === 'tauriStems' && (!audio.stemBuffers || !audio.stemBuffers[stemKey])) {
+    await ensureSingleStemDecodedForRipx(stemKey);
+  }
+  audio.auditionNoteFromStem(instId, note);
+}
+
+async function ensureAllStemsDecodedForOfflineExport(onProgress = null) {
+  if (state.sourceMode !== 'tauriStems' || !state.activeStemPaths || !isNativeRuntimeAvailable()) return false;
+  const ctx = audio.ensureCtx();
+  const baseKeys = ['drums', 'bass', 'guitar', 'piano', 'vocals', 'other'].filter((k) => state.activeStemPaths[k]);
+  let decodedTemporary = false;
+  if (!audio.stemBuffers) audio.stemBuffers = {};
+  for (let i = 0; i < baseKeys.length; i++) {
+    const k = baseKeys[i];
+    if (audio.stemBuffers[k]) continue;
+    if (onProgress) onProgress(0.05 + (i / Math.max(1, baseKeys.length)) * 0.15, `按需解码导出分轨 (${i + 1}/${baseKeys.length}: ${k})...`);
+    const url = window.__TAURI__.core.convertFileSrc(state.activeStemPaths[k]);
+    const resp = await fetchWithTimeout(url, {}, 25000);
+    if (!resp.ok) continue;
+    audio.stemBuffers[k] = await ctx.decodeAudioData(await resp.arrayBuffer());
+    decodedTemporary = true;
+  }
+  return decodedTemporary;
+}
+
 function getAuthoritativeSongTime() {
+  if (nativeClock.active) {
+    if (!nativeClock.playing) return nativeClock.posSec;
+    const dtSec = Math.max(0, (performance.now() - nativeClock.syncedAtMs) / 1000);
+    let est = nativeClock.posSec + dtSec * (nativeClock.rate || 1.0);
+    if (state.loopA !== null && state.loopB !== null && state.loopB > state.loopA + 0.05 && est >= state.loopB) {
+      const span = state.loopB - state.loopA;
+      est = state.loopA + ((est - state.loopA) % span);
+    }
+    return Math.max(0, Math.min(state.duration, est));
+  }
   if (!state.playing) return state.currentTime;
   if (state.sourceMode === 'videoStream' && els.hiddenVideo) {
     return els.hiddenVideo.currentTime || 0;
@@ -1084,7 +1392,7 @@ function quantizeTrackNotesFromRaw(rawMap, bpm, beatOffset, strength) {
   for (const inst of INSTRUMENTS) {
     const isDrum = inst.id === 'drums';
     const minDur = inst.id === 'piano' ? 0.04 : 0.065;
-    out[inst.id] = (rawMap[inst.id] || []).map((n) => {
+    const snapped = (rawMap[inst.id] || []).map((n) => {
       const copy = Object.assign({}, n);
       const t0 = Math.max(0, snap(Number(n.time) || 0));
       copy.time = Number(t0.toFixed(4));
@@ -1096,7 +1404,9 @@ function quantizeTrackNotesFromRaw(rawMap, bpm, beatOffset, strength) {
       if (Array.isArray(n.pitch_curve)) copy.pitch_curve = n.pitch_curve.map((pt) => pt.slice());
       if (Array.isArray(n.amplitude_envelope)) copy.amplitude_envelope = n.amplitude_envelope.map((pt) => pt.slice());
       return copy;
-    }).sort((a, b) => a.time - b.time);
+    });
+    // Strictly collapse same-tick/near-exact same-pitch collisions introduced by grid quantization!
+    out[inst.id] = deduplicateQuantizedTrack(snapped, isDrum, minDur, 0.018, 0.012);
   }
   return out;
 }
@@ -1107,9 +1417,13 @@ async function applyQuantizeToActiveSong(silent = false) {
   audioScheduler.resetCursors(state.currentTime);
   ripxView.clearSelection();
   ripxView.syncLayersPanel();
-  const sf2Ids = INSTRUMENTS.map((i) => i.id).filter((id) => audio.getEffectiveTrackSource(id, state) === 'sf2');
-  if (sf2Ids.length > 0) {
-    await invalidateAndRefreshSf2Tracks(sf2Ids, true);
+  if (nativeClock.active) {
+    await syncSongToNativeAudio({ preservePosition: true });
+  } else {
+    const sf2Ids = INSTRUMENTS.map((i) => i.id).filter((id) => audio.getEffectiveTrackSource(id, state) === 'sf2');
+    if (sf2Ids.length > 0) {
+      await invalidateAndRefreshSf2Tracks(sf2Ids, true);
+    }
   }
   if (!silent) {
     const pct = Math.round(state.quantizeStrength * 100);
@@ -1121,19 +1435,41 @@ function pausePlayback() {
   if (!state.playing) return;
   state.currentTime = getAuthoritativeSongTime();
   state.playing = false;
-  audioScheduler.stop(true);
-  audio.stopAllExternal(els.hiddenVideo);
+  if (nativeClock.active && isNativeRuntimeAvailable()) {
+    nativeClock.playing = false;
+    nativeClock.posSec = state.currentTime;
+    nativeClock.syncedAtMs = performance.now();
+    window.__TAURI__.core.invoke('native_audio_pause')
+      .then((ns) => applyNativeStateSnapshot(ns))
+      .catch(() => {});
+  } else {
+    audioScheduler.stop(true);
+    audio.stopAllExternal(els.hiddenVideo);
+  }
   updatePlayButtonUI();
   syncMediaSession();
 }
 
 function startPlayback() {
-  audio.ensureCtx();
   if (state.playing) return;
   if (state.currentTime >= state.duration - 0.1) {
     state.currentTime = 0;
     resetPlayedFlags(0);
   }
+  if (nativeClock.active && isNativeRuntimeAvailable()) {
+    state.playing = true;
+    nativeClock.playing = true;
+    nativeClock.posSec = state.currentTime;
+    nativeClock.syncedAtMs = performance.now();
+    startAndroidNativeMediaServiceIfNeeded();
+    window.__TAURI__.core.invoke('native_audio_play')
+      .then((ns) => applyNativeStateSnapshot(ns))
+      .catch(() => {});
+    updatePlayButtonUI();
+    syncMediaSession();
+    return;
+  }
+  audio.ensureCtx();
   state.playing = true;
   const anchor = audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
   audioScheduler.start(state.currentTime, state.playbackRate, anchor);
@@ -1149,7 +1485,13 @@ function togglePlay() {
 function seekTo(sec) {
   state.currentTime = Math.max(0, Math.min(state.duration, sec));
   resetPlayedFlags(state.currentTime);
-  if (state.playing) {
+  if (nativeClock.active && isNativeRuntimeAvailable()) {
+    nativeClock.posSec = state.currentTime;
+    nativeClock.syncedAtMs = performance.now();
+    window.__TAURI__.core.invoke('native_audio_seek', { sec: state.currentTime })
+      .then((ns) => applyNativeStateSnapshot(ns))
+      .catch(() => {});
+  } else if (state.playing) {
     audioScheduler.stop(true);
     const anchor = audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
     audioScheduler.start(state.currentTime, state.playbackRate, anchor);
@@ -1161,7 +1503,7 @@ function seekTo(sec) {
   syncMediaSession();
 }
 
-function applyLoadedSong({ notes, duration, bpm, beatOffset = 0, title, sourceMode, badgeText }) {
+function applyLoadedSong({ notes, duration, bpm, beatOffset = 0, title, sourceMode, badgeText, skipNativeSync = false }) {
   state.playing = false;
   audioScheduler.stop(true);
   audio.stopAllExternal(els.hiddenVideo);
@@ -1213,6 +1555,13 @@ function applyLoadedSong({ notes, duration, bpm, beatOffset = 0, title, sourceMo
   updateMixModeUI();
   updatePlayButtonUI();
   syncMediaSession();
+  if (!skipNativeSync) {
+    if (shouldUseNativeAudio()) {
+      void syncSongToNativeAudio({ preservePosition: false, autoPlay: false });
+    } else {
+      deactivateNativeAudio();
+    }
+  }
   if (typeof syncSoundFontForCurrentSong === 'function') {
     void syncSoundFontForCurrentSong(true);
   }
@@ -1300,6 +1649,7 @@ let pendingSongLoads = 0;
 function loadDemo(id) {
   activeSongLoadToken++;
   state.activeSongHash = null;
+  state.activeStemPaths = null;
   state.ripxPartials = [];
   state.hasDrumSubStems = false;
   state.pendingDrumStemPaths = null;
@@ -1332,9 +1682,15 @@ const isTauriApp = typeof window !== 'undefined' && !!window.__TAURI__;
 
 if (isTauriApp && window.__TAURI__.event) {
   window.__TAURI__.event.listen('analysis-progress', (ev) => {
-    const { progress, message } = ev.payload || {};
-    updateAnalyzeProgress(Math.round((progress || 0) * 100), message || null);
-    updateAnalysisKeepAlive(message || '正在后台解析...', progress || 0);
+    const { task_id, stage, seq, progress, message } = ev.payload || {};
+    const accepted = updateAnalyzeProgress(Math.round((progress || 0) * 100), message || null, {
+      taskId: task_id || null,
+      stage: stage || null,
+      seq: seq ?? null
+    });
+    if (accepted) {
+      updateAnalysisKeepAlive(message || '正在后台解析...', progress || 0);
+    }
   });
 }
 
@@ -1417,8 +1773,9 @@ async function ensureDrumSubStemsLoaded() {
 async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) {
   const loadToken = ++activeSongLoadToken;
 
-  // Explicitly stop & disconnect old audio and release old stereo PCM stems BEFORE decoding next song!
+  // Explicitly stop & disconnect old audio and release old stereo PCM stems BEFORE loading next song!
   state.playing = false;
+  state.activeStemPaths = null;
   state.pendingDrumStemPaths = null;
   state.drumSubStemsLoaded = false;
   audio.releaseAudioBuffers(els.hiddenVideo);
@@ -1438,43 +1795,22 @@ async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) 
     drums: (res.drums || []).map((d) => ({ ...d, played: false }))
   };
 
-  // Decode ONLY the 6 base stems SEQUENTIALLY (never Promise.all) to keep Android WebView peak RAM low!
-  // DrumSep physical sub-stems (`kick/snare/hihat/drums_other`) are decoded lazily on-demand when clicked.
-  const ctx = audio.ensureCtx();
   const drumSubObj = res.drum_stems && typeof res.drum_stems === 'object' ? res.drum_stems : null;
   const drumSubKeys = drumSubObj
     ? ['kick', 'snare', 'hihat', 'drums_other'].filter((k) => drumSubObj[k])
     : [];
   const hasDrumSubs = drumSubKeys.length >= 3;
 
-  const entries = Object.entries(res.stems || {});
-  const decodedStems = {};
-  for (let i = 0; i < entries.length; i++) {
-    if (loadToken !== activeSongLoadToken) return false;
-    const [k, p] = entries[i];
-    if (!els.analyzeOverlay.classList.contains('hidden')) {
-      updateAnalyzeProgress(
-        Math.round(68 + ((i + 1) / Math.max(1, entries.length)) * 30),
-        `正在顺序解码分轨 (${i + 1}/${entries.length}：${k})...`
-      );
-    }
-    const url = window.__TAURI__.core.convertFileSrc(p);
-    const r = await fetchWithTimeout(url, {}, 25000);
-    if (loadToken !== activeSongLoadToken) return false;
-    if (!r.ok) throw new Error(`分轨音频读取失败 (${k}: HTTP ${r.status})`);
-    const rawArr = await r.arrayBuffer();
-    if (loadToken !== activeSongLoadToken) return false;
-    decodedStems[k] = await ctx.decodeAudioData(rawArr);
-    await new Promise((resolve) => setTimeout(resolve, 0));
+  // Store filesystem paths for bounded chunked streaming in Native Rust Audio Engine (~8.5 MB total RAM!)
+  const stemPathsMap = { ...(res.stems || {}) };
+  if (hasDrumSubs) {
+    for (const k of drumSubKeys) stemPathsMap[k] = drumSubObj[k];
   }
-  if (loadToken !== activeSongLoadToken) return false;
-
-  audio.stemBuffers = decodedStems;
-  audio.audioBuffer = null;
+  state.activeStemPaths = stemPathsMap;
   state.mixMode = 'stems';
   state.hasDrumSubStems = hasDrumSubs;
   state.pendingDrumStemPaths = hasDrumSubs ? drumSubObj : null;
-  state.drumSubStemsLoaded = false;
+  state.drumSubStemsLoaded = hasDrumSubs;
   state.drumSubMute = { kick: false, snare: false, hihat: false, drums_other: false };
   // Strict empty-track partials guard on client side too (covers legacy cached songs)
   const rawPartials = Array.isArray(res.ripx_partials) ? res.ripx_partials : [];
@@ -1513,21 +1849,73 @@ async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) 
     beatOffset: res.beat_offset || 0,
     title: cleanTitle,
     sourceMode: 'tauriStems',
-    badgeText: modeLabel
+    badgeText: modeLabel,
+    skipNativeSync: true
   });
   rebuildSongSelectDropdown();
+
+  const loadBasePct = Math.max(progressTracker.lastPct, 92);
+  if (!els.analyzeOverlay.classList.contains('hidden')) {
+    updateAnalyzeProgress(
+      Math.min(97, Math.max(loadBasePct, 95)),
+      '正在启动原生 Rust 分块流式音频引擎（有界 4s 环形缓冲）...',
+      { taskId: progressTracker.activeTaskId, stage: 'load_audio' }
+    );
+  }
+
+  // Primary path: Native Rust chunked streaming decoder + bounded ring buffers (NO upfront full-song PCM decode!)
+  const nativeOk = await syncSongToNativeAudio({ preservePosition: false, autoPlay: true });
+  if (loadToken !== activeSongLoadToken) return false;
+
+  if (!nativeOk) {
+    // Fallback path: decode ONLY the 6 base stems sequentially in WebAudio if native output is unavailable
+    const ctx = audio.ensureCtx();
+    const entries = Object.entries(res.stems || {});
+    const decodedStems = {};
+    const loadSpan = Math.max(1, 100 - loadBasePct);
+    for (let i = 0; i < entries.length; i++) {
+      if (loadToken !== activeSongLoadToken) return false;
+      const [k, p] = entries[i];
+      if (!els.analyzeOverlay.classList.contains('hidden')) {
+        updateAnalyzeProgress(
+          Math.min(100, Math.round(loadBasePct + ((i + 1) / Math.max(1, entries.length)) * loadSpan)),
+          `正在顺序加载音轨 (${i + 1}/${entries.length}：${k})...`,
+          { taskId: progressTracker.activeTaskId, stage: 'load_audio' }
+        );
+      }
+      const url = window.__TAURI__.core.convertFileSrc(p);
+      const r = await fetchWithTimeout(url, {}, 25000);
+      if (loadToken !== activeSongLoadToken) return false;
+      if (!r.ok) throw new Error(`分轨音频读取失败 (${k}: HTTP ${r.status})`);
+      const rawArr = await r.arrayBuffer();
+      if (loadToken !== activeSongLoadToken) return false;
+      decodedStems[k] = await ctx.decodeAudioData(rawArr);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    if (loadToken !== activeSongLoadToken) return false;
+    audio.stemBuffers = decodedStems;
+    audio.audioBuffer = null;
+    state.drumSubStemsLoaded = false;
+    if (ctx.state === 'suspended') {
+      await Promise.race([
+        ctx.resume().catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 1200))
+      ]);
+    }
+    if (loadToken !== activeSongLoadToken) return false;
+    startPlayback();
+  }
+
+  if (!els.analyzeOverlay.classList.contains('hidden')) {
+    updateAnalyzeProgress(100, '音轨加载完成，开始播放...', {
+      taskId: progressTracker.activeTaskId,
+      stage: 'load_audio'
+    });
+  }
 
   if (!skipCacheRefresh) {
     refreshRuntimeAndCacheUI();
   }
-  if (ctx.state === 'suspended') {
-    await Promise.race([
-      ctx.resume().catch(() => {}),
-      new Promise((resolve) => setTimeout(resolve, 1200))
-    ]);
-  }
-  if (loadToken !== activeSongLoadToken) return false;
-  startPlayback();
   return true;
 }
 
@@ -1729,6 +2117,11 @@ let sf2RenderSeq = 0;
  * tracks untouched. Mute / solo / volume sliders never trigger re-rendering!
  */
 async function ensureRustySynthSf2Tracks(instIds, silent = true) {
+  if (nativeClock.active) {
+    syncNativeAudioMix();
+    updateMixModeUI();
+    return true;
+  }
   if (!isTauriApp || state.sf2Selection === 'builtin_synth') return false;
   const activeMeta = audio.getActiveSf2Meta();
   const sf2Path = activeMeta && activeMeta.path ? activeMeta.path : '';
@@ -1810,6 +2203,9 @@ async function syncSoundFontForCurrentSong(silent = true) {
     state.activeSf2Id = null;
     updateSf2StatusBadge('内置轻量合成器（免采样）', false);
     updateMixModeUI();
+    if (nativeClock.active) {
+      await syncSongToNativeAudio({ preservePosition: true });
+    }
     return;
   }
 
@@ -1867,7 +2263,15 @@ async function syncSoundFontForCurrentSong(silent = true) {
     }
   }
 
-  // Trigger RustySynth per-track rendering for any track currently routed to `'sf2'`
+  // Trigger RustySynth per-track rendering (WebAudio fallback) or reload native SF2 bank
+  if (nativeClock.active) {
+    if (bankChanged) {
+      await syncSongToNativeAudio({ preservePosition: true });
+    } else {
+      syncNativeAudioMix();
+    }
+    return;
+  }
   const sf2Ids = INSTRUMENTS.map((i) => i.id).filter((id) => audio.getEffectiveTrackSource(id, state) === 'sf2');
   if (sf2Ids.length > 0 && isTauriApp && chosen.path) {
     await ensureRustySynthSf2Tracks(sf2Ids, silent);
@@ -2037,6 +2441,7 @@ function syncEngineModeUI() {
   els.remoteUrlInput.value = state.remoteUrl;
   els.remoteTokenInput.value = state.remoteToken;
   els.remoteFormatSelect.value = state.remoteStemFormat;
+  if (els.remoteTranscriptionModeSelect) els.remoteTranscriptionModeSelect.value = state.remoteTranscriptionMode || 'stems_default';
   if (els.localGpuProxyInput) els.localGpuProxyInput.value = state.localGpuProxy;
   syncLocal4060AutoStopUI();
   els.engineSelect.value = state.engineMode;
@@ -2176,15 +2581,21 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
     // 1. NATIVE RUST TOKIO PIPELINE (for all http:// LAN 4060 endpoints in Tauri App!)
     // Runs completely outside Android WebView JS — locking screen or switching apps NEVER interrupts!
     if (isTauriApp && targetPath && !browserFile && baseUrl.toLowerCase().startsWith('http://')) {
-      els.analyzeTitle.textContent = `远程 RTX 4060 高精解析：${cleanTitle}`;
-      updateAnalyzeProgress(6, '正在通过 Rust 后台保活线程上传并轮询 4060 GPU...');
+      const taskId = showAnalyzeOverlay(
+        `远程 RTX 4060 高精解析：${cleanTitle}`,
+        '正在通过 Rust 后台保活线程上传并轮询 4060 GPU...',
+        4,
+        'prepare_upload'
+      );
 
       const committed = await window.__TAURI__.core.invoke('analyze_remote_gpu_native', {
         filePath: targetPath,
         baseUrl,
         token: (state.remoteToken || '').trim() || null,
         stemFormat: state.remoteStemFormat || 'mp3',
-        displayTitle: cleanTitle
+        transcriptionMode: state.remoteTranscriptionMode || 'stems_default',
+        displayTitle: cleanTitle,
+        taskId
       });
       await applyTauriAnalysisResult(committed);
       hideAnalyzeOverlay();
@@ -2193,13 +2604,22 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
     }
 
     // 2. Fallback JS Fetch Pipeline (for https:// cloud endpoints or pure Web Browser mode)
+    const fallbackTaskId = progressTracker.activeTaskId || showAnalyzeOverlay(
+      `远程 RTX 4060 高精解析：${cleanTitle}`,
+      `正在连接 ${baseUrl} ...`,
+      4,
+      'prepare_upload'
+    );
     let songHash = null;
     if (isTauriApp && targetPath) {
       try {
         const check = await window.__TAURI__.core.invoke('prepare_remote_cache_check', { filePath: targetPath });
         songHash = check.song_hash;
         if (check.cached) {
-          updateAnalyzeProgress(100, '命中本地 4060 高精离线缓存，0 秒直接开播！');
+          updateAnalyzeProgress(90, '命中本地 4060 高精离线缓存，正在加载音轨...', {
+            taskId: fallbackTaskId,
+            stage: 'commit_cache'
+          });
           await applyTauriAnalysisResult(check.cached, { skipCacheRefresh: true });
           hideAnalyzeOverlay();
           showToast(`离线缓存秒播（RTX 4060 高精版）：${decodeDisplayTitle(check.cached.title)}`);
@@ -2209,7 +2629,10 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
     }
 
     els.analyzeTitle.textContent = `远程 RTX 4060 高精解析：${cleanTitle}`;
-    updateAnalyzeProgress(8, `正在上传音视频至 ${baseUrl} ...`);
+    updateAnalyzeProgress(8, `正在上传音视频至 ${baseUrl} ...`, {
+      taskId: fallbackTaskId,
+      stage: 'prepare_upload'
+    });
 
     let uploadBlob;
     if (browserFile) {
@@ -2223,6 +2646,7 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
     form.append('file', uploadBlob, baseName);
     form.append('title', cleanTitle);
     form.append('stem_format', state.remoteStemFormat || 'mp3');
+    form.append('transcription_mode', state.remoteTranscriptionMode || 'stems_default');
 
     const submitResp = await fetchWithTimeout(`${baseUrl}/api/analyze`, {
       method: 'POST',
@@ -2263,8 +2687,12 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
         lastPct = pct;
         lastProgressTs = Date.now();
       }
-      const mappedP = 0.12 + pct * 0.68;
-      updateAnalyzeProgress(Math.round(mappedP * 100), job.message || null);
+      const mappedP = 0.12 + pct * 0.62;
+      updateAnalyzeProgress(Math.round(mappedP * 100), job.message || null, {
+        taskId: fallbackTaskId,
+        stage: job.stage || null,
+        seq: job.seq || null
+      });
       updateAnalysisKeepAlive(job.message || '4060 解析中...', mappedP);
 
       if (job.status === 'completed' && job.result) {
@@ -2355,7 +2783,10 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
         }
       }
 
-      updateAnalyzeProgress(98, '正在原子写入多轨乐谱至手机离线缓存...');
+      updateAnalyzeProgress(91, '正在原子写入多轨乐谱至离线缓存...', {
+        taskId: fallbackTaskId,
+        stage: 'commit_cache'
+      });
 
       const payload = {
         schema_version: 3,
@@ -2454,7 +2885,7 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
 
 async function runLocalTauriAnalysis(targetPath, baseName, title) {
   const cleanTitle = decodeDisplayTitle(title || baseName);
-  showAnalyzeOverlay(`正在本地解析：${cleanTitle}`, '准备本地解封装与 9 乐器分轨引擎...', 6);
+  const taskId = showAnalyzeOverlay(`正在本地解析：${cleanTitle}`, '准备本地解封装与 9 乐器分轨引擎...', 4, 'prepare_decode');
   await startAnalysisKeepAlive(`本地 AI 解析：${cleanTitle}`, '端侧分轨与扒谱运行中...');
   try {
     if (state.engineMode !== 'fast_dsp') {
@@ -2464,7 +2895,8 @@ async function runLocalTauriAnalysis(targetPath, baseName, title) {
       filePath: targetPath,
       engineMode: state.engineMode,
       thermalMode: state.thermalMode,
-      displayTitle: cleanTitle
+      displayTitle: cleanTitle,
+      taskId
     });
     await applyTauriAnalysisResult(res);
     hideAnalyzeOverlay();
@@ -2865,10 +3297,16 @@ async function exportCurrentMixToWav() {
       : ((state.sourceMode === 'tauriStems' && state.mixMode === 'hybrid') ? 'hybrid' : 'synth');
     const safeName = `${(state.title || 'aerostage_mix').replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_${modeTag}.wav`;
 
-    showAnalyzeOverlay('正在离线母带导出 WAV 音频', '应用当前静音/独奏/音量推子与 4×12 箱体效果链...', 15);
-    const wavBytes = await audio.renderMixdownToWavBytes(state, isTrackAudible, (p, msg) => {
-      updateAnalyzeProgress(Math.round(p * 100), msg);
+    showAnalyzeOverlay('正在离线母带导出 WAV 音频', '应用当前静音/独奏/音量推子与 4×12 箱体效果链...', 15, 'stage4_export');
+    const decodedTemp = await ensureAllStemsDecodedForOfflineExport((p, msg) => {
+      updateAnalyzeProgress(Math.round(p * 100), msg, { taskId: progressTracker.activeTaskId, stage: 'stage4_export' });
     });
+    const wavBytes = await audio.renderMixdownToWavBytes(state, isTrackAudible, (p, msg) => {
+      updateAnalyzeProgress(Math.round(p * 100), msg, { taskId: progressTracker.activeTaskId, stage: 'stage4_export' });
+    });
+    if (decodedTemp && nativeClock.active) {
+      audio.stemBuffers = null;
+    }
     hideAnalyzeOverlay();
 
     if (isTauriApp && window.__TAURI__.dialog && window.__TAURI__.dialog.save) {
@@ -3080,6 +3518,17 @@ const INST_TO_STEM_KEY = {
 let ripxEditBusy = false;
 
 async function hotReloadSingleStem(stemKey, newFilePath) {
+  if (state.activeStemPaths) {
+    state.activeStemPaths[stemKey] = newFilePath;
+  }
+  if (nativeClock.active) {
+    await syncSongToNativeAudio({ preservePosition: true });
+    if (audio.stemBuffers && audio.stemBuffers[stemKey]) {
+      delete audio.stemBuffers[stemKey];
+      await ensureSingleStemDecodedForRipx(stemKey);
+    }
+    return;
+  }
   const ctx = audio.ensureCtx();
   const url = window.__TAURI__.core.convertFileSrc(newFilePath);
   const resp = await fetchWithTimeout(url, {}, 25000);
@@ -3132,9 +3581,13 @@ async function applyRipxHarmonicEdit(action, semitones = 0) {
         audio.auditionNoteFromStem(instId, note);
         showToast(`原声谐波移调完成：${midiToName(prevMidi)} → ${midiToName(note.midi)}`);
       }
-      // Keep rawNotes synced and invalidate ONLY this edited track's SF2 cache!
+      // Keep rawNotes synced and invalidate ONLY this edited track's SF2 cache (or refresh native notes)!
       state.rawNotes[instId] = (state.notes[instId] || []).map((n) => Object.assign({}, n));
-      void invalidateAndRefreshSf2Tracks([instId], true);
+      if (nativeClock.active) {
+        void syncSongToNativeAudio({ preservePosition: true });
+      } else {
+        void invalidateAndRefreshSf2Tracks([instId], true);
+      }
     } catch (err) {
       if (action === 'shift') {
         note.midi = prevMidi;
@@ -3158,7 +3611,11 @@ async function applyRipxHarmonicEdit(action, semitones = 0) {
       showToast(`已移调：${midiToName(prevMidi)} → ${midiToName(note.midi)}`);
     }
     state.rawNotes[instId] = (state.notes[instId] || []).map((n) => Object.assign({}, n));
-    void invalidateAndRefreshSf2Tracks([instId], true);
+    if (nativeClock.active) {
+      void syncSongToNativeAudio({ preservePosition: true });
+    } else {
+      void invalidateAndRefreshSf2Tracks([instId], true);
+    }
   }
 }
 
@@ -3218,8 +3675,12 @@ function setViewMode(mode) {
     // RipX mode is built for real-audio stem editing/audition: auto-switch off synth-only mode if stems are loaded!
     if (state.sourceMode === 'tauriStems' && state.mixMode === 'synth') {
       state.mixMode = 'stems';
+      for (const inst of INSTRUMENTS) state.trackSources[inst.id] = 'stem';
+      syncTrackSourceSelectsUI();
       updateMixModeUI();
-      if (state.playing) {
+      if (nativeClock.active) {
+        syncNativeAudioMix();
+      } else if (state.playing) {
         audio.startExternal(state.sourceMode, state.currentTime, state.playbackRate, state, els.hiddenVideo);
       } else {
         audio.updateLiveStemGains(state);
@@ -3277,7 +3738,7 @@ if (els.ripxFollowToggle) {
 }
 if (els.ripxAuditionBtn) {
   els.ripxAuditionBtn.addEventListener('click', () => {
-    if (ripxView.selected) audio.auditionNoteFromStem(ripxView.selected.instId, ripxView.selected.note);
+    if (ripxView.selected) void auditionNoteWithLazyStem(ripxView.selected.instId, ripxView.selected.note);
   });
 }
 if (els.ripxShiftDownBtn) els.ripxShiftDownBtn.addEventListener('click', () => applyRipxHarmonicEdit('shift', -1));
@@ -3381,7 +3842,14 @@ els.rateBtn.addEventListener('click', () => {
   state.currentTime = cur;
   state.playbackRate = RATES[(idx + 1) % RATES.length];
   els.rateBtn.textContent = `${state.playbackRate.toFixed(state.playbackRate % 1 === 0 ? 1 : 2)}x`;
-  if (state.playing) {
+  if (nativeClock.active && isNativeRuntimeAvailable()) {
+    nativeClock.rate = state.playbackRate;
+    nativeClock.posSec = cur;
+    nativeClock.syncedAtMs = performance.now();
+    window.__TAURI__.core.invoke('native_audio_set_rate', { rate: state.playbackRate })
+      .then((ns) => applyNativeStateSnapshot(ns))
+      .catch(() => {});
+  } else if (state.playing) {
     audioScheduler.stop(true);
     const anchor = audio.startExternal(state.sourceMode, cur, state.playbackRate, state, els.hiddenVideo);
     audioScheduler.start(cur, state.playbackRate, anchor);
@@ -3407,6 +3875,12 @@ els.abBtn.addEventListener('click', () => {
     showToast('已清除 A-B 循环');
   }
   updateLoopUI();
+  if (nativeClock.active && isNativeRuntimeAvailable()) {
+    window.__TAURI__.core.invoke('native_audio_set_loop', {
+      loopA: state.loopA,
+      loopB: state.loopB
+    }).catch(() => {});
+  }
 });
 
 // Mix mode switcher (AI Stems / 9-Inst Synth / Hybrid)
@@ -3422,20 +3896,24 @@ els.mixModeBtn.addEventListener('click', async () => {
   syncTrackSourceSelectsUI();
   updateMixModeUI();
   syncTrackButtonsUI();
-  if (nextSrc === 'sf2') {
-    await ensureRustySynthSf2Tracks(INSTRUMENTS.map((i) => i.id), false);
-  }
-  if (state.playing) {
-    const cur = getAuthoritativeSongTime();
-    audioScheduler.stop(true);
-    const anchor = audio.startExternal(state.sourceMode, cur, state.playbackRate, state, els.hiddenVideo);
-    audioScheduler.start(cur, state.playbackRate, anchor);
+  if (nativeClock.active) {
+    syncNativeAudioMix();
   } else {
-    audio.updateLiveStemGains(state);
+    if (nextSrc === 'sf2') {
+      await ensureRustySynthSf2Tracks(INSTRUMENTS.map((i) => i.id), false);
+    }
+    if (state.playing) {
+      const cur = getAuthoritativeSongTime();
+      audioScheduler.stop(true);
+      const anchor = audio.startExternal(state.sourceMode, cur, state.playbackRate, state, els.hiddenVideo);
+      audioScheduler.start(cur, state.playbackRate, anchor);
+    } else {
+      audio.updateLiveStemGains(state);
+    }
   }
   const desc = {
     stem: '全部轨道切换为 AI 原声分轨',
-    sf2: (audio.sf2StemBuffers || audio.hasActiveSf2()) ? '全部轨道切换为 SF2 采样音源' : '无 SF2 音色库，已回退为内置轻量合成',
+    sf2: (nativeClock.active || audio.sf2StemBuffers || audio.hasActiveSf2()) ? '全部轨道切换为 SF2 采样音源' : '无 SF2 音色库，已回退为内置轻量合成',
     synth: '全部轨道切换为内置轻量合成器'
   };
   showToast(`音源切换：${desc[nextSrc]}`);
@@ -3477,7 +3955,11 @@ if (els.guitarToneSelect) {
     syncTrackSourceSelectsUI();
     saveEngineConfig();
     if (state.sf2Selection === 'auto') await syncSoundFontForCurrentSong(true);
-    await invalidateAndRefreshSf2Tracks(['guitar'], true);
+    if (nativeClock.active) {
+      syncNativeAudioMix();
+    } else {
+      await invalidateAndRefreshSf2Tracks(['guitar'], true);
+    }
     showToast(`电吉他音色已切换：${GUITAR_TONE_PRESETS[state.guitarTone].label}（同步 MIDI/SF2）`);
   });
 }
@@ -3489,7 +3971,11 @@ if (els.bassToneSelect) {
     audio.setBassTone(state.bassTone);
     syncTrackSourceSelectsUI();
     saveEngineConfig();
-    await invalidateAndRefreshSf2Tracks(['bass'], true);
+    if (nativeClock.active) {
+      syncNativeAudioMix();
+    } else {
+      await invalidateAndRefreshSf2Tracks(['bass'], true);
+    }
     showToast(`贝斯音色已切换：${BASS_TONE_PRESETS[state.bassTone].label}（同步 MIDI/SF2）`);
   });
 }
@@ -3560,7 +4046,169 @@ els.settingsBtn.addEventListener('click', () => {
   els.settingsModal.classList.add('flex');
   refreshRuntimeAndCacheUI();
   refreshLocal4060HostUI();
+  void refreshAudioDiagnosticsUI();
 });
+
+async function buildDiagnosticsSnapshot() {
+  const voiceDiag = audio.getVoiceDiagnostics();
+  const schedDiag = audioScheduler.getTelemetry();
+  const frameDiag = frameStats.getSummary();
+  const jsMemMb = (typeof performance !== 'undefined' && performance.memory && performance.memory.usedJSHeapSize)
+    ? Number((performance.memory.usedJSHeapSize / 1048576).toFixed(1))
+    : null;
+  let stemRamMb = 0;
+  for (const map of [audio.stemBuffers, audio.sf2StemBuffers]) {
+    if (!map) continue;
+    for (const buf of Object.values(map)) {
+      if (buf && buf.length && buf.numberOfChannels) {
+        stemRamMb += (buf.length * buf.numberOfChannels * 4) / 1048576;
+      }
+    }
+  }
+  let nativeDiag = null;
+  if (isTauriApp) {
+    try {
+      nativeDiag = await window.__TAURI__.core.invoke('native_audio_get_telemetry');
+    } catch (_) {}
+  }
+  return {
+    timestamp: new Date().toISOString(),
+    title: state.title,
+    songPositionSec: Number((state.currentTime || 0).toFixed(3)),
+    sourceMode: state.sourceMode,
+    mixMode: state.mixMode,
+    isMobile: audio.isMobile,
+    autoPauseOnBackground: state.autoPauseOnBackground,
+    frame: frameDiag,
+    scheduler: schedDiag,
+    voices: voiceDiag,
+    memory: {
+      jsHeapMb: jsMemMb,
+      webAudioDecodedStemsMb: Number(stemRamMb.toFixed(1))
+    },
+    nativeAudio: nativeDiag,
+    progressRejectedStaleEvents: progressTracker.rejectedStaleCount
+  };
+}
+
+async function refreshAudioDiagnosticsUI() {
+  if (!els.diagMetricsBox) return;
+  const snap = await buildDiagnosticsSnapshot();
+  const na = snap.nativeAudio;
+  if (els.diagEngineBadge) {
+    els.diagEngineBadge.textContent = na && na.active
+      ? `Native Rust (${na.backend || 'audio'})`
+      : `WebAudio (${snap.voices.sampleRate || '--'}Hz)`;
+  }
+  const f = snap.frame;
+  const sc = snap.scheduler;
+  const vd = snap.voices;
+  const lines = [
+    `真实帧率: ${f.fps} FPS | 帧时间 P50/P95/Max: ${f.frameP50Ms}/${f.frameP95Ms}/${f.frameMaxMs} ms (掉帧 ${f.droppedFrames})`,
+    `调度抖动 P95/Max: ${sc.schedJitterP95Ms}/${sc.schedJitterMaxMs} ms | 延迟音符: ${sc.lateNotes} (最大 ${sc.maxNoteDelayMs} ms) | 时钟卡顿: ${sc.audioClockStalls}`,
+    `内置声部(上限 ${vd.maxVoices}): 当前 ${vd.currentActiveVoices} / 峰值 ${vd.peakActiveVoices} | 抢占总计 ${vd.totalSteals} (持续音 ${vd.sustainedSteals} / 释放尾音 ${vd.releaseSteals})`,
+    `AudioContext 延迟: base=${vd.baseLatencyMs ?? '--'}ms / out=${vd.outputLatencyMs ?? '--'}ms | WebPCM 内存: ${snap.memory.webAudioDecodedStemsMb} MB${snap.memory.jsHeapMb !== null ? ` | JS堆: ${snap.memory.jsHeapMb} MB` : ''}`
+  ];
+  if (na) {
+    lines.push(
+      `原生引擎: active=${na.active} | 欠载=${na.underrun_count} | 回调P95/Max=${na.callback_p95_us}/${na.callback_max_us} us | 有界缓冲RAM=${(na.estimated_ram_bytes / 1048576).toFixed(2)} MB | SF2声部=${na.active_sf2_voices}`
+    );
+  }
+  // Highlight 2:23-2:33 (143s-153s) per-second table if populated
+  const winRows = (vd.perSecond || []).filter((r) => r.sec >= 143 && r.sec <= 153);
+  if (winRows.length > 0) {
+    lines.push('--- 2:23-2:33 每秒声部与抢占 ---');
+    for (const r of winRows) {
+      lines.push(`  ${formatTime(r.sec)}: 峰值=${r.activePeak} 均=${r.activeAvg} 抢占=${r.stealsTotal} (持续=${r.stealsSustained} 尾音=${r.stealsRelease})`);
+    }
+  }
+  els.diagMetricsBox.textContent = lines.join('\n');
+}
+
+if (els.diagRefreshBtn) {
+  els.diagRefreshBtn.addEventListener('click', () => { void refreshAudioDiagnosticsUI(); });
+}
+if (els.diagResetBtn) {
+  els.diagResetBtn.addEventListener('click', () => {
+    audio.resetVoiceDiagnostics();
+    audioScheduler.resetTelemetry();
+    frameStats.reset();
+    void refreshAudioDiagnosticsUI();
+    showToast('已清零音频/声部/帧时间统计');
+  });
+}
+if (els.diagExportJsonBtn) {
+  els.diagExportJsonBtn.addEventListener('click', async () => {
+    try {
+      const snap = await buildDiagnosticsSnapshot();
+      const text = JSON.stringify(snap, null, 2);
+      const bytes = new TextEncoder().encode(text);
+      const safeName = `aerostage_diag_${Date.now()}.json`;
+      if (isTauriApp && window.__TAURI__.dialog && window.__TAURI__.dialog.save) {
+        const savePath = await window.__TAURI__.dialog.save({
+          defaultPath: safeName,
+          filters: [{ name: 'Diagnostics JSON', extensions: ['json'] }]
+        });
+        if (!savePath) return;
+        await window.__TAURI__.fs.writeFile(savePath, bytes);
+        showToast(`诊断报告已导出至：${savePath}`);
+      } else {
+        const blob = new Blob([bytes], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = safeName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        showToast(`已导出诊断报告：${safeName}`);
+      }
+    } catch (err) {
+      showToast(`导出诊断报告失败：${err}`);
+    }
+  });
+}
+if (els.diagPrerenderSegBtn) {
+  els.diagPrerenderSegBtn.addEventListener('click', async () => {
+    try {
+      const segStart = state.duration >= 153 ? 143 : Math.max(0, Math.floor(state.currentTime || 0));
+      const segEnd = Math.min(state.duration, segStart + 10);
+      els.settingsModal.classList.add('hidden');
+      els.settingsModal.classList.remove('flex');
+      showAnalyzeOverlay(
+        `正在预渲染 ${formatTime(segStart)}–${formatTime(segEnd)} 对照片段`,
+        '使用与实时播放完全相同的乐谱和内置音色链进行离线渲染...',
+        15,
+        'stage4_export'
+      );
+      const wavBytes = await audio.renderSegmentToWavBytes(state, isTrackAudible, segStart, segEnd, (p, msg) => {
+        updateAnalyzeProgress(Math.round(p * 100), msg, { taskId: progressTracker.activeTaskId, stage: 'stage4_export' });
+      });
+      hideAnalyzeOverlay();
+      const safeName = `${(state.title || 'aerostage').replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_prerender_${segStart}s_${segEnd}s.wav`;
+      if (isTauriApp && window.__TAURI__.dialog && window.__TAURI__.dialog.save) {
+        const savePath = await window.__TAURI__.dialog.save({
+          defaultPath: safeName,
+          filters: [{ name: 'WAV Audio', extensions: ['wav'] }]
+        });
+        if (!savePath) return;
+        await window.__TAURI__.fs.writeFile(savePath, wavBytes);
+        showToast(`预渲染对照片段已保存：${savePath}`, 4500);
+      } else {
+        const blob = new Blob([wavBytes], { type: 'audio/wav' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = safeName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+        showToast(`预渲染对照片段已导出：${safeName}`, 4500);
+      }
+    } catch (err) {
+      hideAnalyzeOverlay();
+      showToast(`预渲染对照片段失败：${err.message || err}`, 4500);
+    }
+  });
+}
 
 // Mobile System Controls (Auto-Rotate / Background Auto-Pause / Battery Optimization)
 if (els.autoRotateToggle) {
@@ -3629,6 +4277,14 @@ els.remoteFormatSelect.addEventListener('change', (e) => {
   state.remoteStemFormat = e.target.value === 'ogg' ? 'ogg' : 'mp3';
   saveEngineConfig();
 });
+if (els.remoteTranscriptionModeSelect) {
+  els.remoteTranscriptionModeSelect.addEventListener('change', (e) => {
+    const v = String(e.target.value || 'stems_default');
+    state.remoteTranscriptionMode = ['stems_default', 'dettato_mix', 'yourmt3_mix', 'muscriptor_mix'].includes(v) ? v : 'stems_default';
+    saveEngineConfig();
+    showToast(`已切换 4060 转录模式：${els.remoteTranscriptionModeSelect.options[els.remoteTranscriptionModeSelect.selectedIndex].text}`);
+  });
+}
 els.testRemoteBtn.addEventListener('click', testRemoteGpuConnection);
 
 // Desktop-only One-Click Local RTX 4060 Deploy / Start / Stop
@@ -3791,6 +4447,7 @@ function handleMasterVolumeInput(rawPct) {
   state.masterMuted = pct <= 0;
   audio.setMasterVolume(state.masterVolume);
   audio.setMasterMuted(state.masterMuted);
+  syncNativeAudioMix();
   syncMasterVolumeUI();
   saveEngineConfig();
 }
@@ -3811,6 +4468,7 @@ if (els.masterMuteBtn) {
     }
     audio.setMasterVolume(state.masterVolume);
     audio.setMasterMuted(state.masterMuted);
+    syncNativeAudioMix();
     syncMasterVolumeUI();
     saveEngineConfig();
   });
@@ -4012,6 +4670,11 @@ document.addEventListener('visibilitychange', () => {
   } else {
     startAnimationLoop();
     syncMobileSystemSettingsUI();
+    if (nativeClock.active && isNativeRuntimeAvailable()) {
+      window.__TAURI__.core.invoke('native_audio_get_state')
+        .then((ns) => applyNativeStateSnapshot(ns))
+        .catch(() => {});
+    }
   }
 });
 
@@ -4022,15 +4685,16 @@ function animate(now) {
   }
   rafId = requestAnimationFrame(animate);
   if (state.ecoMode && now - lastDrawTime < 32) return;
-  const dt = Math.min(0.05, (now - (lastDrawTime || now)) / 1000);
+
+  // Measure REAL unclamped wall-clock FPS & frame time separately from clamped animation `dt`!
+  const fInfo = frameStats.recordFrame(now, state.ecoMode);
+  const dt = Math.min(0.05, fInfo.realDeltaMs / 1000);
   lastDrawTime = now;
 
-  state.fpsAccumulator += dt;
-  state.fpsFrames++;
-  if (state.fpsAccumulator >= 0.5) {
-    els.perfBadge.textContent = `${Math.round(state.fpsFrames / state.fpsAccumulator)} FPS`;
-    state.fpsAccumulator = 0;
-    state.fpsFrames = 0;
+  if (fInfo.fpsUpdated) {
+    const sum = frameStats.getSummary();
+    els.perfBadge.textContent = `${Math.round(sum.fps)} FPS · ${sum.frameP95Ms.toFixed(0)}ms`;
+    els.perfBadge.title = `真实帧率 ${sum.fps} FPS | 帧时间 P50=${sum.frameP50Ms}ms P95=${sum.frameP95Ms}ms Max=${sum.frameMaxMs}ms | 掉帧=${sum.droppedFrames}`;
   }
 
   // Read authoritative AudioContext playback position (NEVER advance music clock by rAF dt!)
@@ -4081,6 +4745,7 @@ function animate(now) {
 // =============================================================================
 // 11. BOOT
 // =============================================================================
+audio.setSongTimeProvider(() => getAuthoritativeSongTime());
 audio.setGuitarTone(state.guitarTone);
 audio.setBassTone(state.bassTone);
 audio.setMasterVolume(state.masterVolume);

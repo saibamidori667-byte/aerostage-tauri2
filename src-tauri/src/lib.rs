@@ -2,6 +2,7 @@ pub mod audio_decode;
 pub mod cache;
 mod local_gpu_server;
 mod model_pack;
+pub mod native_audio;
 mod remote_gpu;
 mod resynth;
 mod separator;
@@ -28,8 +29,28 @@ use tauri::{AppHandle, Emitter, Manager};
 
 #[derive(Clone, Serialize)]
 struct ProgressPayload {
+    task_id: String,
+    stage: String,
+    seq: u64,
     progress: f32,
     message: String,
+}
+
+fn infer_stage_from_progress(p: f32, msg: &str) -> &'static str {
+    if msg.contains("缓存") && p >= 0.88 {
+        return "commit_cache";
+    }
+    if p < 0.12 {
+        "prepare_decode"
+    } else if p < 0.68 {
+        "separation"
+    } else if p < 0.88 {
+        "transcription"
+    } else if p < 0.94 {
+        "commit_cache"
+    } else {
+        "load_audio"
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -513,7 +534,9 @@ async fn analyze_remote_gpu_native(
     base_url: String,
     token: Option<String>,
     stem_format: Option<String>,
+    transcription_mode: Option<String>,
     display_title: Option<String>,
+    task_id: Option<String>,
 ) -> Result<AnalysisResult, String> {
     let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
     let is_tmp_upload = file_path.starts_with("__APPCACHE__/remote_upload_")
@@ -524,21 +547,39 @@ async fn analyze_remote_gpu_native(
         PathBuf::from(&file_path)
     };
     let app_clone = app.clone();
+    let tid = task_id.unwrap_or_else(|| {
+        format!(
+            "remote_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        )
+    });
     // Spawn on Tokio's worker pool inside a boxed future so `tauri::generate_handler!` on Windows'
     // 1 MB main UI thread stack NEVER holds the remote pipeline state machine on its stack!
     let res = tauri::async_runtime::spawn(Box::pin(async move {
+        let mut seq: u64 = 0;
+        let mut last_p: f32 = 0.0;
         let out = remote_gpu::run_remote_gpu_pipeline(
             &cache_root,
             &path,
             &base_url,
             token.as_deref().unwrap_or(""),
             stem_format.as_deref().unwrap_or("mp3"),
+            transcription_mode.as_deref().unwrap_or("stems_default"),
             display_title.as_deref(),
             move |p, msg| {
+                seq = seq.saturating_add(1);
+                let mono_p = p.clamp(0.0, 1.0).max(last_p);
+                last_p = mono_p;
                 let _ = app_clone.emit(
                     "analysis-progress",
                     ProgressPayload {
-                        progress: p,
+                        task_id: tid.clone(),
+                        stage: infer_stage_from_progress(mono_p, msg).to_string(),
+                        seq,
+                        progress: mono_p,
                         message: msg.to_string(),
                     },
                 );
@@ -1020,12 +1061,98 @@ async fn render_midi_with_sf2(
 }
 
 #[tauri::command]
+async fn native_audio_load_song(
+    app: AppHandle,
+    mut payload: native_audio::NativeSongPayload,
+) -> Result<native_audio::NativePlaybackState, String> {
+    let (user_dir, res_dirs) = resolve_soundfont_dirs(&app)?;
+    if let Some(ref sf2_str) = payload.sf2_path {
+        if let Some(rel) = sf2_str.strip_prefix("__APPDATA__/") {
+            payload.sf2_path = Some(
+                user_dir
+                    .parent()
+                    .unwrap_or(&user_dir)
+                    .join(rel)
+                    .to_string_lossy()
+                    .to_string(),
+            );
+        } else if sf2_str.trim().is_empty() {
+            payload.sf2_path = model_pack::scan_soundfont_dirs(&user_dir, &res_dirs)
+                .into_iter()
+                .next()
+                .map(|e| e.path);
+        }
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        native_audio::global_native_audio()
+            .load_song(payload)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn native_audio_update_mix(mix: native_audio::NativeMixConfig) {
+    native_audio::global_native_audio().update_mix(mix);
+}
+
+#[tauri::command]
+fn native_audio_play() -> native_audio::NativePlaybackState {
+    let eng = native_audio::global_native_audio();
+    eng.play();
+    eng.get_state()
+}
+
+#[tauri::command]
+fn native_audio_pause() -> native_audio::NativePlaybackState {
+    let eng = native_audio::global_native_audio();
+    eng.pause();
+    eng.get_state()
+}
+
+#[tauri::command]
+fn native_audio_seek(sec: f64) -> native_audio::NativePlaybackState {
+    let eng = native_audio::global_native_audio();
+    eng.seek_sec(sec);
+    eng.get_state()
+}
+
+#[tauri::command]
+fn native_audio_set_rate(rate: f32) -> native_audio::NativePlaybackState {
+    let eng = native_audio::global_native_audio();
+    eng.set_rate(rate);
+    eng.get_state()
+}
+
+#[tauri::command]
+fn native_audio_set_loop(
+    loop_a: Option<f64>,
+    loop_b: Option<f64>,
+) -> native_audio::NativePlaybackState {
+    let eng = native_audio::global_native_audio();
+    eng.set_loop(loop_a, loop_b);
+    eng.get_state()
+}
+
+#[tauri::command]
+fn native_audio_get_state() -> native_audio::NativePlaybackState {
+    native_audio::global_native_audio().get_state()
+}
+
+#[tauri::command]
+fn native_audio_get_telemetry() -> native_audio::NativeAudioTelemetry {
+    native_audio::global_native_audio().get_telemetry()
+}
+
+#[tauri::command]
 async fn analyze_media_file(
     app: AppHandle,
     file_path: String,
     engine_mode: Option<String>,
     thermal_mode: Option<String>,
     display_title: Option<String>,
+    task_id: Option<String>,
 ) -> Result<AnalysisResult, String> {
     let cache_root = app.path().app_cache_dir().map_err(|e| e.to_string())?;
     let path = if let Some(rel) = file_path.strip_prefix("__APPCACHE__/") {
@@ -1039,6 +1166,16 @@ async fn analyze_media_file(
             "该文件为平台加密格式（{drm_label}），请导入未加密的标准音视频（如 MP3 / FLAC / WAV / M4A / MP4）。"
         ));
     }
+
+    let tid = task_id.unwrap_or_else(|| {
+        format!(
+            "local_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0)
+        )
+    });
 
     let (model_path, search_dirs) = resolve_model_and_search_dirs(&app)?;
     let requested_engine = engine_mode.unwrap_or_else(|| "auto".into());
@@ -1061,8 +1198,11 @@ async fn analyze_media_file(
         let _ = app.emit(
             "analysis-progress",
             ProgressPayload {
-                progress: 1.0,
-                message: "命中本地缓存，0 秒直接开播！".into(),
+                task_id: tid,
+                stage: "commit_cache".into(),
+                seq: 1,
+                progress: 0.90,
+                message: "命中本地缓存，正在初始化播放器音轨...".into(),
             },
         );
         return Ok(cached);
@@ -1074,11 +1214,22 @@ async fn analyze_media_file(
     let app_clone = app.clone();
 
     tauri::async_runtime::spawn_blocking(move || -> Result<AnalysisResult, String> {
-        let emit_p = |p: f32, msg: &str| {
+        let seq_ctr = std::sync::atomic::AtomicU64::new(0);
+        let last_p_bits = std::sync::atomic::AtomicU32::new(0.0f32.to_bits());
+        let emit_p = |raw_p: f32, msg: &str| {
+            let seq = seq_ctr.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            // Scale backend 0..1 into 0..0.92 so frontend audio-stream init advances monotonically 92% -> 100%!
+            let scaled = (raw_p.clamp(0.0, 1.0) * 0.92).min(0.92);
+            let prev = f32::from_bits(last_p_bits.load(std::sync::atomic::Ordering::SeqCst));
+            let mono_p = scaled.max(prev);
+            last_p_bits.store(mono_p.to_bits(), std::sync::atomic::Ordering::SeqCst);
             let _ = app_clone.emit(
                 "analysis-progress",
                 ProgressPayload {
-                    progress: p,
+                    task_id: tid.clone(),
+                    stage: infer_stage_from_progress(mono_p, msg).to_string(),
+                    seq,
+                    progress: mono_p,
                     message: msg.to_string(),
                 },
             );
@@ -1406,7 +1557,16 @@ pub fn run() {
             apply_ripx_note_edit,
             reset_ripx_stem_edits,
             render_sf2_tracks,
-            render_midi_with_sf2
+            render_midi_with_sf2,
+            native_audio_load_song,
+            native_audio_update_mix,
+            native_audio_play,
+            native_audio_pause,
+            native_audio_seek,
+            native_audio_set_rate,
+            native_audio_set_loop,
+            native_audio_get_state,
+            native_audio_get_telemetry
         ])
         .build(tauri::generate_context!())
         .expect("error while building AeroStage 3D Tauri application");

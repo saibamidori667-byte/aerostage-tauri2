@@ -243,6 +243,7 @@ fn build_multipart_upload(
     file_bytes: &[u8],
     title: &str,
     stem_format: &str,
+    transcription_mode: &str,
 ) -> Vec<u8> {
     let safe_fname: String = filename
         .chars()
@@ -267,6 +268,13 @@ fn build_multipart_upload(
     out.extend_from_slice(
         format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"stem_format\"\r\n\r\n{stem_format}\r\n"
+        )
+        .as_bytes(),
+    );
+    // field: transcription_mode
+    out.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"transcription_mode\"\r\n\r\n{transcription_mode}\r\n"
         )
         .as_bytes(),
     );
@@ -328,6 +336,10 @@ struct RemoteJobResult {
 struct JobPollResponse {
     status: String,
     #[serde(default)]
+    stage: String,
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
     progress: f32,
     #[serde(default)]
     message: String,
@@ -359,6 +371,7 @@ pub async fn run_remote_gpu_pipeline<F>(
     base_url: &str,
     token: &str,
     stem_format: &str,
+    transcription_mode: &str,
     provided_title: Option<&str>,
     mut emit_progress: F,
 ) -> Result<AnalysisResult>
@@ -377,13 +390,24 @@ where
     } else {
         "mp3"
     };
+    let t_mode = match transcription_mode.trim().to_ascii_lowercase().as_str() {
+        "dettato_mix" => "dettato_mix",
+        "yourmt3_mix" => "yourmt3_mix",
+        "muscriptor_mix" => "muscriptor_mix",
+        _ => "stems_default",
+    };
 
     emit_progress(0.02, "正在校验文件指纹与离线缓存...");
     let path_for_hash = file_path.to_path_buf();
     let provided_owned = provided_title.map(|s| s.to_string());
+    let mode_suffix = if t_mode == "stems_default" {
+        "gpu".to_string()
+    } else {
+        format!("gpu_{t_mode}")
+    };
     let (song_hash, clean_title) = tokio::task::spawn_blocking(move || -> Result<(String, String)> {
         let base_hash = compute_fast_file_hash(&path_for_hash)?;
-        let hash = format!("{base_hash}_gpu");
+        let hash = format!("{base_hash}_{mode_suffix}");
         let title = resolve_clean_display_title(&path_for_hash, provided_owned.as_deref());
         Ok((hash, title))
     })
@@ -391,7 +415,8 @@ where
     .map_err(|e| anyhow!("{e}"))??;
 
     if let Some(cached) = load_cached_result(cache_root, &song_hash) {
-        emit_progress(1.0, "命中 RTX 4060 离线缓存，0 秒直接开播！");
+        // Reserve 90%..100% for audio stream initialization so progress never regresses from 100% -> 73%!
+        emit_progress(0.90, "命中 RTX 4060 离线缓存，正在加载音轨准备播放...");
         return Ok(cached);
     }
 
@@ -414,7 +439,7 @@ where
             .map(|d| d.as_nanos())
             .unwrap_or(1)
     );
-    let multipart_body = build_multipart_upload(&boundary, &upload_name, &file_bytes, &clean_title, fmt);
+    let multipart_body = build_multipart_upload(&boundary, &upload_name, &file_bytes, &clean_title, fmt, t_mode);
     drop(file_bytes);
 
     let mut headers = auth_headers(token);
@@ -443,7 +468,9 @@ where
     let job_id = submitted.job_id;
     let mut final_fmt = submitted.stem_format.unwrap_or_else(|| fmt.to_string());
 
-    emit_progress(0.09, "上传完成，4060 GPU 正在后台执行四阶段高精分离与扒谱...");
+    let mut last_emitted_p = 0.09f32;
+    let mut last_server_seq = 0u64;
+    emit_progress(last_emitted_p, "上传完成，4060 GPU 正在后台执行四阶段高精分离与扒谱...");
 
     let poll_headers = auth_headers(token);
     let mut consecutive_errors = 0u32;
@@ -477,13 +504,21 @@ where
                 if let Some(f) = state.stem_format {
                     final_fmt = f;
                 }
-                let mapped_p = 0.08 + state.progress.clamp(0.0, 1.0) * 0.72;
-                let msg = if state.message.is_empty() {
-                    "4060 GPU 正在分离与高精扒谱..."
-                } else {
-                    state.message.as_str()
-                };
-                emit_progress(mapped_p, msg);
+                let is_fresh_seq = state.seq == 0 || state.seq >= last_server_seq;
+                if state.seq > last_server_seq {
+                    last_server_seq = state.seq;
+                }
+                let mapped_p = (0.09 + state.progress.clamp(0.0, 1.0) * 0.65).max(last_emitted_p);
+                let _stage_hint = &state.stage;
+                if is_fresh_seq {
+                    last_emitted_p = mapped_p;
+                    let msg = if state.message.is_empty() {
+                        "4060 GPU 正在分离与高精扒谱..."
+                    } else {
+                        state.message.as_str()
+                    };
+                    emit_progress(last_emitted_p, msg);
+                }
 
                 match state.status.as_str() {
                     "completed" => {
@@ -508,7 +543,11 @@ where
                 if consecutive_errors >= 8 {
                     return Err(err.context("4060 进度轮询连续中断"));
                 }
-                emit_progress(0.50, &format!("网络波动，正在自动重连 4060（第 {consecutive_errors} 次）..."));
+                // Keep monotonic `last_emitted_p` instead of jumping to an arbitrary 0.50!
+                emit_progress(
+                    last_emitted_p,
+                    &format!("网络波动，正在自动重连 4060（第 {consecutive_errors} 次）..."),
+                );
                 tokio::time::sleep(Duration::from_millis(1200)).await;
             }
         }
@@ -525,7 +564,8 @@ where
     let main_stems = ["drums", "bass", "guitar", "piano", "vocals", "other"];
     let mut local_paths: HashMap<String, String> = HashMap::new();
     for (idx, &stem_name) in main_stems.iter().enumerate() {
-        let pct = 0.81 + 0.14 * ((idx as f32 + 0.5) / main_stems.len() as f32);
+        let pct = (0.75 + 0.12 * ((idx as f32 + 0.5) / main_stems.len() as f32)).max(last_emitted_p);
+        last_emitted_p = pct;
         emit_progress(
             pct,
             &format!("正在回传并原子写入第 {}/6 条原声分轨 ({stem_name})...", idx + 1),
@@ -559,7 +599,8 @@ where
             let Some(rel) = remote_drums.get(k_name) else {
                 continue;
             };
-            let pct = 0.95 + 0.03 * ((idx as f32 + 1.0) / kit_names.len() as f32);
+            let pct = (0.87 + 0.03 * ((idx as f32 + 1.0) / kit_names.len() as f32)).max(last_emitted_p);
+            last_emitted_p = pct;
             emit_progress(pct, &format!("正在保存 DrumSep 鼓件子轨 ({k_name})..."));
             if let Ok(resp) =
                 http_request(&parsed, "GET", rel, &poll_headers, None, Duration::from_secs(90)).await
@@ -589,7 +630,8 @@ where
         }
     }
 
-    emit_progress(0.99, "正在原子提交乐谱与离线缓存索引...");
+    last_emitted_p = last_emitted_p.max(0.90);
+    emit_progress(last_emitted_p, "正在原子提交乐谱与离线缓存索引...");
     let final_title = if !clean_title.is_empty() {
         clean_title
     } else {
@@ -635,7 +677,8 @@ where
         .await
         .map_err(|e| anyhow!("{e}"))??;
 
-    emit_progress(1.0, "4060 高精分轨已原子缓存至本机，离线也可 0 秒直开！");
+    // Reserve 92%..100% for audio playback engine initialization so UI never jumps 100% -> 73%!
+    emit_progress(0.92, "4060 高精分轨已原子缓存，正在初始化播放器音轨...");
     Ok(result)
 }
 
@@ -675,6 +718,7 @@ mod tests {
             "http://127.0.0.1:8765",
             "",
             "mp3",
+            "stems_default",
             None,
             |_, _| {},
         );

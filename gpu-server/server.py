@@ -54,9 +54,18 @@ from dsp_utils import (
     release_gpu_memory,
     write_stereo_wav,
 )
-from musicology import get_beat_tracker_capability, run_stage3_musicology
+from musicology import (
+    detect_key_krumhansl_schmuckler,
+    estimate_real_bpm_and_beats,
+    get_beat_tracker_capability,
+    run_stage3_musicology,
+)
 from separators import get_separator_capabilities, run_stage1_separation
-from transcribers import get_transcriber_capabilities, run_stage2_transcription
+from transcribers import (
+    get_transcriber_capabilities,
+    run_stage2_transcription,
+    run_wholemix_transcription,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -94,8 +103,10 @@ class JobState:
     work_dir: Path
     status: str = "queued"  # queued | processing | completed | failed
     stage: str = "queued"
+    seq: int = 0
     progress: float = 0.0
     message: str = "任务已提交，等待 RTX 4060 单任务算力锁..."
+    transcription_mode: str = "stems_default"  # stems_default | yourmt3_mix | dettato_mix | muscriptor_mix
     result: Optional[Dict[str, Any]] = None
     stem_files: Dict[str, Path] = field(default_factory=dict)
     error: Optional[str] = None
@@ -150,8 +161,10 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
     t0 = time.perf_counter()
 
     def set_progress(p: float, msg: str) -> None:
-        job.progress = round(max(0.0, min(1.0, p)), 3)
+        clamped = round(max(0.0, min(1.0, p)), 3)
+        job.progress = max(job.progress, clamped)
         job.stage = _stage_from_progress(job.progress)
+        job.seq += 1
         job.message = msg
 
     # -------------------------------------------------------------------------
@@ -175,8 +188,9 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
     # Stage 1: SOTA 6-Stem Separation (BS-RoFormer-SW -> htdemucs_6s fallback)
     #          + immediate VRAM purge + Drums->Guitar HPSS harmonic reflow
     # -------------------------------------------------------------------------
+    sep_report: Dict[str, Any] = {}
     stems, mode_name, sep_label = run_stage1_separation(
-        decoded_wav, stereo, job.work_dir, set_progress
+        decoded_wav, stereo, job.work_dir, set_progress, report_out=sep_report
     )
     release_gpu_memory()
 
@@ -190,32 +204,60 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
         logger.info("Skip drums->guitar HPSS reflow: guitar stem inactive (p95=%.5f vs mix=%.5f)", guitar_p95, mix_rms)
 
     # -------------------------------------------------------------------------
-    # Stage 2: Specialized Per-Instrument Transcription (strict serial GPU relay)
-    #          2A Piano (ByteDance) -> purge -> 2B Melodic (YourMT3+/BasicPitch) -> purge
-    #          -> 2C Drums (DrumSep / SFM Adaptive) -> purge
+    # Stage 2 & 3: Either Switchable Whole-Mix Transcription (Dettato / YourMT3+ / MuScriptor)
+    #              preserving RAW unquantized times + GM programs + drum track,
+    #              OR default Stage 2 per-stem + Stage 3 musicology pipeline.
     # -------------------------------------------------------------------------
-    raw_tracks, gated_raw_monos, tr_tags, stage2_extras = run_stage2_transcription(
-        mix_rms, stems, job.work_dir, set_progress
-    )
-    release_gpu_memory()
-
-    # -------------------------------------------------------------------------
-    # Stage 3: Musicological Post-Processing
-    #          Beat Tracking -> 1/16 Soft Quant (75%) -> Legato Merge & Cross-Track Dedup
-    #          -> Krumhansl-Schmuckler Key Detection & Out-of-Key Glitch Filtering
-    # -------------------------------------------------------------------------
+    transcription_report: Dict[str, Any] = {
+        "requested_mode": job.transcription_mode,
+        "loaded_model": "stems_default",
+        "fallback_reasons": [],
+        "degraded": False,
+    }
+    drum_stereo_kit = None
+    raw_ripx_partials: list = []
     drums_mono = 0.5 * (stems["drums"][0] + stems["drums"][1])
-    raw_ripx_partials = stage2_extras.get("ripx_partials") or []
-    music = run_stage3_musicology(
-        mix_mono,
-        drums_mono,
-        raw_tracks,
-        gated_raw_monos,
-        duration,
-        set_progress,
-        ripx_partials=raw_ripx_partials,
-    )
-    release_gpu_memory()
+    used_wholemix = False
+
+    if job.transcription_mode in ("dettato_mix", "yourmt3_mix", "muscriptor_mix"):
+        wm_tracks, wm_report = run_wholemix_transcription(
+            decoded_wav, job.transcription_mode, job.work_dir, set_progress
+        )
+        transcription_report = wm_report
+        if wm_tracks is not None:
+            used_wholemix = True
+            tr_tags = [wm_report.get("loaded_model") or job.transcription_mode]
+            set_progress(0.84, "阶段 3/4 · 提取真实 BPM 节拍与调性元数据（保留整曲模型原始时间不量化）...")
+            bpm, beat_times, beat_tracker = estimate_real_bpm_and_beats(mix_mono, drums_mono, sr=sr)
+            beat_offset = float(beat_times[0]) if len(beat_times) > 0 else 0.0
+            key_name, key_conf, _ = detect_key_krumhansl_schmuckler(wm_tracks)
+            music = {
+                "bpm": round(float(bpm), 1),
+                "beat_offset": round(beat_offset, 4),
+                "key": key_name,
+                "key_confidence": round(float(key_conf), 3),
+                "beat_tracker": beat_tracker,
+                **wm_tracks,
+            }
+            release_gpu_memory()
+
+    if not used_wholemix:
+        raw_tracks, gated_raw_monos, tr_tags, stage2_extras = run_stage2_transcription(
+            mix_rms, stems, job.work_dir, set_progress
+        )
+        release_gpu_memory()
+        drum_stereo_kit = stage2_extras.get("drum_stereo_kit")
+        raw_ripx_partials = stage2_extras.get("ripx_partials") or []
+        music = run_stage3_musicology(
+            mix_mono,
+            drums_mono,
+            raw_tracks,
+            gated_raw_monos,
+            duration,
+            set_progress,
+            ripx_partials=raw_ripx_partials,
+        )
+        release_gpu_memory()
 
     # Strict empty-track partials synchronization: never emit unclickable ghost harmonic lines
     # for any instrument whose final note count is 0!
@@ -245,7 +287,6 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
 
     # Export physical DrumSep sub-stems (kick / snare / hihat / drums_other @ 128kbps) for RipX Layers M/S!
     drum_stem_urls: Optional[Dict[str, str]] = None
-    drum_stereo_kit = stage2_extras.get("drum_stereo_kit")
     if isinstance(drum_stereo_kit, dict) and drum_stereo_kit:
         drum_stem_urls = {}
         kit_order = ("kick", "snare", "hihat", "drums_other")
@@ -285,6 +326,10 @@ def _process_job_sync(job: JobState, input_path: Path) -> None:
         "beat_tracker": music["beat_tracker"],
         "mode": mode_name,
         "accelerator": accelerator_str,
+        "separation_report": sep_report,
+        "transcription_mode": job.transcription_mode,
+        "transcription_report": transcription_report,
+        "gm_tracks": transcription_report.get("gm_tracks") or [],
         "stems": stem_urls,
         "drum_stems": drum_stem_urls,
         "ripx_partials": filtered_ripx_partials,
@@ -398,6 +443,9 @@ async def health() -> Dict[str, Any]:
         "has_bytedance_piano": tr_caps.get("has_bytedance_piano", False),
         "bytedance_checkpoint_ready": tr_caps.get("bytedance_checkpoint_ready", False),
         "has_yourmt3": tr_caps.get("has_yourmt3", False),
+        "has_dettato": tr_caps.get("has_dettato", False),
+        "has_muscriptor": tr_caps.get("has_muscriptor", False),
+        "available_wholemix_modes": tr_caps.get("available_wholemix_modes", ["stems_default"]),
         "has_basic_pitch": tr_caps.get("has_basic_pitch", False),
         "active_models_badge": active_models_badge,
         "active_models_short": active_models_short,
@@ -407,17 +455,24 @@ async def health() -> Dict[str, Any]:
     }
 
 
+VALID_TRANSCRIPTION_MODES = ("stems_default", "dettato_mix", "yourmt3_mix", "muscriptor_mix")
+
+
 @app.post("/api/analyze", dependencies=[Depends(verify_auth)])
 async def submit_analyze_job(
     file: UploadFile = File(...),
     title: Optional[str] = Form(default=None),
     stem_format: Optional[str] = Form(default=None),
+    transcription_mode: Optional[str] = Form(default="stems_default"),
 ) -> Dict[str, Any]:
     cleanup_expired_jobs()
     job_id = uuid.uuid4().hex[:16]
     fmt = (stem_format or DEFAULT_STEM_FORMAT).strip().lower()
     if fmt not in ("mp3", "ogg"):
         fmt = "mp3"
+    t_mode = (transcription_mode or "stems_default").strip().lower()
+    if t_mode not in VALID_TRANSCRIPTION_MODES:
+        t_mode = "stems_default"
 
     orig_name = Path(file.filename or "track.mp3").name
     clean_title = (title or Path(orig_name).stem or "远程曲目").strip()
@@ -438,6 +493,7 @@ async def submit_analyze_job(
         title=clean_title,
         stem_format=fmt,
         work_dir=work_dir,
+        transcription_mode=t_mode,
     )
     JOBS[job_id] = job
     asyncio.create_task(_run_job_serialized(job, input_path))
@@ -446,6 +502,7 @@ async def submit_analyze_job(
         "job_id": job_id,
         "status": job.status,
         "stem_format": fmt,
+        "transcription_mode": t_mode,
     }
 
 
@@ -456,8 +513,10 @@ async def get_job_status(job_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=404, detail="任务不存在或已过期清理")
     return {
         "job_id": job.job_id,
+        "task_id": job.job_id,
         "status": job.status,
         "stage": job.stage,
+        "seq": job.seq,
         "progress": job.progress,
         "message": job.message,
         "stem_format": job.stem_format,

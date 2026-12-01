@@ -86,7 +86,15 @@ def _has_module(name: str) -> bool:
 def _has_yourmt3() -> bool:
     if YOURMT3_DIR and Path(YOURMT3_DIR).is_dir():
         return True
-    return _has_module("yourmt3")
+    return _has_module("mt3_infer") or _has_module("yourmt3")
+
+
+def _has_dettato() -> bool:
+    return _has_module("dettato")
+
+
+def _has_muscriptor() -> bool:
+    return _has_module("muscriptor")
 
 
 def _bytedance_checkpoint_cached() -> bool:
@@ -143,6 +151,15 @@ def get_transcriber_capabilities() -> Dict[str, Any]:
         tier = "fallback"
 
     summary = f"Piano:{piano_model.split(' ')[0]} | Melodic:{melodic_model.split(' ')[0]} | Drums:{drums_model.split(' ')[0]}"
+    has_dettato = _has_dettato()
+    has_muscriptor = _has_muscriptor()
+    available_wholemix = ["stems_default"]
+    if has_dettato:
+        available_wholemix.append("dettato_mix")
+    if has_yourmt3:
+        available_wholemix.append("yourmt3_mix")
+    if has_muscriptor:
+        available_wholemix.append("muscriptor_mix")
     return {
         "transcriber_model": summary,
         "transcriber_tier": tier,
@@ -150,10 +167,14 @@ def get_transcriber_capabilities() -> Dict[str, Any]:
             "piano": piano_model,
             "melodic": melodic_model,
             "drums": drums_model,
+            "wholemix": available_wholemix,
         },
         "has_bytedance_piano": has_bytedance,
         "bytedance_checkpoint_ready": bd_ckpt_ready,
         "has_yourmt3": has_yourmt3,
+        "has_dettato": has_dettato,
+        "has_muscriptor": has_muscriptor,
+        "available_wholemix_modes": available_wholemix,
         "has_basic_pitch": has_bp_onnx or has_bp_pkg,
     }
 
@@ -1574,3 +1595,290 @@ def run_stage2_transcription(
         "drum_stereo_kit": drum_stereo_kit,
     }
     return raw_tracks, gated_raw_monos, used_tags, extras
+
+
+# =============================================================================
+# 6. SWITCHABLE WHOLE-MIX MULTI-INSTRUMENT TRANSCRIPTION (RTX 4060 CUDA)
+#    Supports: Dettato 2.0.1 | YourMT3+ (YPTF.MoE+Multi via mt3-infer) | MuScriptor (CC BY-NC 4.0)
+#    Preserves raw unquantized note onset/offset times, GM program numbers, and drum tracks!
+# =============================================================================
+def map_gm_program_to_aerostage_track(program: int, is_drum: bool, name: str = "") -> str:
+    if is_drum:
+        return "drums"
+    low = (name or "").strip().lower()
+    if any(tok in low for tok in ("singing", "vocal", "voice", "choir")):
+        return "vocals"
+    p = int(program)
+    if 0 <= p <= 15:
+        return "piano"
+    if 16 <= p <= 23:
+        return "synth"
+    if 24 <= p <= 31:
+        return "guitar"
+    if 32 <= p <= 39:
+        return "bass"
+    if 40 <= p <= 51:
+        return "strings"
+    if 52 <= p <= 55:
+        return "vocals"
+    if 56 <= p <= 63:
+        return "brass"
+    if 64 <= p <= 79:
+        return "woodwind"
+    return "synth"
+
+
+def map_gm_drum_pitch_to_kind(pitch: int) -> str:
+    m = int(pitch)
+    if m in (35, 36):
+        return "kick"
+    if m in (37, 38, 39, 40):
+        return "snare"
+    return "hihat"
+
+
+def pretty_midi_to_aerostage_tracks(
+    pm: Any,
+) -> Tuple[Dict[str, List[Dict[str, Any]]], List[Dict[str, Any]]]:
+    """
+    Converts a multi-instrument `pretty_midi.PrettyMIDI` into AeroStage's 9 tracks
+    WITHOUT quantizing or collapsing overlapping same-pitch voices, while preserving
+    each note's original GM program number and full per-program GM track summary.
+    """
+    tracks: Dict[str, List[Dict[str, Any]]] = {
+        "piano": [],
+        "guitar": [],
+        "bass": [],
+        "vocals": [],
+        "strings": [],
+        "brass": [],
+        "woodwind": [],
+        "synth": [],
+        "drums": [],
+    }
+    gm_summary: List[Dict[str, Any]] = []
+
+    for ins in pm.instruments:
+        if not ins.notes:
+            continue
+        is_drum = bool(ins.is_drum)
+        prog = 0 if is_drum else int(ins.program)
+        ins_name = str(getattr(ins, "name", "") or "").strip() or (
+            "Drums" if is_drum else f"GM {prog}"
+        )
+        dest = map_gm_program_to_aerostage_track(prog, is_drum, ins_name)
+        gm_summary.append(
+            {
+                "name": ins_name,
+                "program": None if is_drum else prog,
+                "is_drum": is_drum,
+                "aerostage_track": dest,
+                "count": len(ins.notes),
+            }
+        )
+        for n in ins.notes:
+            t0 = max(0.0, float(n.start))
+            dur = max(0.03, float(n.end) - t0)
+            vel = max(0.10, min(1.0, float(n.velocity) / 127.0))
+            if is_drum:
+                tracks["drums"].append(
+                    {
+                        "type": map_gm_drum_pitch_to_kind(int(n.pitch)),
+                        "midi": int(n.pitch),
+                        "time": round(t0, 4),
+                        "duration": round(max(0.08, min(0.35, dur)), 4),
+                        "velocity": round(vel, 3),
+                        "gm_program": None,
+                        "gm_name": ins_name,
+                    }
+                )
+            else:
+                tracks[dest].append(
+                    {
+                        "midi": int(max(21, min(108, int(n.pitch)))),
+                        "time": round(t0, 4),
+                        "duration": round(dur, 4),
+                        "velocity": round(vel, 3),
+                        "gm_program": prog,
+                        "gm_name": ins_name,
+                        "timbre_hint": dest,
+                        "confidence": 0.90,
+                    }
+                )
+
+    for k in tracks:
+        tracks[k].sort(key=lambda ev: (ev["time"], ev["midi"]))
+    return tracks, gm_summary
+
+
+def run_wholemix_transcription(
+    decoded_wav: Path,
+    mode: str,
+    work_dir: Path,
+    on_progress: Callable[[float, str], None],
+) -> Tuple[Optional[Dict[str, List[Dict[str, Any]]]], Dict[str, Any]]:
+    """
+    Runs a switchable whole-mix multi-instrument transcription model on RTX 4060 CUDA.
+    Preserves raw unquantized timing, GM program numbers, and drum tracks.
+    Returns `(tracks_dict_or_None, transcription_report)`.
+    """
+    import pretty_midi
+    import torch
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    report: Dict[str, Any] = {
+        "requested_mode": mode,
+        "loaded_model": None,
+        "weights": None,
+        "device": device,
+        "peak_vram_gb": 0.0,
+        "raw_unquantized": True,
+        "gm_tracks": [],
+        "fallback_reasons": [],
+        "degraded": False,
+    }
+    mid_out = work_dir / f"wholemix_{mode}.mid"
+
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
+    try:
+        if mode == "dettato_mix":
+            on_progress(0.50, "阶段 2/4 · 加载整曲多乐器转录模型 Dettato 2.0 (RTX 4060 CUDA)...")
+            from dettato import Dettato
+
+            model = Dettato.from_pretrained(device)
+            try:
+                on_progress(0.62, "阶段 2/4 · Dettato 整曲推理（原始时间 · 保留重叠双声部与鼓轨）...")
+                tr = model.transcribe(str(decoded_wav))
+                tr.save_midi(str(mid_out))
+                report["loaded_model"] = "Dettato 2.0.1"
+                report["weights"] = "huggingface://kobimusic/dettato (~28 MB)"
+                report["model_info"] = tr.info
+            finally:
+                del model
+                release_gpu_memory()
+
+        elif mode == "yourmt3_mix":
+            on_progress(0.50, "阶段 2/4 · 加载整曲多乐器转录模型 YourMT3+ YPTF.MoE (RTX 4060 CUDA)...")
+            import librosa
+            from types import MethodType
+            from mt3_infer import load_model
+            from transformers.cache_utils import DynamicCache, EncoderDecoderCache
+            from transformers.models.t5.modeling_t5 import T5LayerCrossAttention, T5LayerSelfAttention
+
+            ckpt_dir = Path(__file__).resolve().parent / "mt3_checkpoints"
+            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            os.environ.setdefault("MT3_CHECKPOINT_DIR", str(ckpt_dir))
+            model = load_model("yourmt3", device=device)
+
+            # Compat shim for transformers 4.46-4.57 T5Attention requiring cache_position / query_length
+            def _ymt3_self_attn(
+                self, hidden_states, attention_mask=None, position_bias=None,
+                layer_head_mask=None, past_key_value=None, use_cache=False,
+                output_attentions=False,
+            ):
+                past_len = past_key_value[0].shape[-2] if past_key_value is not None else 0
+                cache = DynamicCache()
+                if past_key_value is not None:
+                    cache.update(past_key_value[0], past_key_value[1], 0)
+                normed = self.layer_norm(hidden_states)
+                q_len = normed.shape[1]
+                cpos = torch.arange(past_len, past_len + q_len, device=normed.device)
+                attention = self.SelfAttention(
+                    normed,
+                    mask=attention_mask,
+                    position_bias=position_bias,
+                    past_key_values=cache if use_cache else None,
+                    query_length=past_len + q_len,
+                    cache_position=cpos,
+                    output_attentions=output_attentions,
+                )
+                hidden_states = hidden_states + self.dropout(attention[0])
+                present = (cache.layers[0].keys, cache.layers[0].values) if use_cache else None
+                return (hidden_states, present) + attention[1:]
+
+            def _ymt3_cross_attn(
+                self, hidden_states, key_value_states,
+                attention_mask=None, position_bias=None, layer_head_mask=None,
+                past_key_value=None, use_cache=False, query_length=None,
+                output_attentions=False,
+            ):
+                cross = DynamicCache()
+                if past_key_value is not None:
+                    cross.update(past_key_value[0], past_key_value[1], 0)
+                cache = EncoderDecoderCache(DynamicCache(), cross)
+                normed = self.layer_norm(hidden_states)
+                q_len = query_length or normed.shape[1]
+                cpos = torch.arange(0, normed.shape[1], device=normed.device)
+                attention = self.EncDecAttention(
+                    normed,
+                    key_value_states=key_value_states,
+                    mask=attention_mask,
+                    position_bias=position_bias,
+                    past_key_values=cache if use_cache else None,
+                    query_length=q_len,
+                    cache_position=cpos,
+                    output_attentions=output_attentions,
+                )
+                hidden_states = hidden_states + self.dropout(attention[0])
+                present = (cross.layers[0].keys, cross.layers[0].values) if use_cache else None
+                return (hidden_states, present) + attention[1:]
+
+            inner_m = getattr(model, "model", None)
+            if inner_m is not None:
+                for mod in inner_m.modules():
+                    if isinstance(mod, T5LayerSelfAttention):
+                        mod.SelfAttention.layer_idx = 0
+                        mod.forward = MethodType(_ymt3_self_attn, mod)
+                    elif isinstance(mod, T5LayerCrossAttention):
+                        mod.EncDecAttention.layer_idx = 0
+                        mod.forward = MethodType(_ymt3_cross_attn, mod)
+
+            try:
+                on_progress(0.62, "阶段 2/4 · YourMT3+ 整曲推理（保留 GM 乐器号、鼓轨与原始时间）...")
+                y16, _ = librosa.load(str(decoded_wav), sr=16000, mono=True)
+                midi_obj = model.transcribe(y16.astype(np.float32), sr=16000)
+                midi_obj.save(str(mid_out))
+                report["loaded_model"] = "YourMT3+ (YPTF.MoE+Multi via mt3-infer)"
+                report["weights"] = "mimbres/YourMT3 mc13_256_g4_all_v7_mt3f_sqr_rms_moe_wf4_n8k2_silu_rope_rp_b36_nops"
+            finally:
+                del model
+                release_gpu_memory()
+
+        elif mode == "muscriptor_mix":
+            on_progress(0.50, "阶段 2/4 · 加载整曲多乐器转录模型 MuScriptor medium (CC BY-NC 4.0)...")
+            from muscriptor import TranscriptionModel
+
+            model = TranscriptionModel.load_model("medium", device=device, dtype="float16" if device == "cuda" else "float32")
+            try:
+                on_progress(0.62, "阶段 2/4 · MuScriptor medium 整曲推理（保留 GM 乐器号与原始时间）...")
+                try:
+                    midi_bytes = model.transcribe_and_postprocess(str(decoded_wav), quantize=False)[0]
+                except TypeError:
+                    midi_bytes = model.transcribe_and_postprocess(str(decoded_wav))[0]
+                mid_out.write_bytes(midi_bytes)
+                report["loaded_model"] = "MuScriptor medium (CC BY-NC 4.0 non-commercial weights)"
+                report["weights"] = "hf://MuScriptor/muscriptor-medium/model.safetensors"
+            finally:
+                del model
+                release_gpu_memory()
+        else:
+            report["fallback_reasons"].append(f"unknown_mode:{mode}")
+            report["degraded"] = True
+            return None, report
+
+        if torch.cuda.is_available():
+            report["peak_vram_gb"] = round(torch.cuda.max_memory_allocated() / (1024 ** 3), 3)
+
+        pm = pretty_midi.PrettyMIDI(str(mid_out))
+        tracks, gm_summary = pretty_midi_to_aerostage_tracks(pm)
+        report["gm_tracks"] = gm_summary
+        on_progress(0.80, f"阶段 2/4 · {report['loaded_model']} 整曲转录完成（保留原始未量化时间与 {len(gm_summary)} 条 GM 轨）...")
+        return tracks, report
+    except Exception as exc:
+        logger.warning("Whole-mix mode %s failed, falling back to stems_default: %s", mode, exc)
+        report["fallback_reasons"].append(f"{mode}_failed:{exc}")
+        report["degraded"] = True
+        release_gpu_memory()
+        return None, report
