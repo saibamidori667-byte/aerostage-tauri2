@@ -49,12 +49,23 @@ export class AudioEngine {
     this.sf2StemBuffers = null; // { piano, guitar, bass, vocals, strings, brass, woodwind, synth, drums }
     this.sf2StemNodes = null;   // { [instId]: { src, gain } }
 
-    // Polyphony cap & release-first voice stealing (64 PC / 28 Mobile)
+    // Polyphony cap & release-first voice stealing (64 PC / 28 Mobile — kept at 28 on mobile until measured!)
     const ua = typeof navigator !== 'undefined' ? (navigator.userAgent || '') : '';
     const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua) || (typeof window !== 'undefined' && window.innerWidth <= 900 && 'ontouchstart' in window);
     this.isMobile = isMobile;
     this.maxVoices = isMobile ? 28 : 64;
     this.activeVoices = [];
+    this.voiceDiag = {
+      startedAtMs: Date.now(),
+      totalVoicesStarted: 0,
+      peakActiveVoices: 0,
+      totalSteals: 0,
+      sustainedSteals: 0,
+      releaseSteals: 0,
+      stealsByInst: {},
+      perSecond: new Map(), // songSecInt -> { sec, activePeak, activeSum, samples, stealsTotal, stealsSustained, stealsRelease, stealsByInst }
+      currentSongTimeFn: null
+    };
 
     // Single AudioBuffer playback (browser audio decode OR Rust SF2 WAV)
     this.audioBuffer = null;
@@ -897,13 +908,89 @@ export class AudioEngine {
     return this.synthComp && Number.isFinite(this.synthComp.reduction) ? this.synthComp.reduction : 0;
   }
 
+  setSongTimeProvider(fn) {
+    this.voiceDiag.currentSongTimeFn = typeof fn === 'function' ? fn : null;
+  }
+
+  resetVoiceDiagnostics() {
+    this.voiceDiag.startedAtMs = Date.now();
+    this.voiceDiag.totalVoicesStarted = 0;
+    this.voiceDiag.peakActiveVoices = 0;
+    this.voiceDiag.totalSteals = 0;
+    this.voiceDiag.sustainedSteals = 0;
+    this.voiceDiag.releaseSteals = 0;
+    this.voiceDiag.stealsByInst = {};
+    this.voiceDiag.perSecond.clear();
+  }
+
+  _getVoiceDiagBucket(songSec) {
+    const key = Math.max(0, Math.floor(Number.isFinite(songSec) ? songSec : 0));
+    let b = this.voiceDiag.perSecond.get(key);
+    if (!b) {
+      b = {
+        sec: key,
+        activePeak: 0,
+        activeSum: 0,
+        samples: 0,
+        stealsTotal: 0,
+        stealsSustained: 0,
+        stealsRelease: 0,
+        stealsByInst: {}
+      };
+      this.voiceDiag.perSecond.set(key, b);
+      // Keep bounded to most recent 600 song seconds
+      if (this.voiceDiag.perSecond.size > 600) {
+        const oldestKey = this.voiceDiag.perSecond.keys().next().value;
+        this.voiceDiag.perSecond.delete(oldestKey);
+      }
+    }
+    return b;
+  }
+
+  getVoiceDiagnostics(windowStartSec = null, windowEndSec = null) {
+    const ctx = this.ctx;
+    const baseLatencyMs = ctx && Number.isFinite(ctx.baseLatency) ? Number((ctx.baseLatency * 1000).toFixed(2)) : null;
+    const outputLatencyMs = ctx && Number.isFinite(ctx.outputLatency) ? Number((ctx.outputLatency * 1000).toFixed(2)) : null;
+    const rows = Array.from(this.voiceDiag.perSecond.values())
+      .filter((b) => (windowStartSec === null || b.sec >= windowStartSec) && (windowEndSec === null || b.sec <= windowEndSec))
+      .sort((a, b) => a.sec - b.sec)
+      .map((b) => ({
+        sec: b.sec,
+        activePeak: b.activePeak,
+        activeAvg: b.samples > 0 ? Number((b.activeSum / b.samples).toFixed(2)) : 0,
+        stealsTotal: b.stealsTotal,
+        stealsSustained: b.stealsSustained,
+        stealsRelease: b.stealsRelease,
+        stealsByInst: { ...b.stealsByInst }
+      }));
+    return {
+      isMobile: this.isMobile,
+      maxVoices: this.maxVoices,
+      currentActiveVoices: this.activeVoices.length,
+      peakActiveVoices: this.voiceDiag.peakActiveVoices,
+      totalVoicesStarted: this.voiceDiag.totalVoicesStarted,
+      totalSteals: this.voiceDiag.totalSteals,
+      sustainedSteals: this.voiceDiag.sustainedSteals,
+      releaseSteals: this.voiceDiag.releaseSteals,
+      stealsByInst: { ...this.voiceDiag.stealsByInst },
+      sampleRate: ctx ? ctx.sampleRate : null,
+      audioState: ctx ? ctx.state : 'uninitialized',
+      baseLatencyMs,
+      outputLatencyMs,
+      perSecond: rows
+    };
+  }
+
   /**
    * Registers an active synth voice with release-first voice stealing (never prematurely steals
-   * a held long note when already-releasing voices are available) and explicit `.disconnect()`.
+   * a held long note when already-releasing voices are available), per-second steal/voice
+   * telemetry (sustained vs release-tail), de-clicked fade-out, and explicit `.disconnect()`.
    */
-  _registerVoice(src, gain, stopAt, extraNodes = null, noteOffAt = stopAt) {
+  _registerVoice(src, gain, stopAt, extraNodes = null, noteOffAt = stopAt, instId = 'unknown') {
     const ctx = this.ctx;
     const now = ctx ? ctx.currentTime : 0;
+    const songSec = this.voiceDiag.currentSongTimeFn ? this.voiceDiag.currentSongTimeFn() : 0;
+    const bucket = this._getVoiceDiagBucket(songSec);
 
     // Purge already-finished entries first
     for (let i = this.activeVoices.length - 1; i >= 0; i--) {
@@ -915,9 +1002,24 @@ export class AudioEngine {
     // Voice stealing: prefer voices already past noteOffAt (in release tail), else oldest
     while (this.activeVoices.length >= this.maxVoices) {
       let stealIdx = this.activeVoices.findIndex((v) => v.noteOffAt <= now);
+      const isReleaseTail = stealIdx !== -1;
       if (stealIdx === -1) stealIdx = 0;
       const [victim] = this.activeVoices.splice(stealIdx, 1);
-      if (victim) victim.steal();
+      if (victim) {
+        this.voiceDiag.totalSteals++;
+        bucket.stealsTotal++;
+        if (isReleaseTail) {
+          this.voiceDiag.releaseSteals++;
+          bucket.stealsRelease++;
+        } else {
+          this.voiceDiag.sustainedSteals++;
+          bucket.stealsSustained++;
+        }
+        const vInst = victim.instId || 'unknown';
+        this.voiceDiag.stealsByInst[vInst] = (this.voiceDiag.stealsByInst[vInst] || 0) + 1;
+        bucket.stealsByInst[vInst] = (bucket.stealsByInst[vInst] || 0) + 1;
+        victim.steal();
+      }
     }
 
     let cleaned = false;
@@ -937,15 +1039,23 @@ export class AudioEngine {
     };
 
     const entry = {
+      instId,
       stopAt,
       noteOffAt,
       steal: () => {
         if (cleaned) return;
         const t = this.ctx ? this.ctx.currentTime : 0;
         try {
-          gain.gain.cancelScheduledValues(t);
-          gain.gain.setTargetAtTime(0.0001, t, 0.004);
-          src.stop(t + 0.018);
+          // De-click hold: NEVER snap gain back to an earlier scheduled automation point!
+          if (typeof gain.gain.cancelAndHoldAtTime === 'function') {
+            gain.gain.cancelAndHoldAtTime(t);
+          } else {
+            const curVal = Math.max(0.0001, Number.isFinite(gain.gain.value) ? gain.gain.value : 0.0001);
+            gain.gain.cancelScheduledValues(t);
+            gain.gain.setValueAtTime(curVal, t);
+          }
+          gain.gain.linearRampToValueAtTime(0.0001, t + 0.012);
+          src.stop(t + 0.022);
         } catch (_) {
           cleanup();
         }
@@ -954,6 +1064,12 @@ export class AudioEngine {
 
     src.onended = cleanup;
     this.activeVoices.push(entry);
+    this.voiceDiag.totalVoicesStarted++;
+    const curActive = this.activeVoices.length;
+    if (curActive > this.voiceDiag.peakActiveVoices) this.voiceDiag.peakActiveVoices = curActive;
+    if (curActive > bucket.activePeak) bucket.activePeak = curActive;
+    bucket.activeSum += curActive;
+    bucket.samples++;
   }
 
   stopAllSynthVoices() {
@@ -1490,7 +1606,7 @@ export class AudioEngine {
     if (vel <= 0.01) return;
     const safeRate = Math.max(0.25, Number(rate) || 1.0);
     const register = (src, gain, stopAt, extra = null, noteOffAt = stopAt) => {
-      if (!isOffline) this._registerVoice(src, gain, stopAt, extra, noteOffAt);
+      if (!isOffline) this._registerVoice(src, gain, stopAt, extra, noteOffAt, instId);
     };
 
     const rawDur = (Number(note.duration) || (instId === 'drums' ? 0.24 : 0.36)) / safeRate;
@@ -2068,6 +2184,69 @@ export class AudioEngine {
     if (onProgress) onProgress(0.45, '正在离线高速渲染立体声母带 WAV...');
     const rendered = await offCtx.startRendering();
     if (onProgress) onProgress(0.88, '正在封装 16-bit 立体声 WAV 文件...');
+    return this._encodeStereoWav16(rendered);
+  }
+
+  /**
+   * Pre-renders an exact time window `[startSec, endSec]` using the EXACT same score,
+   * instrument mix, and built-in/SF2 voice graph as real-time playback (for direct A/B
+   * mobile noise/voice-steal comparison, e.g. Nevada 2:23-2:33!).
+   */
+  async renderSegmentToWavBytes(state, isTrackAudibleFn, startSec = 143, endSec = 153, onProgress = null) {
+    const OfflineAC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!OfflineAC) {
+      throw new Error('当前环境不支持 OfflineAudioContext 离线音频导出');
+    }
+    const sr = 44100;
+    const tStart = Math.max(0, Number(startSec) || 0);
+    const tEnd = Math.max(tStart + 1.0, Math.min((Number(state.duration) || 30) + 1.0, Number(endSec) || (tStart + 10.0)));
+    const segDur = tEnd - tStart;
+    const totalSamples = Math.ceil((segDur + 0.8) * sr);
+    if (onProgress) onProgress(0.15, `正在离线预渲染片段 ${tStart.toFixed(1)}s–${tEnd.toFixed(1)}s...`);
+
+    const offCtx = new OfflineAC(2, totalSamples, sr);
+    const masterGain = offCtx.createGain();
+    masterGain.gain.value = this.masterMuted ? 0.0 : this.masterVolume;
+    const limiter = offCtx.createDynamicsCompressor();
+    limiter.threshold.value = -2.0;
+    limiter.knee.value = 6;
+    limiter.ratio.value = 4.5;
+    limiter.attack.value = 0.003;
+    limiter.release.value = 0.12;
+    masterGain.connect(limiter);
+    limiter.connect(offCtx.destination);
+
+    const instIds = ['piano', 'guitar', 'bass', 'vocals', 'strings', 'brass', 'woodwind', 'synth', 'drums'];
+    const graph = this._createStudioSynthGraph(offCtx, masterGain);
+    for (const id of instIds) {
+      if (isTrackAudibleFn && !isTrackAudibleFn(id)) continue;
+      const effSrc = this.getEffectiveTrackSource(id, state);
+      const arr = (state.notes && state.notes[id]) || [];
+      const vol = state.volumes && state.volumes[id] !== undefined ? state.volumes[id] : 1.0;
+      if (vol <= 0.005) continue;
+      const progOverride = state.trackPrograms && state.trackPrograms[id] !== undefined ? state.trackPrograms[id] : null;
+      for (let i = 0; i < arr.length; i++) {
+        const n = arr[i];
+        const nt0 = Math.max(0, Number(n.time) || 0);
+        const ndur = Math.max(0.04, Number(n.duration) || 0.2);
+        if (nt0 + ndur < tStart || nt0 > tEnd) continue;
+        let relStart = nt0 - tStart;
+        let effDur = ndur;
+        if (relStart < 0) {
+          effDur = ndur + relStart;
+          relStart = 0;
+        }
+        if (effDur < 0.03) continue;
+        this._scheduleNoteOnGraph(offCtx, graph, id, { ...n, duration: effDur }, vol, relStart, 1.0, true, {
+          forceBuiltinSynth: effSrc === 'synth' || !this.hasActiveSf2(),
+          program: progOverride
+        });
+      }
+    }
+
+    if (onProgress) onProgress(0.55, '正在渲染离线参考片段（无声部抢占 / 无缓冲欠载）...');
+    const rendered = await offCtx.startRendering();
+    if (onProgress) onProgress(0.90, '正在封装片段 WAV...');
     return this._encodeStereoWav16(rendered);
   }
 

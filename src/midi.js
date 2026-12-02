@@ -423,18 +423,56 @@ export function exportSongToMidiBytes(
     }
 
     // Precompute sorted intervals so Pitch Bend is ONLY emitted on monophonic passages (never detunes chords!)
-    const spans = arr.map((n) => {
+    // Also guard against identical-tick/overlapping same-pitch events (e.g. post-quantize collisions)
+    // so exported Standard MIDI files NEVER emit malformed overlapping NoteOn/NoteOff pairs on the same pitch!
+    const rawSpans = arr.map((n) => {
       const st = Math.max(0, (n.time || 0) + timeShift);
       const dur = Math.max(0.04, n.duration || 0.16);
-      return { n, st, end: st + dur };
-    });
-
-    for (let i = 0; i < spans.length; i++) {
-      const { n, st, end } = spans[i];
       const midi = Math.max(0, Math.min(127, Math.round(n.midi || 60)));
       const vel = Math.max(16, Math.min(127, Math.round((n.velocity ?? 0.72) * 127)));
       const tOn = secToTick(st);
-      const tOff = Math.max(tOn + 24, secToTick(end));
+      const tOff = Math.max(tOn + 24, secToTick(st + dur));
+      return { n, st, end: st + dur, midi, vel, tOn, tOff };
+    });
+
+    let spans = rawSpans;
+    if (inst.id !== 'drums' && rawSpans.length > 1) {
+      const byPitch = new Map();
+      for (const s of rawSpans) {
+        if (!byPitch.has(s.midi)) byPitch.set(s.midi, []);
+        byPitch.get(s.midi).push(s);
+      }
+      const cleaned = [];
+      for (const list of byPitch.values()) {
+        list.sort((a, b) => a.tOn - b.tOn || b.tOff - a.tOff || b.vel - a.vel);
+        const kept = [];
+        for (const cur of list) {
+          if (kept.length > 0) {
+            const prev = kept[kept.length - 1];
+            // Collapse exact/near-exact same-tick same-pitch duplicates (keep longer sustain + higher velocity)
+            if (cur.tOn <= prev.tOn + 4) {
+              if (cur.tOff > prev.tOff) {
+                prev.tOff = cur.tOff;
+                prev.end = Math.max(prev.end, cur.end);
+              }
+              if (cur.vel > prev.vel) prev.vel = cur.vel;
+              continue;
+            }
+            // Prevent same-pitch NoteOff from firing after the next NoteOn (corrupts DAWs/RustySynth)
+            if (prev.tOff >= cur.tOn) {
+              prev.tOff = Math.max(prev.tOn + 1, cur.tOn - 1);
+            }
+          }
+          kept.push(cur);
+        }
+        for (const k of kept) cleaned.push(k);
+      }
+      cleaned.sort((a, b) => a.tOn - b.tOn || a.midi - b.midi);
+      spans = cleaned;
+    }
+
+    for (let i = 0; i < spans.length; i++) {
+      const { n, st, end, midi, vel, tOn, tOff } = spans[i];
       events.push({ tick: tOn, order: 3, bytes: [0x90 | ch, midi, vel] });
       events.push({ tick: tOff, order: 1, bytes: [0x80 | ch, midi, 0] });
 

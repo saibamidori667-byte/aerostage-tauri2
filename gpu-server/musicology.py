@@ -455,6 +455,48 @@ def _snap_time_soft(t: float, grid: np.ndarray, strength: float = 0.75) -> float
     return max(0.0, t + strength * (nearest - t))
 
 
+def deduplicate_same_track_collisions(
+    notes: List[Dict[str, Any]],
+    collision_window_sec: float = 0.018,
+    min_gap_sec: float = 0.012,
+    min_dur: float = 0.035,
+) -> List[Dict[str, Any]]:
+    """
+    Post-quantize same-pitch collision guard:
+    - Collapses exact or near-exact (<= 18ms) same-pitch collisions created when strict grid snapping
+      pulls two adjacent same-pitch notes onto the same 16th-note grid slot, keeping max velocity
+      and full sustained span (never leaving a 40ms stub colliding with a long sustained note!).
+    - Trims earlier overlapping same-pitch note tails cleanly so MIDI NoteOff always precedes next NoteOn.
+    """
+    if len(notes) <= 1:
+        return [dict(n) for n in notes]
+
+    ordered = sorted(
+        (dict(n) for n in notes),
+        key=lambda n: (int(n["midi"]), float(n["time"]), -float(n["duration"]), -float(n["velocity"])),
+    )
+    cleaned: List[Dict[str, Any]] = []
+    for cur in ordered:
+        if cleaned and int(cleaned[-1]["midi"]) == int(cur["midi"]):
+            prev = cleaned[-1]
+            dt = float(cur["time"]) - float(prev["time"])
+            if dt <= collision_window_sec:
+                prev_end = float(prev["time"]) + float(prev["duration"])
+                cur_end = float(cur["time"]) + float(cur["duration"])
+                new_end = max(prev_end, cur_end)
+                prev["duration"] = round(max(min_dur, new_end - float(prev["time"])), 4)
+                prev["velocity"] = round(max(float(prev["velocity"]), float(cur["velocity"])), 4)
+                continue
+            max_prev_dur = dt - min_gap_sec
+            if float(prev["duration"]) > max_prev_dur:
+                trimmed = max(0.018, min(float(prev["duration"]), max_prev_dur))
+                prev["duration"] = round(trimmed, 4)
+        cleaned.append(cur)
+
+    cleaned.sort(key=lambda x: (float(x["time"]), int(x["midi"])))
+    return cleaned
+
+
 def soft_quantize_notes_16th(
     notes: List[Dict[str, Any]],
     grid_16th: np.ndarray,
@@ -462,8 +504,8 @@ def soft_quantize_notes_16th(
     min_dur: float = 0.085,
 ) -> List[Dict[str, Any]]:
     """
-    75% soft quantization of both note onset (`time`) and offset (`time + duration`)
-    toward the nearest 1/16th-note beat grid point (tight rhythm while preserving 25% human feel).
+    Soft/strict quantization of note onset (`time`) and offset (`time + duration`)
+    toward the nearest 1/16th-note beat grid point, followed by same-pitch collision deduplication.
     """
     if not notes or grid_16th.size < 2:
         return notes
@@ -486,8 +528,7 @@ def soft_quantize_notes_16th(
             ]
         out.append(item)
 
-    out.sort(key=lambda x: x["time"])
-    return out
+    return deduplicate_same_track_collisions(out, collision_window_sec=0.018, min_gap_sec=0.012, min_dur=min_dur)
 
 
 def soft_quantize_drums_16th(

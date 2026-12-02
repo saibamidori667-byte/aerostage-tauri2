@@ -260,6 +260,95 @@ def test_onset_aware_merge_and_harmonic_velocity_and_sweep_filter():
     print("[PASS] Onset-aware merge + harmonic velocity calibration + sweep smoothness filter")
 
 
+def test_roformer_infer_fallback_and_quantize_collision_dedup():
+    import tempfile
+    import types
+    from separators import separate_with_bs_roformer_infer
+
+    # 1. Verify separate_with_bs_roformer_infer runs cleanly without NameError on `used_fp16`
+    dummy_mod = types.ModuleType("bs_roformer_infer")
+
+    class _FakeSep:
+        def __init__(self, checkpoint, config, device, use_fp16):
+            self.use_fp16 = use_fp16
+
+        def separate(self, wav_path, output_dir):
+            arr = np.zeros((2, 4410), dtype=np.float32)
+            return {
+                "drums": arr.copy(),
+                "bass": arr.copy(),
+                "guitar": arr.copy(),
+                "piano": arr.copy(),
+                "vocals": arr.copy(),
+                "other": arr.copy(),
+            }
+
+    dummy_mod.BSRoformerSeparator = _FakeSep
+    sys.modules["bs_roformer_infer"] = dummy_mod
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            stems, mode, label = separate_with_bs_roformer_infer(
+                Path(td) / "in.wav", Path(td), 4410, lambda p, m: None
+            )
+            assert mode == "remote_gpu_bs_roformer"
+            assert "BS-RoFormer-SW" in label
+            assert set(stems.keys()) >= {"drums", "bass", "guitar", "piano", "vocals", "other"}
+    finally:
+        sys.modules.pop("bs_roformer_infer", None)
+
+    # 2. Verify 100% 1/16th quantization collapses exact Nevada-style same-pitch collisions
+    beats = np.arange(0.0, 4.0, 60.0 / 124.0)
+    grid = build_16th_grid(beats, bpm=124.0, duration=4.0, beat_offset=0.0411)
+    # Two nearby Eb5 (75) strikes separated by 38ms across the same 16th-note boundary -> collide at 100% quantize
+    colliding = [
+        {"midi": 75, "time": 0.495, "duration": 0.036, "velocity": 0.28},
+        {"midi": 75, "time": 0.533, "duration": 0.242, "velocity": 0.89},
+    ]
+    q100 = soft_quantize_notes_16th(colliding, grid, strength=1.0, min_dur=0.040)
+    assert len(q100) == 1, f"Expected collision collapsed to 1 note, got {q100}"
+    assert q100[0]["velocity"] >= 0.88 and q100[0]["duration"] >= 0.20
+    print("[PASS] bs-roformer-infer defined used_fp16 & 100% quantize same-pitch collision dedup")
+
+
+def test_wholemix_gm_mapping_preserves_raw_times_and_overlapping_f4():
+    """Verify whole-mix GM converter preserves raw unquantized times, GM programs, drums, and overlapping F4 voices."""
+    import types
+    from transcribers import pretty_midi_to_aerostage_tracks
+
+    class _Note:
+        def __init__(self, pitch, start, end, velocity):
+            self.pitch = pitch
+            self.start = start
+            self.end = end
+            self.velocity = velocity
+
+    class _Inst:
+        def __init__(self, program, is_drum, name, notes):
+            self.program = program
+            self.is_drum = is_drum
+            self.name = name
+            self.notes = notes
+
+    pm = types.SimpleNamespace(
+        instruments=[
+            _Inst(0, False, "Acoustic Grand Piano", [_Note(65, 111.123, 114.456, 92)]),
+            _Inst(29, False, "Overdriven Guitar", [_Note(65, 112.017, 115.209, 108)]),
+            _Inst(65, False, "Singing Voice", [_Note(67, 18.82, 19.35, 95)]),
+            _Inst(0, True, "Drums", [_Note(36, 111.005, 111.105, 110), _Note(38, 111.505, 111.605, 100)]),
+        ]
+    )
+    tracks, gm_summary = pretty_midi_to_aerostage_tracks(pm)
+    assert len(tracks["piano"]) == 1 and abs(tracks["piano"][0]["time"] - 111.123) < 1e-4
+    assert tracks["piano"][0]["gm_program"] == 0
+    assert len(tracks["guitar"]) == 1 and abs(tracks["guitar"][0]["time"] - 112.017) < 1e-4
+    assert tracks["guitar"][0]["gm_program"] == 29
+    assert len(tracks["vocals"]) == 1 and tracks["vocals"][0]["gm_program"] == 65
+    assert len(tracks["drums"]) == 2
+    assert {d["type"] for d in tracks["drums"]} == {"kick", "snare"}
+    assert len(gm_summary) == 4
+    print("[PASS] whole-mix GM mapping preserves raw unquantized times, GM programs, drums & overlapping F4")
+
+
 if __name__ == "__main__":
     test_hpss_strict_energy_conservation()
     test_rms_gate_and_peak_norm()
@@ -271,4 +360,6 @@ if __name__ == "__main__":
     test_bass_5th_harmonic_and_monophonic_legato()
     test_guitar_low_energy_stem_bleed_filter()
     test_onset_aware_merge_and_harmonic_velocity_and_sweep_filter()
-    print("\nALL 10 GPU-SERVER PIPELINE UNIT TESTS PASSED!")
+    test_roformer_infer_fallback_and_quantize_collision_dedup()
+    test_wholemix_gm_mapping_preserves_raw_times_and_overlapping_f4()
+    print("\nALL 12 GPU-SERVER PIPELINE UNIT TESTS PASSED!")

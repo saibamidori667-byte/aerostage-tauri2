@@ -1,4 +1,4 @@
-import { INSTRUMENTS, formatTime, midiToName } from './instruments.js';
+import { INSTRUMENTS, formatTime, midiToName, lowerBoundByMaxEnd } from './instruments.js';
 
 function lowerBoundTime(arr, target) {
   let lo = 0;
@@ -226,24 +226,30 @@ export class Daw2DView {
     const laneCount = INSTRUMENTS.length;
     const laneH = (H - this.RULER_H) / laneCount;
 
-    // 1. Lane stripes
+    // 1. Lane stripes (batched strokes)
     for (let i = 0; i < laneCount; i++) {
       const y0 = this.RULER_H + i * laneH;
       ctx.fillStyle = i % 2 === 0 ? 'rgba(15, 23, 42, 0.55)' : 'rgba(11, 17, 32, 0.72)';
       ctx.fillRect(0, y0, W, laneH);
-      ctx.strokeStyle = 'rgba(51, 65, 85, 0.52)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(0, y0 + laneH);
-      ctx.lineTo(W, y0 + laneH);
-      ctx.stroke();
-
-      ctx.strokeStyle = 'rgba(51, 65, 85, 0.18)';
-      ctx.beginPath();
-      ctx.moveTo(0, y0 + laneH * 0.5);
-      ctx.lineTo(W, y0 + laneH * 0.5);
-      ctx.stroke();
     }
+    ctx.strokeStyle = 'rgba(51, 65, 85, 0.52)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i < laneCount; i++) {
+      const yLine = this.RULER_H + (i + 1) * laneH;
+      ctx.moveTo(0, yLine);
+      ctx.lineTo(W, yLine);
+    }
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(51, 65, 85, 0.18)';
+    ctx.beginPath();
+    for (let i = 0; i < laneCount; i++) {
+      const yMid = this.RULER_H + (i + 0.5) * laneH;
+      ctx.moveTo(0, yMid);
+      ctx.lineTo(W, yMid);
+    }
+    ctx.stroke();
 
     // 2. A-B Loop Region Overlay
     const { loopA, loopB } = this.state;
@@ -280,22 +286,30 @@ export class Daw2DView {
 
     ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
     ctx.textAlign = 'left';
+    ctx.strokeStyle = 'rgba(51, 65, 85, 0.34)';
+    ctx.beginPath();
     for (let s = startSec; s <= endSec; s += majorSec) {
       const x = Math.round(s * pxPerSec - scrollX) + 0.5;
       if (x < -30 || x > W + 10) continue;
-      ctx.strokeStyle = 'rgba(51, 65, 85, 0.34)';
-      ctx.beginPath();
       ctx.moveTo(x, this.RULER_H);
       ctx.lineTo(x, H);
-      ctx.stroke();
+    }
+    ctx.stroke();
 
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.6)';
-      ctx.beginPath();
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.6)';
+    ctx.beginPath();
+    for (let s = startSec; s <= endSec; s += majorSec) {
+      const x = Math.round(s * pxPerSec - scrollX) + 0.5;
+      if (x < -30 || x > W + 10) continue;
       ctx.moveTo(x, this.RULER_H - 9);
       ctx.lineTo(x, this.RULER_H);
-      ctx.stroke();
+    }
+    ctx.stroke();
 
-      ctx.fillStyle = '#94a3b8';
+    ctx.fillStyle = '#94a3b8';
+    for (let s = startSec; s <= endSec; s += majorSec) {
+      const x = Math.round(s * pxPerSec - scrollX) + 0.5;
+      if (x < -30 || x > W + 10) continue;
       const label = majorSec < 1 ? `${s.toFixed(1)}s` : formatTime(s);
       ctx.fillText(label, x + 4, this.RULER_H - 13);
     }
@@ -322,8 +336,8 @@ export class Daw2DView {
       hitNotes.length = 0;
       visBodies.length = 0;
 
-      // Binary search jump straight to visible time window (max note dur <= 8.5s)
-      const startIdx = lowerBoundTime(notes, visStartT - 8.5);
+      // Binary search jump straight to first note whose end >= visStartT (zero expired-note scan!)
+      const startIdx = lowerBoundByMaxEnd(notes, visStartT);
 
       // Batch 1: main note bodies for this lane in a single path + fill
       ctx.globalAlpha = audible ? 0.85 : 0.16;

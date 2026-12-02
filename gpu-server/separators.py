@@ -33,7 +33,14 @@ logger = logging.getLogger("aerostage-gpu-server.separators")
 SEPARATOR_PREF = os.environ.get("AEROSTAGE_SEPARATOR", "auto").strip().lower()
 BS_ROFORMER_MODEL = os.environ.get("AEROSTAGE_BS_ROFORMER_MODEL", "BS-Roformer-SW.ckpt").strip()
 BS_ROFORMER_CONFIG = os.environ.get("AEROSTAGE_BS_ROFORMER_CONFIG", "").strip()
-MODEL_CACHE_DIR = os.environ.get("AEROSTAGE_MODEL_DIR", "").strip()
+MODEL_CACHE_DIR = (
+    os.environ.get("AEROSTAGE_MODEL_DIR", "").strip()
+    or os.environ.get("AUDIO_SEPARATOR_MODEL_DIR", "").strip()
+)
+ROFORMER_BATCH = max(1, int(os.environ.get("AEROSTAGE_ROFORMER_BATCH", "1")))
+ROFORMER_OVERLAP = max(1, int(os.environ.get("AEROSTAGE_ROFORMER_OVERLAP", "4")))
+DRUMSEP_BATCH = max(1, int(os.environ.get("AEROSTAGE_DRUMSEP_BATCH", "1")))
+DRUMSEP_OVERLAP = max(1, int(os.environ.get("AEROSTAGE_DRUMSEP_OVERLAP", "4")))
 
 # DrumSep (6-piece physical drum sub-stem splitter: kick/snare/hh/toms/ride/crash)
 # Enabled by default on RTX 4060 (gracefully falls back to SFM adaptive detector if unavailable)
@@ -174,8 +181,12 @@ def separate_with_bs_roformer_audio_separator(
         "output_dir": str(sep_out),
         "output_format": "WAV",
         "use_autocast": USE_FP16,
-        # batch_size=1 keeps RTX 4060 8GB VRAM safely under ~4.2 GB
-        "mdxc_params": {"segment_size": 256, "overlap": 4, "batch_size": 1},
+        # batch_size=1 keeps RTX 4060 8GB VRAM safely under ~4.2 GB; cloud 24GB GPUs override via env
+        "mdxc_params": {
+            "segment_size": 256,
+            "overlap": ROFORMER_OVERLAP,
+            "batch_size": ROFORMER_BATCH,
+        },
     }
     if MODEL_CACHE_DIR:
         sep_kwargs["model_file_dir"] = MODEL_CACHE_DIR
@@ -187,7 +198,7 @@ def separate_with_bs_roformer_audio_separator(
         try:
             sep.load_model(model_filename=BS_ROFORMER_MODEL)
             label = f"阶段 1/4 · BS-RoFormer-SW 6轨分离 ({'FP16' if use_amp else 'FP32'})"
-            on_progress(0.20, f"{label}：开始 4060 音频分块推理...")
+            on_progress(0.20, f"{label}：开始音频分块推理...")
             with _capture_tqdm_progress(0.20, 0.42, label, on_progress):
                 return sep.separate(str(wav_path))
         finally:
@@ -224,6 +235,12 @@ def separate_with_bs_roformer_audio_separator(
 
     shutil.rmtree(sep_out, ignore_errors=True)
     prec_tag = "FP16" if used_fp16 else "FP32"
+    logger.info(
+        "[Stage1 Separation] model=BS-RoFormer-SW (audio-separator) | weights=%s | precision=%s | tracks=%s | fallback_reason=none",
+        BS_ROFORMER_MODEL,
+        prec_tag,
+        sorted(stems.keys()),
+    )
     return align_stems_length(stems, target_len), "remote_gpu_bs_roformer", f"BS-RoFormer-SW ({prec_tag})"
 
 
@@ -240,16 +257,23 @@ def separate_with_bs_roformer_infer(
     sep_out = work_dir / "bs_infer_out"
     sep_out.mkdir(parents=True, exist_ok=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    used_fp16 = bool(USE_FP16 and device == "cuda")
 
-    on_progress(0.16, "阶段 1/4 · BS-RoFormer-SW 6轨分离：通过 bs-roformer-infer 加载权重...")
+    on_progress(
+        0.16,
+        f"阶段 1/4 · BS-RoFormer-SW 6轨分离：通过 bs-roformer-infer 加载权重 ({'FP16' if used_fp16 else 'FP32'})...",
+    )
     sep = BSRoformerSeparator(
         checkpoint=BS_ROFORMER_MODEL,
         config=BS_ROFORMER_CONFIG or None,
         device=device,
-        use_fp16=USE_FP16 and device == "cuda",
+        use_fp16=used_fp16,
     )
     try:
-        on_progress(0.26, "阶段 1/4 · BS-RoFormer-SW 6轨分离：CUDA FP16 推理中...")
+        on_progress(
+            0.26,
+            f"阶段 1/4 · BS-RoFormer-SW 6轨分离：{device.upper()} {'FP16' if used_fp16 else 'FP32'} 推理中...",
+        )
         raw_out = sep.separate(str(wav_path), output_dir=str(sep_out))
     finally:
         del sep
@@ -274,12 +298,22 @@ def separate_with_bs_roformer_infer(
             matched = _match_stem_key(fp.name)
             if matched and fp.is_file():
                 arr, sr = read_stereo_wav(fp)
+                if sr != 44100:
+                    arr = signal.resample_poly(arr, 44100, sr, axis=1).astype(np.float32)
                 stems[matched] = arr
 
     if len(stems) < 4:
         raise RuntimeError(f"bs-roformer-infer 输出分轨不完整: {list(stems.keys())}")
     shutil.rmtree(sep_out, ignore_errors=True)
     prec_tag = "FP16" if used_fp16 else "FP32"
+    logger.info(
+        "[Stage1 Separation] model=BS-RoFormer-SW (bs-roformer-infer) | weights=%s | config=%s | device=%s | precision=%s | tracks=%s",
+        BS_ROFORMER_MODEL,
+        BS_ROFORMER_CONFIG or "(default)",
+        device,
+        prec_tag,
+        sorted(stems.keys()),
+    )
     return align_stems_length(stems, target_len), "remote_gpu_bs_roformer", f"BS-RoFormer-SW ({prec_tag})"
 
 
@@ -381,47 +415,107 @@ def separate_with_fast_dsp_py(stereo: np.ndarray) -> Tuple[Dict[str, np.ndarray]
     return align_stems_length(stems, stereo.shape[1]), "remote_gpu_dsp_fallback", "Fast DSP Fallback"
 
 
+LAST_SEPARATION_REPORT: Dict[str, Any] = {}
+
+
+def get_last_separation_report() -> Dict[str, Any]:
+    return dict(LAST_SEPARATION_REPORT)
+
+
 def run_stage1_separation(
     wav_path: Path,
     stereo: np.ndarray,
     work_dir: Path,
     on_progress: Callable[[float, str], None],
+    report_out: Optional[Dict[str, Any]] = None,
 ) -> Tuple[Dict[str, np.ndarray], str, str]:
     """
     Stage 1 Orchestrator: BS-RoFormer-SW -> htdemucs_6s -> Fast DSP.
-    Guaranteed to call `release_gpu_memory()` before returning.
+    Guaranteed to call `release_gpu_memory()` before returning and records structured
+    diagnostics (loaded model, weights, output tracks, and every fallback reason).
     """
+    global LAST_SEPARATION_REPORT
     target_len = stereo.shape[1]
     want_roformer = SEPARATOR_PREF in ("auto", "bs_roformer_sw", "bs-roformer-sw", "roformer")
     want_demucs = SEPARATOR_PREF in ("auto", "htdemucs_6s", "demucs")
+    fallback_reasons: list[str] = []
+
+    def _record_and_return(
+        stems: Dict[str, np.ndarray],
+        mode_name: str,
+        sep_label: str,
+        backend: str,
+        weights: str,
+    ) -> Tuple[Dict[str, np.ndarray], str, str]:
+        global LAST_SEPARATION_REPORT
+        rep = {
+            "requested_pref": SEPARATOR_PREF,
+            "loaded_model": sep_label,
+            "backend": backend,
+            "weights": weights,
+            "output_tracks": sorted(stems.keys()),
+            "fallback_reasons": list(fallback_reasons),
+            "degraded": bool(fallback_reasons) or mode_name != "remote_gpu_bs_roformer",
+        }
+        LAST_SEPARATION_REPORT = rep
+        if report_out is not None:
+            report_out.clear()
+            report_out.update(rep)
+        logger.info(
+            "[Stage1 Summary] model=%s | backend=%s | weights=%s | tracks=%s | fallback=%s",
+            rep["loaded_model"],
+            rep["backend"],
+            rep["weights"],
+            rep["output_tracks"],
+            "; ".join(fallback_reasons) if fallback_reasons else "none",
+        )
+        return stems, mode_name, sep_label
 
     if want_roformer:
-        if _has_module("audio_separator"):
+        has_as = _has_module("audio_separator")
+        has_bsi = _has_module("bs_roformer_infer")
+        if has_as:
             try:
-                return separate_with_bs_roformer_audio_separator(
+                stems, mode, label = separate_with_bs_roformer_audio_separator(
                     wav_path, work_dir, target_len, on_progress
                 )
+                return _record_and_return(stems, mode, label, "audio-separator", BS_ROFORMER_MODEL)
             except Exception as exc:
-                logger.warning("BS-RoFormer-SW (audio-separator) 不可用，自动降级 htdemucs_6s: %s", exc)
-                release_gpu_memory()
-        if _has_module("bs_roformer_infer"):
-            try:
-                return separate_with_bs_roformer_infer(wav_path, work_dir, target_len, on_progress)
-            except Exception as exc:
-                logger.warning("BS-RoFormer-SW (bs-roformer-infer) 不可用，自动降级 htdemucs_6s: %s", exc)
+                reason = f"audio-separator({BS_ROFORMER_MODEL}) failed: {exc}"
+                fallback_reasons.append(reason)
+                logger.warning("BS-RoFormer-SW (audio-separator) 不可用，尝试备用入口/降级: %s", exc)
                 release_gpu_memory()
         else:
+            fallback_reasons.append("audio-separator module not installed")
+
+        if has_bsi:
+            try:
+                stems, mode, label = separate_with_bs_roformer_infer(
+                    wav_path, work_dir, target_len, on_progress
+                )
+                return _record_and_return(stems, mode, label, "bs-roformer-infer", BS_ROFORMER_MODEL)
+            except Exception as exc:
+                reason = f"bs-roformer-infer({BS_ROFORMER_MODEL}) failed: {exc}"
+                fallback_reasons.append(reason)
+                logger.warning("BS-RoFormer-SW (bs-roformer-infer) 不可用，自动降级 htdemucs_6s: %s", exc)
+                release_gpu_memory()
+        elif not has_as:
+            fallback_reasons.append("bs-roformer-infer module not installed")
             logger.info("未安装 audio-separator / bs-roformer-infer，自动降级到 htdemucs_6s。")
 
     if want_demucs:
         try:
-            return separate_with_htdemucs_6s_torch(stereo, on_progress)
+            stems, mode, label = separate_with_htdemucs_6s_torch(stereo, on_progress)
+            return _record_and_return(stems, mode, label, "demucs.pretrained", "htdemucs_6s")
         except Exception as exc:
+            reason = f"htdemucs_6s failed: {exc}"
+            fallback_reasons.append(reason)
             logger.warning("htdemucs_6s 不可用，自动降级到 Fast DSP: %s", exc)
             release_gpu_memory()
 
     on_progress(0.28, "阶段 1/4 · 未检测到深度学习分离权重，启用频谱分轨兜底...")
-    return separate_with_fast_dsp_py(stereo)
+    stems, mode, label = separate_with_fast_dsp_py(stereo)
+    return _record_and_return(stems, mode, label, "scipy_stft_hpss", "none")
 
 
 def separate_drum_sub_stems(
@@ -453,7 +547,11 @@ def separate_drum_sub_stems(
         "output_dir": str(drum_dir),
         "output_format": "WAV",
         "use_autocast": False,
-        "mdxc_params": {"segment_size": 256, "overlap": 4, "batch_size": 1},
+        "mdxc_params": {
+            "segment_size": 256,
+            "overlap": DRUMSEP_OVERLAP,
+            "batch_size": DRUMSEP_BATCH,
+        },
     }
     if MODEL_CACHE_DIR:
         sep_kwargs["model_file_dir"] = MODEL_CACHE_DIR

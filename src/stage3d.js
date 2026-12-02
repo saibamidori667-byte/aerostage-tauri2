@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { MIDI_MIN, MIDI_MAX, BLACK_NOTE_SET } from './instruments.js';
+import { MIDI_MIN, MIDI_MAX, BLACK_NOTE_SET, lowerBoundByMaxEnd } from './instruments.js';
 
 function lowerBoundNoteTime(arr, target) {
   let lo = 0;
@@ -216,7 +216,7 @@ export class Stage3D {
   }
 
   _buildPianoBars() {
-    this.MAX_PIANO_BARS = 260;
+    this.MAX_PIANO_BARS = 512;
     const barShaderMat = new THREE.ShaderMaterial({
       vertexShader: `
         varying vec2 vUv; varying vec3 vColor;
@@ -247,6 +247,7 @@ export class Stage3D {
       depthWrite: false
     });
     this.pianoBarsInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 0.16), barShaderMat, this.MAX_PIANO_BARS);
+    this.pianoBarsInst.count = 0;
     this.pianoBarsInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     this.pianoBarsInst.frustumCulled = false;
     this.dummyObj.scale.set(0, 0, 0);
@@ -720,7 +721,7 @@ export class Stage3D {
     let barCount = 0;
     let hitNow = false;
     if (audible && notesList.length > 0) {
-      const startIdx = lowerBoundNoteTime(notesList, t - 8.5);
+      const startIdx = lowerBoundByMaxEnd(notesList, t - 0.05);
       for (let i = startIdx; i < notesList.length; i++) {
         const n = notesList[i];
         if (n.time > t + 3.0) break;
@@ -760,11 +761,9 @@ export class Stage3D {
       }
     }
     if (state.viewMode === '3d') {
-      this.dummyObj.scale.set(0, 0, 0);
-      this.dummyObj.updateMatrix();
-      for (let i = barCount; i < rig.maxBars; i++) rig.barsInst.setMatrixAt(i, this.dummyObj.matrix);
+      rig.barsInst.count = barCount;
       rig.barsInst.instanceMatrix.needsUpdate = true;
-      if (rig.barsInst.instanceColor) rig.barsInst.instanceColor.needsUpdate = true;
+      if (rig.barsInst.instanceColor && barCount > 0) rig.barsInst.instanceColor.needsUpdate = true;
       for (let s = 0; s < rig.strings.length; s++) {
         const str = rig.strings[s];
         str.vib = Math.max(0, str.vib - dt * 3.8);
@@ -813,13 +812,14 @@ export class Stage3D {
       }
     }
 
-    // 1. Piano (O(log N) binary-search window)
+    // 1. Piano (O(log N) max-end binary-search window + per-frame particle cap for Rush E)
     let pBarCount = 0;
+    let frameParticleBudget = state.ecoMode ? 3 : 8;
     const lookAhead = 15.0 / speed;
     const keyHitY = 0.25;
     if (isTrackAudible('piano') && state.notes.piano.length > 0) {
       const pNotes = state.notes.piano;
-      const pStart = lowerBoundNoteTime(pNotes, t - 8.5);
+      const pStart = lowerBoundByMaxEnd(pNotes, t - 0.05);
       for (let i = pStart; i < pNotes.length; i++) {
         const n = pNotes[i];
         if (n.time > t + lookAhead) break;
@@ -828,9 +828,13 @@ export class Stage3D {
         if (state.playing && !n.played && t >= n.time) {
           n.played = true;
           onTriggerNote('piano', n);
-          const k = this.keyMap.get(n.midi);
-          if (k && state.viewMode === '3d') {
-            this.spawnParticles(k.x, k.isBlack ? 0.28 : 0.14, -0.82, this._getPianoBarColor(n.midi), 4, state.ecoMode);
+          if (state.viewMode === '3d' && frameParticleBudget > 0) {
+            const k = this.keyMap.get(n.midi);
+            if (k) {
+              const burst = Math.min(frameParticleBudget, state.ecoMode ? 1 : 2);
+              this.spawnParticles(k.x, k.isBlack ? 0.28 : 0.14, -0.82, this._getPianoBarColor(n.midi), burst, state.ecoMode);
+              frameParticleBudget -= burst;
+            }
           }
         }
         const k = this.keyMap.get(n.midi);
@@ -862,7 +866,7 @@ export class Stage3D {
     // 4. Vocals
     if (isTrackAudible('vocals') && state.notes.vocals.length > 0) {
       const vNotes = state.notes.vocals;
-      for (let i = lowerBoundNoteTime(vNotes, t - 8.5); i < vNotes.length; i++) {
+      for (let i = lowerBoundByMaxEnd(vNotes, t - 0.05); i < vNotes.length; i++) {
         const n = vNotes[i];
         if (n.time > t + 0.15) break;
         const endT = n.time + (n.duration || 0.25);
@@ -887,7 +891,7 @@ export class Stage3D {
     // 5. Strings
     if (isTrackAudible('strings') && state.notes.strings.length > 0) {
       const sNotes = state.notes.strings;
-      for (let i = lowerBoundNoteTime(sNotes, t - 8.5); i < sNotes.length; i++) {
+      for (let i = lowerBoundByMaxEnd(sNotes, t - 0.05); i < sNotes.length; i++) {
         const n = sNotes[i];
         if (n.time > t + 0.15) break;
         const endT = n.time + (n.duration || 0.3);
@@ -907,7 +911,7 @@ export class Stage3D {
     // 6. Brass
     if (isTrackAudible('brass') && state.notes.brass.length > 0) {
       const bNotes = state.notes.brass;
-      for (let i = lowerBoundNoteTime(bNotes, t - 8.5); i < bNotes.length; i++) {
+      for (let i = lowerBoundByMaxEnd(bNotes, t - 0.05); i < bNotes.length; i++) {
         const n = bNotes[i];
         if (n.time > t + 0.15) break;
         const endT = n.time + (n.duration || 0.25);
@@ -927,7 +931,7 @@ export class Stage3D {
     // 7. Woodwind / Flute
     if (isTrackAudible('woodwind') && state.notes.woodwind.length > 0) {
       const wNotes = state.notes.woodwind;
-      for (let i = lowerBoundNoteTime(wNotes, t - 8.5); i < wNotes.length; i++) {
+      for (let i = lowerBoundByMaxEnd(wNotes, t - 0.05); i < wNotes.length; i++) {
         const n = wNotes[i];
         if (n.time > t + 0.15) break;
         const endT = n.time + (n.duration || 0.25);
@@ -947,7 +951,7 @@ export class Stage3D {
     // 8. Synth Lead
     if (isTrackAudible('synth') && state.notes.synth.length > 0) {
       const syNotes = state.notes.synth;
-      for (let i = lowerBoundNoteTime(syNotes, t - 8.5); i < syNotes.length; i++) {
+      for (let i = lowerBoundByMaxEnd(syNotes, t - 0.05); i < syNotes.length; i++) {
         const n = syNotes[i];
         if (n.time > t + 0.15) break;
         const endT = n.time + (n.duration || 0.25);
@@ -983,11 +987,9 @@ export class Stage3D {
     if (state.viewMode !== '3d' || this.contextLost) return hitFlags;
 
     // --- 3D Visual Updates ---
-    this.dummyObj.scale.set(0, 0, 0);
-    this.dummyObj.updateMatrix();
-    for (let i = pBarCount; i < this.MAX_PIANO_BARS; i++) this.pianoBarsInst.setMatrixAt(i, this.dummyObj.matrix);
+    this.pianoBarsInst.count = pBarCount;
     this.pianoBarsInst.instanceMatrix.needsUpdate = true;
-    if (this.pianoBarsInst.instanceColor) this.pianoBarsInst.instanceColor.needsUpdate = true;
+    if (this.pianoBarsInst.instanceColor && pBarCount > 0) this.pianoBarsInst.instanceColor.needsUpdate = true;
 
     // Dirty-checked piano keys: skip material/transform writes for idle keys!
     const keyLerp = Math.min(1, dt * 24);
@@ -1077,10 +1079,12 @@ export class Stage3D {
     this.rimEmerald.intensity = 3.6 + (hitFlags.strings || hitFlags.woodwind ? 2.6 : 0);
     this.rimViolet.intensity = 3.0 + this.vocalEnergy * 4.2;
 
-    // Particles update
+    // Particles update (skip GPU upload when 0 active particles)
+    let anyParticles = false;
     for (let i = 0; i < this.MAX_PARTICLES; i++) {
       const p = this.particles[i];
       if (!p.active) continue;
+      anyParticles = true;
       p.life += dt;
       if (p.life >= p.maxLife) {
         p.active = false;
@@ -1101,8 +1105,10 @@ export class Stage3D {
       this.particlesInst.setMatrixAt(i, this.dummyObj.matrix);
       this.particlesInst.setColorAt(i, p.color);
     }
-    this.particlesInst.instanceMatrix.needsUpdate = true;
-    if (this.particlesInst.instanceColor) this.particlesInst.instanceColor.needsUpdate = true;
+    if (anyParticles) {
+      this.particlesInst.instanceMatrix.needsUpdate = true;
+      if (this.particlesInst.instanceColor) this.particlesInst.instanceColor.needsUpdate = true;
+    }
 
     this.applyCamera(dt);
     this.renderer.render(this.scene, this.camera);

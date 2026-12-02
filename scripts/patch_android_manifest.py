@@ -215,6 +215,653 @@ class AeroStageKeepAliveService : Service() {
 }
 """
 
+NATIVE_AUDIO_JNI_KT = """package __PACKAGE__
+
+/**
+ * Direct JNI bridge into `libaerostage_lib.so` (`src-tauri/src/native_audio.rs`).
+ * Called directly by `AeroStageMediaPlaybackService` (`AudioTrack` + `MediaSession`)
+ * so lock-screen playback, Play/Pause/Seek, SF2 scheduling, and chunked stem mixing
+ * NEVER depend on Android WebView or JS callbacks!
+ */
+object AeroStageNativeAudio {
+    @Volatile
+    var loaded: Boolean = false
+        private set
+
+    init {
+        try {
+            System.loadLibrary("aerostage_lib")
+            loaded = true
+        } catch (_: Throwable) {
+            loaded = false
+        }
+    }
+
+    @JvmStatic external fun nativeRenderStereoPcm(outStereoInterleaved: FloatArray, frames: Int): Int
+    @JvmStatic external fun nativePlay()
+    @JvmStatic external fun nativePause()
+    @JvmStatic external fun nativeTogglePlay(): Boolean
+    @JvmStatic external fun nativeSeekSec(sec: Double)
+    @JvmStatic external fun nativeIsPlaying(): Boolean
+    @JvmStatic external fun nativeGetPositionMs(): Long
+    @JvmStatic external fun nativeGetDurationMs(): Long
+    @JvmStatic external fun nativeGetRate(): Float
+    @JvmStatic external fun nativeReportDeviceDiagnostics(
+        deviceUnderruns: Long,
+        shortWrites: Long,
+        zeroWrites: Long,
+        writeErrors: Long,
+        lastWriteErrorCode: Int,
+        threadExceptions: Long,
+        lastThreadError: String?
+    )
+}
+"""
+
+MEDIA_PLAYBACK_SERVICE_KT = """package __PACKAGE__
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.ServiceInfo
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.MediaMetadata
+import android.media.session.MediaSession
+import android.media.session.PlaybackState
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.os.Process
+
+/**
+ * Independent Android Foreground Media Playback Service (`foregroundServiceType="mediaPlayback"`).
+ *
+ * - Owns its own high-priority `AudioTrack` loop pulling 44.1kHz stereo f32 blocks directly from
+ *   Rust `libaerostage_lib.so` via `AeroStageNativeAudio.nativeRenderStereoPcm`.
+ * - Owns `MediaSession`, `AudioFocus`, notification controls, and `PARTIAL_WAKE_LOCK`.
+ * - Lock-screen Play / Pause / Seek execute directly against Rust JNI (`nativePlay`/`nativePause`/`nativeSeekSec`)
+ *   with ZERO dependency on WebView or JS callbacks (`window.__AEROSTAGE_MEDIA_ACTION__`)!
+ */
+class AeroStageMediaPlaybackService : Service() {
+
+    companion object {
+        const val CHANNEL_ID = "aerostage_native_media_playback"
+        const val NOTIFICATION_ID = 40603
+        const val ACTION_START_OR_UPDATE = "com.aerostage.piano3d.native_media.START_OR_UPDATE"
+        const val ACTION_STOP = "com.aerostage.piano3d.native_media.STOP"
+        const val ACTION_TOGGLE = "com.aerostage.piano3d.native_media.TOGGLE"
+        const val ACTION_REWIND_10 = "com.aerostage.piano3d.native_media.REW10"
+        const val ACTION_FORWARD_10 = "com.aerostage.piano3d.native_media.FWD10"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_SUBTITLE = "subtitle"
+
+        private const val SAMPLE_RATE = 44100
+        private const val BLOCK_FRAMES = 512
+
+        @Volatile
+        var isServiceRunning: Boolean = false
+    }
+
+    private var mediaSession: MediaSession? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var audioThread: Thread? = null
+    @Volatile private var audioLoopRunning = false
+    private var audioTrack: AudioTrack? = null
+    private var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private var receiverRegistered = false
+    @Volatile private var currentTitle = "AeroStage 3D"
+    @Volatile private var currentSubtitle = "原生音频引擎"
+
+    @Volatile private var deviceUnderrunBase = 0L
+    @Volatile private var lastTrackUnderrun = 0L
+    @Volatile private var deviceShortWriteCount = 0L
+    @Volatile private var deviceZeroWriteCount = 0L
+    @Volatile private var deviceWriteErrorCount = 0L
+    @Volatile private var deviceLastWriteErrorCode = 0
+    @Volatile private var audioThreadExceptionCount = 0L
+    @Volatile private var audioThreadLastError = ""
+
+    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                if (AeroStageNativeAudio.loaded) {
+                    AeroStageNativeAudio.nativePause()
+                    refreshMediaSessionAndNotification()
+                }
+            }
+        }
+    }
+
+    private val controlReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (!AeroStageNativeAudio.loaded) return
+            when (intent?.action) {
+                ACTION_TOGGLE -> {
+                    val nowPlaying = AeroStageNativeAudio.nativeTogglePlay()
+                    if (nowPlaying) requestAudioFocus()
+                    refreshMediaSessionAndNotification()
+                }
+                ACTION_REWIND_10 -> {
+                    val curSec = AeroStageNativeAudio.nativeGetPositionMs() / 1000.0
+                    AeroStageNativeAudio.nativeSeekSec((curSec - 10.0).coerceAtLeast(0.0))
+                    refreshMediaSessionAndNotification()
+                }
+                ACTION_FORWARD_10 -> {
+                    val curSec = AeroStageNativeAudio.nativeGetPositionMs() / 1000.0
+                    val durSec = AeroStageNativeAudio.nativeGetDurationMs() / 1000.0
+                    AeroStageNativeAudio.nativeSeekSec((curSec + 10.0).coerceAtMost(durSec.coerceAtLeast(0.0)))
+                    refreshMediaSessionAndNotification()
+                }
+            }
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        ensureChannel()
+        ensureMediaSession()
+        ensureControlReceiver()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val action = intent?.action ?: ACTION_START_OR_UPDATE
+        if (action == ACTION_STOP) {
+            stopAudioLoop()
+            releaseAudioFocus()
+            releaseWakeLock()
+            isServiceRunning = false
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                } else {
+                    @Suppress("DEPRECATION")
+                    stopForeground(true)
+                }
+            } catch (_: Throwable) {}
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        intent?.getStringExtra(EXTRA_TITLE)?.takeIf { it.isNotBlank() }?.let { currentTitle = it }
+        intent?.getStringExtra(EXTRA_SUBTITLE)?.takeIf { it.isNotBlank() }?.let { currentSubtitle = it }
+
+        acquireWakeLock()
+        requestAudioFocus()
+        startAudioLoopIfNeeded()
+
+        val notif = buildMediaNotification()
+        try {
+            if (!isServiceRunning) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notif,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    )
+                } else {
+                    startForeground(NOTIFICATION_ID, notif)
+                }
+                isServiceRunning = true
+            } else {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(NOTIFICATION_ID, notif)
+            }
+        } catch (_: Throwable) {}
+        refreshMediaSessionAndNotification()
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        stopAudioLoop()
+        releaseAudioFocus()
+        releaseWakeLock()
+        isServiceRunning = false
+        try {
+            if (receiverRegistered) {
+                unregisterReceiver(controlReceiver)
+                receiverRegistered = false
+            }
+        } catch (_: Throwable) {}
+        try {
+            mediaSession?.isActive = false
+            mediaSession?.release()
+            mediaSession = null
+        } catch (_: Throwable) {}
+        super.onDestroy()
+    }
+
+    private fun reportDeviceDiag(track: AudioTrack?) {
+        if (!AeroStageNativeAudio.loaded) return
+        val devUnderruns = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            if (track != null) {
+                try {
+                    val u = track.underrunCount.toLong().coerceAtLeast(0L)
+                    if (u >= lastTrackUnderrun) {
+                        lastTrackUnderrun = u
+                    }
+                } catch (_: Throwable) {}
+            }
+            deviceUnderrunBase + lastTrackUnderrun
+        } else {
+            -1L
+        }
+        try {
+            AeroStageNativeAudio.nativeReportDeviceDiagnostics(
+                devUnderruns,
+                deviceShortWriteCount,
+                deviceZeroWriteCount,
+                deviceWriteErrorCount,
+                deviceLastWriteErrorCode,
+                audioThreadExceptionCount,
+                audioThreadLastError.ifEmpty { null }
+            )
+        } catch (_: Throwable) {}
+    }
+
+    private fun startAudioLoopIfNeeded() {
+        if (audioLoopRunning || !AeroStageNativeAudio.loaded) return
+        audioLoopRunning = true
+        audioThread = Thread({
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            } catch (_: Throwable) {}
+
+            val minBuf = AudioTrack.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_OUT_STEREO,
+                AudioFormat.ENCODING_PCM_FLOAT
+            ).coerceAtLeast(BLOCK_FRAMES * 2 * 4 * 4)
+            val bufBytes = (minBuf * 2).coerceAtLeast(BLOCK_FRAMES * 2 * 4 * 6)
+
+            val trackBuilder = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+                        .setSampleRate(SAMPLE_RATE)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build()
+                )
+                .setBufferSizeInBytes(bufBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                trackBuilder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            }
+
+            val track = try {
+                trackBuilder.build()
+            } catch (t: Throwable) {
+                audioThreadExceptionCount += 1L
+                audioThreadLastError = "${t.javaClass.simpleName}: ${t.message ?: "AudioTrack.build failed"}"
+                reportDeviceDiag(null)
+                audioLoopRunning = false
+                return@Thread
+            }
+            audioTrack = track
+            val pcm = FloatArray(BLOCK_FRAMES * 2)
+            var lastSyncMs = 0L
+            var lastDiagMs = 0L
+            var lastKnownPlaying = false
+            var trackPlaying = false
+
+            try {
+                while (audioLoopRunning) {
+                    val isPlaying = AeroStageNativeAudio.nativeIsPlaying()
+                    if (isPlaying) {
+                        if (!trackPlaying) {
+                            track.play()
+                            trackPlaying = true
+                        }
+                        val rendered = AeroStageNativeAudio.nativeRenderStereoPcm(pcm, BLOCK_FRAMES)
+                        if (rendered > 0) {
+                            val totalFloats = rendered * 2
+                            var offset = 0
+                            var zeroRetries = 0
+                            while (offset < totalFloats && audioLoopRunning && AeroStageNativeAudio.nativeIsPlaying()) {
+                                val written = track.write(
+                                    pcm,
+                                    offset,
+                                    totalFloats - offset,
+                                    AudioTrack.WRITE_BLOCKING
+                                )
+                                if (written > 0) {
+                                    offset += written
+                                    zeroRetries = 0
+                                    if (offset < totalFloats && audioLoopRunning && AeroStageNativeAudio.nativeIsPlaying()) {
+                                        deviceShortWriteCount += 1L
+                                    }
+                                } else if (written == 0) {
+                                    if (!audioLoopRunning || !AeroStageNativeAudio.nativeIsPlaying()) {
+                                        break
+                                    }
+                                    deviceZeroWriteCount += 1L
+                                    zeroRetries += 1
+                                    if (zeroRetries >= 20) {
+                                        reportDeviceDiag(track)
+                                        break
+                                    }
+                                    Thread.sleep(5)
+                                } else {
+                                    if (!audioLoopRunning) {
+                                        break
+                                    }
+                                    deviceWriteErrorCount += 1L
+                                    deviceLastWriteErrorCode = written
+                                    if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                                        audioThreadExceptionCount += 1L
+                                        audioThreadLastError = "AudioTrack ERROR_DEAD_OBJECT ($written)"
+                                    }
+                                    reportDeviceDiag(track)
+                                    if (written == AudioTrack.ERROR_DEAD_OBJECT) {
+                                        audioLoopRunning = false
+                                    } else {
+                                        Thread.sleep(25)
+                                    }
+                                    break
+                                }
+                            }
+                        } else {
+                            // Avoid busy-spin if nativeRenderStereoPcm returns 0
+                            Thread.sleep(5)
+                        }
+                    } else {
+                        if (trackPlaying) {
+                            try { track.pause() } catch (_: Throwable) {}
+                            try { track.flush() } catch (_: Throwable) {}
+                            trackPlaying = false
+                        }
+                        // Sleep cleanly when paused so CPU/battery usage drops to ~0% while lock-screen session stays live
+                        Thread.sleep(25)
+                    }
+                    val nowMs = System.currentTimeMillis()
+                    val diagInterval = if (isPlaying) 250L else 500L
+                    if (isPlaying != lastKnownPlaying || nowMs - lastDiagMs >= diagInterval) {
+                        lastDiagMs = nowMs
+                        reportDeviceDiag(track)
+                    }
+                    if (isPlaying != lastKnownPlaying || (isPlaying && nowMs - lastSyncMs >= 1000L)) {
+                        lastKnownPlaying = isPlaying
+                        lastSyncMs = nowMs
+                        refreshMediaSessionAndNotification()
+                    }
+                }
+            } catch (ie: InterruptedException) {
+                if (audioLoopRunning) {
+                    audioThreadExceptionCount += 1L
+                    audioThreadLastError = "InterruptedException: ${ie.message ?: ""}"
+                    reportDeviceDiag(track)
+                }
+            } catch (t: Throwable) {
+                audioThreadExceptionCount += 1L
+                audioThreadLastError = "${t.javaClass.simpleName}: ${t.message ?: ""}"
+                reportDeviceDiag(track)
+            } finally {
+                reportDeviceDiag(track)
+                deviceUnderrunBase += lastTrackUnderrun
+                lastTrackUnderrun = 0L
+                try { track.pause() } catch (_: Throwable) {}
+                try { track.flush() } catch (_: Throwable) {}
+                try { track.release() } catch (_: Throwable) {}
+                audioTrack = null
+                audioLoopRunning = false
+                reportDeviceDiag(null)
+            }
+        }, "AeroStage-NativeAudioTrack").apply { start() }
+    }
+
+    private fun stopAudioLoop() {
+        audioLoopRunning = false
+        try { audioThread?.interrupt() } catch (_: Throwable) {}
+        try { audioThread?.join(500) } catch (_: Throwable) {}
+        audioThread = null
+    }
+
+    private fun requestAudioFocus() {
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                            .build()
+                    )
+                    .setOnAudioFocusChangeListener(audioFocusListener)
+                    .build()
+                focusRequest = req
+                am.requestAudioFocus(req)
+            } else {
+                @Suppress("DEPRECATION")
+                am.requestAudioFocus(audioFocusListener, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun releaseAudioFocus() {
+        val am = audioManager ?: return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest?.let { am.abandonAudioFocusRequest(it) }
+            } else {
+                @Suppress("DEPRECATION")
+                am.abandonAudioFocus(audioFocusListener)
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun acquireWakeLock() {
+        try {
+            val wl = wakeLock
+            if (wl != null && wl.isHeld) return
+            val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+            val lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AeroStage3D:NativeMediaWakeLock")
+            lock.setReferenceCounted(false)
+            // 4-hour safety cap; released cleanly on stop/destroy
+            lock.acquire(4L * 60L * 60L * 1000L)
+            wakeLock = lock
+        } catch (_: Throwable) {}
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Throwable) {
+        } finally {
+            wakeLock = null
+        }
+    }
+
+    private fun ensureChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                val ch = NotificationChannel(
+                    CHANNEL_ID,
+                    "AeroStage 3D 独立原生音频播放服务",
+                    NotificationManager.IMPORTANCE_LOW
+                )
+                ch.description = "锁屏及后台持续播放多轨音频与 SF2 采样，不依赖页面脚本"
+                ch.setShowBadge(false)
+                nm.createNotificationChannel(ch)
+            }
+        }
+    }
+
+    private fun ensureMediaSession() {
+        if (mediaSession != null) return
+        val session = MediaSession(this, "AeroStageNativeMediaSession")
+        session.setCallback(object : MediaSession.Callback() {
+            // Lock-screen & Bluetooth headset callbacks operate DIRECTLY on Rust native audio via JNI!
+            override fun onPlay() {
+                if (AeroStageNativeAudio.loaded) {
+                    requestAudioFocus()
+                    AeroStageNativeAudio.nativePlay()
+                    startAudioLoopIfNeeded()
+                    refreshMediaSessionAndNotification()
+                }
+            }
+
+            override fun onPause() {
+                if (AeroStageNativeAudio.loaded) {
+                    AeroStageNativeAudio.nativePause()
+                    refreshMediaSessionAndNotification()
+                }
+            }
+
+            override fun onSeekTo(pos: Long) {
+                if (AeroStageNativeAudio.loaded) {
+                    AeroStageNativeAudio.nativeSeekSec(pos.coerceAtLeast(0L) / 1000.0)
+                    refreshMediaSessionAndNotification()
+                }
+            }
+
+            override fun onStop() {
+                if (AeroStageNativeAudio.loaded) {
+                    AeroStageNativeAudio.nativePause()
+                    refreshMediaSessionAndNotification()
+                }
+            }
+        })
+        session.isActive = true
+        mediaSession = session
+    }
+
+    private fun ensureControlReceiver() {
+        if (receiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(ACTION_TOGGLE)
+            addAction(ACTION_REWIND_10)
+            addAction(ACTION_FORWARD_10)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(controlReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(controlReceiver, filter)
+        }
+        receiverRegistered = true
+    }
+
+    private fun refreshMediaSessionAndNotification() {
+        val session = mediaSession ?: return
+        val isPlaying = if (AeroStageNativeAudio.loaded) AeroStageNativeAudio.nativeIsPlaying() else false
+        val posMs = if (AeroStageNativeAudio.loaded) AeroStageNativeAudio.nativeGetPositionMs() else 0L
+        val durMs = if (AeroStageNativeAudio.loaded) AeroStageNativeAudio.nativeGetDurationMs() else 0L
+        val rate = if (AeroStageNativeAudio.loaded && isPlaying) AeroStageNativeAudio.nativeGetRate() else 0f
+
+        try {
+            val meta = MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, currentSubtitle)
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, durMs.coerceAtLeast(0L))
+                .build()
+            session.setMetadata(meta)
+
+            val actions = PlaybackState.ACTION_PLAY or
+                PlaybackState.ACTION_PAUSE or
+                PlaybackState.ACTION_PLAY_PAUSE or
+                PlaybackState.ACTION_SEEK_TO or
+                PlaybackState.ACTION_STOP
+            val state = PlaybackState.Builder()
+                .setActions(actions)
+                .setState(
+                    if (isPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED,
+                    posMs.coerceAtLeast(0L),
+                    rate
+                )
+                .build()
+            session.setPlaybackState(state)
+            session.isActive = true
+
+            if (isServiceRunning) {
+                val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                nm.notify(NOTIFICATION_ID, buildMediaNotification())
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun buildMediaNotification(): Notification {
+        val isPlaying = if (AeroStageNativeAudio.loaded) AeroStageNativeAudio.nativeIsPlaying() else false
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0
+
+        val rewPi = PendingIntent.getBroadcast(
+            this, 301, Intent(ACTION_REWIND_10).setPackage(packageName), piFlags
+        )
+        val togglePi = PendingIntent.getBroadcast(
+            this, 302, Intent(ACTION_TOGGLE).setPackage(packageName), piFlags
+        )
+        val fwdPi = PendingIntent.getBroadcast(
+            this, 303, Intent(ACTION_FORWARD_10).setPackage(packageName), piFlags
+        )
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPi = if (launchIntent != null) {
+            PendingIntent.getActivity(this, 300, launchIntent, piFlags)
+        } else null
+
+        val iconRes = applicationInfo.icon.takeIf { it != 0 } ?: android.R.drawable.ic_media_play
+        val toggleIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+        val toggleLabel = if (isPlaying) "暂停" else "播放"
+
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        @Suppress("DEPRECATION")
+        val rewAct = Notification.Action.Builder(android.R.drawable.ic_media_rew, "-10s", rewPi).build()
+        @Suppress("DEPRECATION")
+        val toggleAct = Notification.Action.Builder(toggleIcon, toggleLabel, togglePi).build()
+        @Suppress("DEPRECATION")
+        val fwdAct = Notification.Action.Builder(android.R.drawable.ic_media_ff, "+10s", fwdPi).build()
+
+        builder
+            .setSmallIcon(iconRes)
+            .setContentTitle(currentTitle)
+            .setContentText(currentSubtitle)
+            .setOngoing(isPlaying)
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .addAction(rewAct)
+            .addAction(toggleAct)
+            .addAction(fwdAct)
+        mediaSession?.let { sess ->
+            builder.setStyle(
+                Notification.MediaStyle()
+                    .setMediaSession(sess.sessionToken)
+                    .setShowActionsInCompactView(0, 1, 2)
+            )
+        }
+        if (contentPi != null) builder.setContentIntent(contentPi)
+        return builder.build()
+    }
+}
+"""
+
 NATIVE_BRIDGE_KT = """package __PACKAGE__
 
 import android.Manifest
@@ -393,7 +1040,42 @@ class AeroStageNativeBridge(
     }
 
     @JavascriptInterface
+    fun startNativePlaybackService(title: String, subtitle: String) {
+        requestNotificationPermissionIfNeeded()
+        try {
+            val intent = Intent(activity, AeroStageMediaPlaybackService::class.java).apply {
+                action = AeroStageMediaPlaybackService.ACTION_START_OR_UPDATE
+                putExtra(AeroStageMediaPlaybackService.EXTRA_TITLE, title)
+                putExtra(AeroStageMediaPlaybackService.EXTRA_SUBTITLE, subtitle)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                activity.startForegroundService(intent)
+            } else {
+                activity.startService(intent)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    @JavascriptInterface
+    fun stopNativePlaybackService() {
+        if (!AeroStageMediaPlaybackService.isServiceRunning) return
+        try {
+            val intent = Intent(activity, AeroStageMediaPlaybackService::class.java).apply {
+                action = AeroStageMediaPlaybackService.ACTION_STOP
+            }
+            activity.startService(intent)
+        } catch (_: Throwable) {
+        }
+    }
+
+    @JavascriptInterface
     fun updateMediaNotification(title: String, subtitle: String, isPlaying: Boolean) {
+        if (AeroStageMediaPlaybackService.isServiceRunning) {
+            // Native media playback service owns the lock-screen MediaSession independently of JS!
+            startNativePlaybackService(title, subtitle)
+            return
+        }
         lastTitle = title.ifBlank { "AeroStage 3D" }
         lastSubtitle = subtitle.ifBlank { "9乐器可视化演奏台" }
         lastPlaying = isPlaying
@@ -707,7 +1389,7 @@ def patch_android_main_dir(android_main_dir: str) -> None:
             count=1,
         )
 
-    # 5. 注册 AeroStageKeepAliveService（dataSync 前台服务）
+    # 5. 注册 AeroStageKeepAliveService（dataSync）与独立原生播放服务 AeroStageMediaPlaybackService（mediaPlayback）
     if "AeroStageKeepAliveService" not in xml:
         service_decl = (
             '        <service\n'
@@ -717,25 +1399,42 @@ def patch_android_main_dir(android_main_dir: str) -> None:
             '    </application>'
         )
         xml = xml.replace("</application>", service_decl, 1)
+    if "AeroStageMediaPlaybackService" not in xml:
+        media_service_decl = (
+            '        <service\n'
+            '            android:name=".AeroStageMediaPlaybackService"\n'
+            '            android:exported="false"\n'
+            '            android:foregroundServiceType="mediaPlayback" />\n'
+            '    </application>'
+        )
+        xml = xml.replace("</application>", media_service_decl, 1)
 
     with open(manifest_path, "w", encoding="utf-8") as f:
         f.write(xml)
-    print(f"[OK] 已更新 {manifest_path}（横竖屏 + 局域网 HTTP + 前台保活服务权限）")
+    print(f"[OK] 已更新 {manifest_path}（横竖屏 + 局域网 HTTP + 前台保活与独立原生媒体播放服务）")
 
-    # 6. 写入零外部依赖 Kotlin 原生保活服务、MediaSession 播控与屏幕旋转桥接
+    # 6. 写入零外部依赖 Kotlin 原生保活服务、独立原生 AudioTrack/MediaSession 播放服务与 JNI 桥接
     pkg_dir, main_activity_path, pkg_name = _find_main_activity_and_package(android_main_dir)
     service_kt_path = os.path.join(pkg_dir, "AeroStageKeepAliveService.kt")
+    native_jni_kt_path = os.path.join(pkg_dir, "AeroStageNativeAudio.kt")
+    media_svc_kt_path = os.path.join(pkg_dir, "AeroStageMediaPlaybackService.kt")
     bridge_kt_path = os.path.join(pkg_dir, "AeroStageNativeBridge.kt")
 
     with open(service_kt_path, "w", encoding="utf-8") as f:
         f.write(KEEP_ALIVE_SERVICE_KT.replace("__PACKAGE__", pkg_name))
+    with open(native_jni_kt_path, "w", encoding="utf-8") as f:
+        f.write(NATIVE_AUDIO_JNI_KT.replace("__PACKAGE__", pkg_name))
+    with open(media_svc_kt_path, "w", encoding="utf-8") as f:
+        f.write(MEDIA_PLAYBACK_SERVICE_KT.replace("__PACKAGE__", pkg_name))
     with open(bridge_kt_path, "w", encoding="utf-8") as f:
         f.write(NATIVE_BRIDGE_KT.replace("__PACKAGE__", pkg_name))
     with open(main_activity_path, "w", encoding="utf-8") as f:
         f.write(MAIN_ACTIVITY_KT_TEMPLATE.replace("__PACKAGE__", pkg_name))
 
-    print(f"[OK] 已生成原生 Android 桥接与保活服务 ({pkg_name}):")
+    print(f"[OK] 已生成原生 Android 桥接、独立媒体播放服务与 JNI 引擎 ({pkg_name}):")
     print(f"     - {service_kt_path}")
+    print(f"     - {native_jni_kt_path}")
+    print(f"     - {media_svc_kt_path}")
     print(f"     - {bridge_kt_path}")
     print(f"     - {main_activity_path}")
 
