@@ -33,7 +33,14 @@ logger = logging.getLogger("aerostage-gpu-server.separators")
 SEPARATOR_PREF = os.environ.get("AEROSTAGE_SEPARATOR", "auto").strip().lower()
 BS_ROFORMER_MODEL = os.environ.get("AEROSTAGE_BS_ROFORMER_MODEL", "BS-Roformer-SW.ckpt").strip()
 BS_ROFORMER_CONFIG = os.environ.get("AEROSTAGE_BS_ROFORMER_CONFIG", "").strip()
-MODEL_CACHE_DIR = os.environ.get("AEROSTAGE_MODEL_DIR", "").strip()
+MODEL_CACHE_DIR = (
+    os.environ.get("AEROSTAGE_MODEL_DIR", "").strip()
+    or os.environ.get("AUDIO_SEPARATOR_MODEL_DIR", "").strip()
+)
+ROFORMER_BATCH = max(1, int(os.environ.get("AEROSTAGE_ROFORMER_BATCH", "1")))
+ROFORMER_OVERLAP = max(1, int(os.environ.get("AEROSTAGE_ROFORMER_OVERLAP", "4")))
+DRUMSEP_BATCH = max(1, int(os.environ.get("AEROSTAGE_DRUMSEP_BATCH", "1")))
+DRUMSEP_OVERLAP = max(1, int(os.environ.get("AEROSTAGE_DRUMSEP_OVERLAP", "4")))
 
 # DrumSep (6-piece physical drum sub-stem splitter: kick/snare/hh/toms/ride/crash)
 # Enabled by default on RTX 4060 (gracefully falls back to SFM adaptive detector if unavailable)
@@ -174,8 +181,12 @@ def separate_with_bs_roformer_audio_separator(
         "output_dir": str(sep_out),
         "output_format": "WAV",
         "use_autocast": USE_FP16,
-        # batch_size=1 keeps RTX 4060 8GB VRAM safely under ~4.2 GB
-        "mdxc_params": {"segment_size": 256, "overlap": 4, "batch_size": 1},
+        # batch_size=1 keeps RTX 4060 8GB VRAM safely under ~4.2 GB; cloud 24GB GPUs override via env
+        "mdxc_params": {
+            "segment_size": 256,
+            "overlap": ROFORMER_OVERLAP,
+            "batch_size": ROFORMER_BATCH,
+        },
     }
     if MODEL_CACHE_DIR:
         sep_kwargs["model_file_dir"] = MODEL_CACHE_DIR
@@ -187,7 +198,7 @@ def separate_with_bs_roformer_audio_separator(
         try:
             sep.load_model(model_filename=BS_ROFORMER_MODEL)
             label = f"阶段 1/4 · BS-RoFormer-SW 6轨分离 ({'FP16' if use_amp else 'FP32'})"
-            on_progress(0.20, f"{label}：开始 4060 音频分块推理...")
+            on_progress(0.20, f"{label}：开始音频分块推理...")
             with _capture_tqdm_progress(0.20, 0.42, label, on_progress):
                 return sep.separate(str(wav_path))
         finally:
@@ -536,7 +547,11 @@ def separate_drum_sub_stems(
         "output_dir": str(drum_dir),
         "output_format": "WAV",
         "use_autocast": False,
-        "mdxc_params": {"segment_size": 256, "overlap": 4, "batch_size": 1},
+        "mdxc_params": {
+            "segment_size": 256,
+            "overlap": DRUMSEP_OVERLAP,
+            "batch_size": DRUMSEP_BATCH,
+        },
     }
     if MODEL_CACHE_DIR:
         sep_kwargs["model_file_dir"] = MODEL_CACHE_DIR

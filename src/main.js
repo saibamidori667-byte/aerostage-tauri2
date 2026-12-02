@@ -75,12 +75,17 @@ const state = {
   thermalMode: savedEngineCfg.thermalMode || 'balanced',
   remoteUrl: savedEngineCfg.remoteUrl || 'http://192.168.1.100:8765',
   remoteToken: savedEngineCfg.remoteToken || '',
+  remoteGpuName: savedEngineCfg.remoteGpuName || '',
   remoteStemFormat: savedEngineCfg.remoteStemFormat === 'ogg' ? 'ogg' : 'mp3',
   remoteTranscriptionMode: ['stems_default', 'dettato_mix', 'yourmt3_mix', 'muscriptor_mix'].includes(savedEngineCfg.remoteTranscriptionMode)
     ? savedEngineCfg.remoteTranscriptionMode
     : 'stems_default',
   localGpuProxy: savedEngineCfg.localGpuProxy || '',
   localGpuAutoStop: savedEngineCfg.localGpuAutoStop !== false,
+  taskQueue: [],
+  activeQueueTaskId: null,
+  queueOverlayHidden: false,
+  activeRemoteFetch: null,
   guitarTone: GUITAR_TONE_PRESETS[savedEngineCfg.guitarTone] ? savedEngineCfg.guitarTone : 'crunch',
   bassTone: BASS_TONE_PRESETS[savedEngineCfg.bassTone] ? savedEngineCfg.bassTone : 'finger',
   masterVolume: Number.isFinite(Number(savedEngineCfg.masterVolume))
@@ -138,6 +143,7 @@ function saveEngineConfig() {
       thermalMode: state.thermalMode,
       remoteUrl: state.remoteUrl,
       remoteToken: state.remoteToken,
+      remoteGpuName: state.remoteGpuName,
       remoteStemFormat: state.remoteStemFormat,
       remoteTranscriptionMode: state.remoteTranscriptionMode,
       localGpuProxy: state.localGpuProxy,
@@ -217,11 +223,38 @@ function detectDrmEncryptedNameOrBytes(fileName, headU8 = null) {
   return null;
 }
 
+function formatShortGpuName(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  const rtx = s.match(/RTX\s*\d{4}(?:\s*Ti|\s*SUPER)?/i);
+  if (rtx) return rtx[0].toUpperCase().replace(/\s+/g, ' ');
+  if (/A100/i.test(s)) return 'A100';
+  if (/A10G/i.test(s)) return 'A10G';
+  if (/A10\b/i.test(s)) return 'A10';
+  if (/\bL40S?\b/i.test(s)) return s.match(/\bL40S?\b/i)[0].toUpperCase();
+  if (/\bL4\b/i.test(s)) return 'L4';
+  if (/\bT4\b/i.test(s)) return 'T4';
+  if (/Modal Serverless/i.test(s)) return '云端 GPU';
+  return s.replace(/NVIDIA\s*GeForce\s*/i, '').replace(/NVIDIA\s*/i, '').replace(/\(.*?\)/g, '').trim().slice(0, 18);
+}
+
+function getRemoteGpuDisplayName() {
+  return formatShortGpuName(state.remoteGpuName) || '远程 GPU';
+}
+
+function getRemoteGpuShortLabel() {
+  const short = formatShortGpuName(state.remoteGpuName);
+  if (!short || short === '云端 GPU') return '远程 GPU';
+  return /GPU/i.test(short) ? short : `${short} GPU`;
+}
+
 function makeShortModeBadge(fullText) {
   const s = String(fullText || '');
-  if (s.includes('RoFormer')) return '4060 · RoFormer';
-  if (s.includes('4060') && /demucs/i.test(s)) return '4060 · Demucs';
-  if (s.includes('4060')) return '4060 · GPU';
+  const gpuShort = formatShortGpuName(s);
+  if (s.includes('RoFormer')) return gpuShort ? `${gpuShort} · RoFormer` : 'GPU · RoFormer';
+  if (gpuShort && /demucs/i.test(s)) return `${gpuShort} · Demucs`;
+  if (gpuShort) return `${gpuShort} · GPU`;
+  if (/remote|gpu/i.test(s)) return `${getRemoteGpuShortLabel()}`;
   if (s.includes('AI 6轨')) return 'AI 6轨';
   if (s.includes('DSP')) return 'DSP 6轨';
   if (s.includes('MIDI')) return 'MIDI 9轨';
@@ -320,6 +353,9 @@ const els = {
   hudHideBtn: $('hud-hide-btn'),
   hudRestoreBtn: $('hud-restore-btn'),
   settingsBtn: $('settings-btn'),
+  queueBtn: $('queue-btn'),
+  queueBtnDot: $('queue-btn-dot'),
+  queueBtnLabel: $('queue-btn-label'),
   engineStatusDot: $('engine-status-dot'),
   engineBtnLabel: $('engine-btn-label'),
   settingsModal: $('settings-modal'),
@@ -327,6 +363,7 @@ const els = {
   runtimeSummary: $('runtime-summary'),
   computeModeLocalBtn: $('compute-mode-local'),
   computeModeRemoteBtn: $('compute-mode-remote'),
+  remoteGpuCardBadge: $('remote-gpu-card-badge'),
   remoteGpuPanel: $('remote-gpu-panel'),
   localEnginePanel: $('local-engine-panel'),
   remoteUrlInput: $('remote-url-input'),
@@ -390,6 +427,15 @@ const els = {
   analyzeStepLabel: $('analyze-step-label'),
   analyzeStepPct: $('analyze-step-pct'),
   analyzeStepBar: $('analyze-step-bar'),
+  analyzeQueueInfo: $('analyze-queue-info'),
+  analyzeBgBtn: $('analyze-bg-btn'),
+  analyzeCancelBtn: $('analyze-cancel-btn'),
+  queueModal: $('queue-modal'),
+  queueSummary: $('queue-summary'),
+  queueCloseBtn: $('queue-close-btn'),
+  queueList: $('queue-list'),
+  queueClearDoneBtn: $('queue-clear-done-btn'),
+  queueCancelAllBtn: $('queue-cancel-all-btn'),
   settingsExportWavBtn: $('settings-export-wav-btn'),
   settingsExportMidiBtn: $('settings-export-midi-btn'),
   toastBox: $('toast-box'),
@@ -620,13 +666,23 @@ function updateAnalyzeProgress(pct, desc = null, meta = {}) {
   if (els.analyzeStepPct) els.analyzeStepPct.textContent = `${stepPct}%`;
   if (els.analyzeStepBar) els.analyzeStepBar.style.width = `${stepPct}%`;
   renderAnalyzeStagePills(stage);
+  if (state.activeQueueTaskId) {
+    const qItem = state.taskQueue.find((t) => t.id === state.activeQueueTaskId);
+    if (qItem && qItem.status === 'running') {
+      qItem.progress = safePct;
+      qItem.message = curDesc;
+      renderQueueUI();
+    }
+  }
   return true;
 }
 
 function showAnalyzeOverlay(title, desc, pct = 4, stage = 'prepare_decode') {
   const taskId = progressTracker.beginTask(pct, stage);
-  els.analyzeOverlay.classList.remove('hidden');
-  els.analyzeOverlay.classList.add('flex');
+  if (!state.queueOverlayHidden) {
+    els.analyzeOverlay.classList.remove('hidden');
+    els.analyzeOverlay.classList.add('flex');
+  }
   els.analyzeTitle.textContent = title;
   analyzeStartMs = performance.now();
   if (els.analyzeElapsed) els.analyzeElapsed.textContent = '已用 0:00';
@@ -1584,7 +1640,8 @@ function rebuildSongSelectDropdown() {
       const opt = document.createElement('option');
       opt.value = `cache:${s.song_hash}`;
       const isGpu = (s.mode || '').startsWith('remote');
-      const tag = isGpu ? '4060 GPU' : (s.mode === 'htdemucs_6s' ? 'AI 6轨' : 'DSP 6轨');
+      const accShort = formatShortGpuName(s.accelerator);
+      const tag = isGpu ? (accShort ? `${accShort} GPU` : '远程 GPU') : (s.mode === 'htdemucs_6s' ? 'AI 6轨' : 'DSP 6轨');
       opt.textContent = `${isGpu ? '⚡' : '♪'} ${decodeDisplayTitle(s.title)} (${tag})`;
       grpUser.appendChild(opt);
     }
@@ -1711,7 +1768,7 @@ if (isTauriApp && window.__TAURI__.webview && window.__TAURI__.webview.getCurren
         const paths = event.payload.paths || [];
         if (paths.length > 0) {
           audio.ensureCtx();
-          processTauriSelectedPath(paths[0]);
+          enqueueImportItems(paths.map((p) => ({ kind: 'tauriPath', path: p })));
         }
       }
     });
@@ -1818,8 +1875,17 @@ async function applyTauriAnalysisResult(res, { skipCacheRefresh = false } = {}) 
   state.ripxPartials.sort((a, b) => a.t - b.t);
 
   const cleanTitle = decodeDisplayTitle(res.title || '本地曲目');
-  const modeLabel = (res.mode || '').startsWith('remote')
-    ? `${(res.accelerator || '').startsWith('4060 GPU') ? res.accelerator : `4060 GPU · ${res.accelerator || '云端高精'}`}`
+  const isRemoteRes = (res.mode || '').startsWith('remote');
+  if (isRemoteRes && res.accelerator) {
+    const detected = formatShortGpuName(res.accelerator);
+    if (detected && detected !== '云端 GPU') {
+      state.remoteGpuName = detected;
+      saveEngineConfig();
+      syncEngineModeUI();
+    }
+  }
+  const modeLabel = isRemoteRes
+    ? (res.accelerator || getRemoteGpuShortLabel())
     : (res.mode === 'htdemucs_6s'
       ? `AI 6轨·${res.accelerator || 'ONNX'}`
       : 'Rust 极速DSP 6轨');
@@ -2426,7 +2492,10 @@ function syncEngineModeUI() {
   els.engineStatusDot.className = isRemote
     ? 'w-2 h-2 rounded-full bg-fuchsia-400 shadow-[0_0_8px_#e879f9] shrink-0'
     : 'w-2 h-2 rounded-full bg-cyan-400 shrink-0';
-  els.engineBtnLabel.textContent = isRemote ? '4060 GPU' : '引擎设置';
+  els.engineBtnLabel.textContent = isRemote ? getRemoteGpuShortLabel() : '引擎设置';
+  if (els.remoteGpuCardBadge) {
+    els.remoteGpuCardBadge.textContent = formatShortGpuName(state.remoteGpuName) || '云端 / 局域网';
+  }
 
   els.computeModeLocalBtn.className = !isRemote
     ? 'text-left p-2.5 rounded-xl border border-cyan-400/70 bg-cyan-500/15 transition cursor-pointer'
@@ -2476,12 +2545,12 @@ async function refreshLocal4060HostUI() {
     } else if (st.installed) {
       els.local4060Badge.textContent = '环境已就绪 · 未启动';
       els.local4060Badge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-200';
-      els.start4060Btn.textContent = '一键启动本机 4060 服务';
+      els.start4060Btn.textContent = '一键启动本机 GPU 服务';
       els.stop4060Btn.classList.add('hidden');
     } else {
       els.local4060Badge.textContent = '尚未部署 CUDA 环境';
       els.local4060Badge.className = 'text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-200';
-      els.start4060Btn.textContent = '一键启动本机 4060 服务';
+      els.start4060Btn.textContent = '一键启动本机 GPU 服务';
       els.stop4060Btn.classList.add('hidden');
     }
 
@@ -2523,6 +2592,9 @@ async function testRemoteGpuConnection() {
     const info = await resp.json();
     const rtt = Math.round(performance.now() - t0);
     const gpuName = info.gpu_name || (info.cuda_available ? 'CUDA GPU' : 'CPU 模式');
+    state.remoteGpuName = formatShortGpuName(gpuName) || gpuName;
+    saveEngineConfig();
+    syncEngineModeUI();
     const vramStr = info.vram_total_gb ? `${Number(info.vram_total_gb).toFixed(1)} GB 显存` : '';
     const sepModel = info.separator_model || 'BS-RoFormer-SW';
     const tierRaw = (info.pipeline_tier || info.separator_tier || '').toUpperCase();
@@ -2550,7 +2622,7 @@ async function testRemoteGpuConnection() {
     showToast(`远程 GPU 就绪：${gpuName}`);
   } catch (err) {
     els.remoteHealthBox.className = 'rounded-lg bg-rose-950/50 border border-rose-500/45 px-2.5 py-2 text-[11px] text-rose-200 leading-relaxed';
-    els.remoteHealthBox.textContent = `连接失败：${err.message || err}。请确认 4060 电脑已运行 gpu-server、手机与电脑在同一局域网且防火墙已放行端口。`;
+    els.remoteHealthBox.textContent = `连接失败：${err.message || err}。请确认远程 GPU 服务已运行，地址与 Token 正确且网络连通。`;
   } finally {
     els.testRemoteBtn.disabled = false;
     els.testRemoteBtn.textContent = '测试连接';
@@ -2569,21 +2641,22 @@ function hideRemoteErrorModal() {
   els.remoteErrorModal.classList.remove('flex');
 }
 
-async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }) {
+async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title, autoApply = true }) {
   const baseUrl = normalizeRemoteUrl(state.remoteUrl);
   if (!baseUrl) {
-    throw new Error('未配置远程 GPU 服务地址，请先在「引擎设置」填写 4060 电脑的局域网 IP');
+    throw new Error('未配置远程 GPU 服务地址，请先在「引擎设置」填写局域网或云端地址');
   }
 
   const cleanTitle = decodeDisplayTitle(title || baseName);
-  await startAnalysisKeepAlive(`4060 后台解析：${cleanTitle}`, `正在连接 ${baseUrl} ...`);
+  const gpuLabel = getRemoteGpuDisplayName();
+  await startAnalysisKeepAlive(`${gpuLabel} 后台解析：${cleanTitle}`, `正在连接 ${baseUrl} ...`);
   try {
-    // 1. NATIVE RUST TOKIO PIPELINE (for both http:// LAN 4060 & https:// Modal Cloud in Tauri App!)
+    // 1. NATIVE RUST TOKIO PIPELINE (for both http:// LAN GPU & https:// Modal Cloud in Tauri App!)
     // Runs completely outside Android WebView JS — locking screen or switching apps NEVER interrupts!
     if (isTauriApp && targetPath && !browserFile && /^https?:\/\//i.test(baseUrl)) {
       const taskId = showAnalyzeOverlay(
-        `远程 RTX 4060 高精解析：${cleanTitle}`,
-        '正在通过 Rust 后台保活线程上传并轮询 4060 GPU...',
+        `远程 ${gpuLabel} 高精解析：${cleanTitle}`,
+        `正在通过 Rust 后台保活线程上传并轮询 ${gpuLabel}...`,
         4,
         'prepare_upload'
       );
@@ -2597,15 +2670,20 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
         displayTitle: cleanTitle,
         taskId
       });
-      await applyTauriAnalysisResult(committed);
-      hideAnalyzeOverlay();
-      showToast(`RTX 4060 高精解析完成并已离线缓存：${decodeDisplayTitle(committed.title)}（${Math.round(committed.bpm)} BPM）`, 4600);
-      return;
+      if (autoApply) {
+        await applyTauriAnalysisResult(committed);
+        hideAnalyzeOverlay();
+      } else {
+        await refreshRuntimeAndCacheUI();
+      }
+      const doneGpu = formatShortGpuName(committed.accelerator) || getRemoteGpuDisplayName();
+      showToast(`${doneGpu} 高精解析完成并已离线缓存：${decodeDisplayTitle(committed.title)}（${Math.round(committed.bpm)} BPM）`, 4600);
+      return committed;
     }
 
-    // 2. Fallback JS Fetch Pipeline (for https:// cloud endpoints or pure Web Browser mode)
+    // 2. Fallback JS Fetch Pipeline (for pure Web Browser mode or browserFile)
     const fallbackTaskId = progressTracker.activeTaskId || showAnalyzeOverlay(
-      `远程 RTX 4060 高精解析：${cleanTitle}`,
+      `远程 ${gpuLabel} 高精解析：${cleanTitle}`,
       `正在连接 ${baseUrl} ...`,
       4,
       'prepare_upload'
@@ -2616,19 +2694,21 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
         const check = await window.__TAURI__.core.invoke('prepare_remote_cache_check', { filePath: targetPath });
         songHash = check.song_hash;
         if (check.cached) {
-          updateAnalyzeProgress(90, '命中本地 4060 高精离线缓存，正在加载音轨...', {
+          updateAnalyzeProgress(90, `命中本地 ${gpuLabel} 高精离线缓存，正在加载音轨...`, {
             taskId: fallbackTaskId,
             stage: 'commit_cache'
           });
-          await applyTauriAnalysisResult(check.cached, { skipCacheRefresh: true });
-          hideAnalyzeOverlay();
-          showToast(`离线缓存秒播（RTX 4060 高精版）：${decodeDisplayTitle(check.cached.title)}`);
-          return;
+          if (autoApply) {
+            await applyTauriAnalysisResult(check.cached, { skipCacheRefresh: true });
+            hideAnalyzeOverlay();
+          }
+          showToast(`离线缓存秒播（${gpuLabel} 高精版）：${decodeDisplayTitle(check.cached.title)}`);
+          return check.cached;
         }
       } catch (_) {}
     }
 
-    els.analyzeTitle.textContent = `远程 RTX 4060 高精解析：${cleanTitle}`;
+    els.analyzeTitle.textContent = `远程 ${gpuLabel} 高精解析：${cleanTitle}`;
     updateAnalyzeProgress(8, `正在上传音视频至 ${baseUrl} ...`, {
       taskId: fallbackTaskId,
       stage: 'prepare_upload'
@@ -2648,10 +2728,14 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
     form.append('stem_format', state.remoteStemFormat || 'mp3');
     form.append('transcription_mode', state.remoteTranscriptionMode || 'stems_default');
 
+    const abortCtrl = new AbortController();
+    state.activeRemoteFetch = { baseUrl, jobId: null, abortCtrl, cancelled: false };
+
     const submitResp = await fetchWithTimeout(`${baseUrl}/api/analyze`, {
       method: 'POST',
       headers: buildRemoteHeaders(),
-      body: form
+      body: form,
+      signal: abortCtrl.signal
     }, 60000);
 
     if (!submitResp.ok) {
@@ -2663,8 +2747,17 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
       throw new Error(`提交远程解析任务失败（${detail}）`);
     }
 
-    const { job_id: jobId } = await submitResp.json();
+    const { job_id: jobId, gpu_name: submitGpu } = await submitResp.json();
     if (!jobId) throw new Error('远程服务未返回有效的 job_id');
+    if (state.activeRemoteFetch) state.activeRemoteFetch.jobId = jobId;
+    if (submitGpu) {
+      const short = formatShortGpuName(submitGpu);
+      if (short && short !== '云端 GPU') {
+        state.remoteGpuName = short;
+        saveEngineConfig();
+        syncEngineModeUI();
+      }
+    }
 
     let jobResult = null;
     let stemExt = state.remoteStemFormat || 'mp3';
@@ -2673,15 +2766,30 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
     let lastPct = -1;
 
     while (true) {
+      if (state.activeRemoteFetch && state.activeRemoteFetch.cancelled) {
+        throw new Error('任务已取消');
+      }
       await new Promise((r) => setTimeout(r, 850));
+      if (state.activeRemoteFetch && state.activeRemoteFetch.cancelled) {
+        throw new Error('任务已取消');
+      }
       const pollResp = await fetchWithTimeout(`${baseUrl}/api/jobs/${encodeURIComponent(jobId)}`, {
         method: 'GET',
-        headers: buildRemoteHeaders()
+        headers: buildRemoteHeaders(),
+        signal: abortCtrl.signal
       }, 15000);
       if (!pollResp.ok) {
         throw new Error(`查询远程任务进度失败（HTTP ${pollResp.status}）`);
       }
       const job = await pollResp.json();
+      if (job.gpu_name) {
+        const short = formatShortGpuName(job.gpu_name);
+        if (short && short !== '云端 GPU' && short !== state.remoteGpuName) {
+          state.remoteGpuName = short;
+          saveEngineConfig();
+          syncEngineModeUI();
+        }
+      }
       const pct = Math.max(0, Math.min(1, Number(job.progress || 0)));
       if (pct !== lastPct) {
         lastPct = pct;
@@ -2693,17 +2801,20 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
         stage: job.stage || null,
         seq: job.seq || null
       });
-      updateAnalysisKeepAlive(job.message || '4060 解析中...', mappedP);
+      updateAnalysisKeepAlive(job.message || `${getRemoteGpuDisplayName()} 解析中...`, mappedP);
 
       if (job.status === 'completed' && job.result) {
         jobResult = job.result;
         if (job.stem_format) stemExt = job.stem_format;
         break;
       }
+      if (job.status === 'cancelled') {
+        throw new Error('任务已取消');
+      }
       if (job.status === 'failed') {
         throw new Error(job.error || job.message || '远程 GPU 解析失败');
       }
-      if (Date.now() - lastProgressTs > 150000 || Date.now() - pollStart > 480000) {
+      if (Date.now() - lastProgressTs > 150000 || Date.now() - pollStart > 600000) {
         throw new Error('远程 GPU 解析超时（服务器长时间无进度更新）');
       }
     }
@@ -2796,7 +2907,7 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
         bpm: Number(jobResult.bpm || 120),
         beat_offset: Number(jobResult.beat_offset || 0),
         mode: jobResult.mode || 'remote_gpu_bs_roformer',
-        accelerator: jobResult.accelerator || 'RTX 4060 GPU (FP16)',
+        accelerator: jobResult.accelerator || getRemoteGpuShortLabel(),
         stems: savedPaths,
         drum_stems: savedDrumPaths,
         ripx_partials: jobResult.ripx_partials || [],
@@ -2812,10 +2923,16 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
       };
 
       const committed = await window.__TAURI__.core.invoke('commit_remote_analysis_atomic', { result: payload });
-      await applyTauriAnalysisResult(committed);
-      hideAnalyzeOverlay();
+      if (autoApply) {
+        await applyTauriAnalysisResult(committed);
+        hideAnalyzeOverlay();
+      } else {
+        await refreshRuntimeAndCacheUI();
+      }
       const keyTag = jobResult.key ? ` · 调性 ${jobResult.key}` : '';
-      showToast(`RTX 4060 高精解析完成并已离线缓存：${decodeDisplayTitle(committed.title)}（${Math.round(committed.bpm)} BPM${keyTag}）`, 4600);
+      const doneGpu = formatShortGpuName(committed.accelerator) || getRemoteGpuDisplayName();
+      showToast(`${doneGpu} 高精解析完成并已离线缓存：${decodeDisplayTitle(committed.title)}（${Math.round(committed.bpm)} BPM${keyTag}）`, 4600);
+      return committed;
     } else {
       audio.releaseAudioBuffers(els.hiddenVideo);
       const ctx = audio.ensureCtx();
@@ -2854,36 +2971,43 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title }
       };
 
       const finalTitle = decodeDisplayTitle(jobResult.title || cleanTitle);
-      registerSessionSong({
+      const shortTag = getRemoteGpuShortLabel();
+      const badgeText = jobResult.accelerator || shortTag;
+      const sessionEntry = {
         title: finalTitle,
-        shortTag: '4060 GPU',
+        shortTag,
         notes,
         duration: Number(jobResult.duration || 30),
         bpm: Number(jobResult.bpm || 120),
         sourceMode: 'tauriStems',
-        badgeText: `4060 GPU · ${jobResult.accelerator || '高精6轨'}`,
+        badgeText,
         stemBuffers
-      });
+      };
+      registerSessionSong(sessionEntry);
 
-      applyLoadedSong({
-        notes,
-        duration: Number(jobResult.duration || 30),
-        bpm: Number(jobResult.bpm || 120),
-        beatOffset: Number(jobResult.beat_offset || 0),
-        title: finalTitle,
-        sourceMode: 'tauriStems',
-        badgeText: `4060 GPU · ${jobResult.accelerator || '高精6轨'}`
-      });
-      hideAnalyzeOverlay();
-      startPlayback();
+      if (autoApply) {
+        applyLoadedSong({
+          notes,
+          duration: Number(jobResult.duration || 30),
+          bpm: Number(jobResult.bpm || 120),
+          beatOffset: Number(jobResult.beat_offset || 0),
+          title: finalTitle,
+          sourceMode: 'tauriStems',
+          badgeText
+        });
+        hideAnalyzeOverlay();
+        startPlayback();
+      }
       showToast(`远程 GPU 解析完成：${finalTitle}`);
+      return sessionEntry;
     }
   } finally {
+    state.activeRemoteFetch = null;
     stopAnalysisKeepAlive();
   }
 }
 
-async function runLocalTauriAnalysis(targetPath, baseName, title) {
+async function runLocalTauriAnalysis(targetPath, baseName, title, { autoApply = true } = {}) {
   const cleanTitle = decodeDisplayTitle(title || baseName);
   const taskId = showAnalyzeOverlay(`正在本地解析：${cleanTitle}`, '准备本地解封装与 9 乐器分轨引擎...', 4, 'prepare_decode');
   await startAnalysisKeepAlive(`本地 AI 解析：${cleanTitle}`, '端侧分轨与扒谱运行中...');
@@ -2898,9 +3022,14 @@ async function runLocalTauriAnalysis(targetPath, baseName, title) {
       displayTitle: cleanTitle,
       taskId
     });
-    await applyTauriAnalysisResult(res);
-    hideAnalyzeOverlay();
+    if (autoApply) {
+      await applyTauriAnalysisResult(res);
+      hideAnalyzeOverlay();
+    } else {
+      await refreshRuntimeAndCacheUI();
+    }
     showToast(`本地解析完成：${decodeDisplayTitle(res.title)}（${res.mode === 'htdemucs_6s' ? 'AI 6轨精分' : '极速 DSP 6轨'} · 9乐器）`);
+    return res;
   } finally {
     stopAnalysisKeepAlive();
   }
@@ -2940,8 +3069,8 @@ function loadMidiBytesDirectly(arrayBuf, rawTitle) {
   startPlayback();
 }
 
-async function processTauriSelectedPath(selected) {
-  if (!selected || typeof selected !== 'string') return;
+async function processTauriSelectedPath(selected, { autoApply = true, onErrorThrow = false } = {}) {
+  if (!selected || typeof selected !== 'string') return null;
   const decodedPath = decodeDisplayTitle(selected);
   const lower = decodedPath.toLowerCase();
   const baseName = decodedPath.split(/[\\/]/).pop() || '本地曲目';
@@ -3048,17 +3177,22 @@ async function processTauriSelectedPath(selected) {
       }
     } catch (_) {}
 
-    // 2. Route to Remote RTX 4060 GPU Engine or Local Offline Engine
+    // 2. Route to Remote GPU Engine or Local Offline Engine
     if (state.computeMode === 'remote_gpu') {
       try {
-        await runRemoteGpuAnalysis({ targetPath, browserFile: null, baseName, title });
+        return await runRemoteGpuAnalysis({ targetPath, browserFile: null, baseName, title, autoApply });
       } catch (remoteErr) {
-        hideAnalyzeOverlay();
+        if (autoApply) hideAnalyzeOverlay();
         const errMsg = String(remoteErr.message || remoteErr);
+        if (errMsg.includes('任务已取消')) {
+          throw remoteErr;
+        }
         if (errMsg.includes('平台加密')) {
           showToast(errMsg, 5200);
-          return;
+          if (onErrorThrow) throw remoteErr;
+          return null;
         }
+        if (onErrorThrow) throw remoteErr;
         showRemoteErrorModal(
           `${errMsg}（目标：${normalizeRemoteUrl(state.remoteUrl) || '未填写'}）`,
           async () => {
@@ -3071,20 +3205,22 @@ async function processTauriSelectedPath(selected) {
           }
         );
       }
-      return;
+      return null;
     }
 
-    await runLocalTauriAnalysis(targetPath, baseName, title);
+    return await runLocalTauriAnalysis(targetPath, baseName, title, { autoApply });
   } catch (err) {
-    hideAnalyzeOverlay();
+    if (autoApply) hideAnalyzeOverlay();
+    if (onErrorThrow) throw err;
     showToast(`原生解析失败：${err}`, 4800);
+    return null;
   }
 }
 
 async function openTauriNativeImport() {
   try {
     const selected = await window.__TAURI__.dialog.open({
-      multiple: false,
+      multiple: true,
       filters: [
         {
           name: '音视频 / MIDI / 音色库 / 模型包',
@@ -3100,17 +3236,272 @@ async function openTauriNativeImport() {
         }
       ]
     });
-    if (selected) await processTauriSelectedPath(selected);
+    const list = Array.isArray(selected) ? selected : (selected ? [selected] : []);
+    if (list.length > 0) {
+      enqueueImportItems(list.map((p) => ({ kind: 'tauriPath', path: p })));
+    }
   } catch (err) {
     showToast(`打开文件失败：${err}`);
   }
 }
 
-async function handleBrowserImportedFile(file) {
-  if (!file) return;
-  state.playing = false;
-  audio.releaseAudioBuffers(els.hiddenVideo);
-  updatePlayButtonUI();
+let queueWorkerRunning = false;
+let queueIdCounter = 1;
+
+function _itemFileName(item) {
+  if (item.kind === 'tauriPath') {
+    return decodeDisplayTitle(String(item.path).split(/[\\/]/).pop() || '曲目');
+  }
+  return decodeDisplayTitle(item.file?.name || '曲目');
+}
+
+function _isNonQueueSingleAsset(name) {
+  const low = name.toLowerCase();
+  return low.endsWith('.sf2') || low.endsWith('.zip') || low.endsWith('.onnx') || low.endsWith('.mid') || low.endsWith('.midi') || low.endsWith('.kar');
+}
+
+function renderQueueUI() {
+  const q = state.taskQueue || [];
+  const pendingOrRunning = q.filter((t) => t.status === 'pending' || t.status === 'running');
+  const active = q.find((t) => t.id === state.activeQueueTaskId);
+
+  if (els.queueBtn) {
+    if (q.length === 0) {
+      els.queueBtn.classList.add('hidden');
+    } else {
+      els.queueBtn.classList.remove('hidden');
+      const doneCount = q.filter((t) => t.status === 'completed').length;
+      if (pendingOrRunning.length > 0) {
+        const idx = active ? q.indexOf(active) + 1 : doneCount + 1;
+        els.queueBtnDot?.classList.add('animate-pulse', 'bg-fuchsia-400');
+        els.queueBtnDot?.classList.remove('bg-emerald-400');
+        if (els.queueBtnLabel) els.queueBtnLabel.textContent = `队列 ${idx}/${q.length}${active ? ` · ${active.progress}%` : ''}`;
+      } else {
+        els.queueBtnDot?.classList.remove('animate-pulse', 'bg-fuchsia-400');
+        els.queueBtnDot?.classList.add('bg-emerald-400');
+        if (els.queueBtnLabel) els.queueBtnLabel.textContent = `队列 ${doneCount}/${q.length}`;
+      }
+    }
+  }
+
+  if (els.analyzeQueueInfo) {
+    const waitingCount = q.filter((t) => t.status === 'pending').length;
+    if (waitingCount > 0) {
+      els.analyzeQueueInfo.classList.remove('hidden');
+      els.analyzeQueueInfo.textContent = `队列中还有 ${waitingCount} 首等待自动解析`;
+    } else {
+      els.analyzeQueueInfo.classList.add('hidden');
+    }
+  }
+
+  if (!els.queueList) return;
+  if (q.length === 0) {
+    els.queueList.innerHTML = '<div class="text-center text-slate-500 py-8">暂无排队任务</div>';
+    if (els.queueSummary) els.queueSummary.textContent = '支持多首音视频排队自动解析与单任务取消';
+    return;
+  }
+
+  if (els.queueSummary) {
+    const done = q.filter((t) => t.status === 'completed').length;
+    const wait = q.filter((t) => t.status === 'pending' || t.status === 'running').length;
+    els.queueSummary.textContent = `共 ${q.length} 首 · 进行/等待 ${wait} · 已完成 ${done}`;
+  }
+
+  els.queueList.innerHTML = q.map((t) => {
+    const statusMap = {
+      pending: ['等待中', 'bg-slate-700 text-slate-200'],
+      running: ['解析中', 'bg-fuchsia-500/25 text-fuchsia-200'],
+      completed: ['已完成', 'bg-emerald-500/25 text-emerald-200'],
+      failed: ['失败', 'bg-rose-500/25 text-rose-200'],
+      cancelled: ['已取消', 'bg-amber-500/20 text-amber-200']
+    };
+    const [badgeText, badgeCls] = statusMap[t.status] || ['未知', 'bg-slate-800 text-slate-300'];
+    const safeTitle = String(t.title || '').replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+    const safeMsg = String(t.message || '').replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+    const canCancel = t.status === 'pending' || t.status === 'running';
+    const canPlay = t.status === 'completed' && (t.songHash || t.sessionEntry);
+    return `
+      <div class="rounded-xl border border-slate-800 bg-slate-900/75 p-2.5 space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <div class="font-medium text-slate-100 truncate">${safeTitle}</div>
+          <div class="flex items-center gap-1.5 shrink-0">
+            <span class="text-[10px] px-1.5 py-0.5 rounded ${badgeCls}">${badgeText}</span>
+            ${canPlay ? `<button type="button" data-q-play="${t.id}" class="pill-btn text-[10px] px-2 py-0.5 rounded bg-cyan-500/25 hover:bg-cyan-500/40 text-cyan-200 cursor-pointer">播放</button>` : ''}
+            ${canCancel ? `<button type="button" data-q-cancel="${t.id}" class="pill-btn text-[10px] px-2 py-0.5 rounded bg-rose-500/20 hover:bg-rose-500/35 text-rose-200 cursor-pointer">取消</button>` : ''}
+            ${!canCancel ? `<button type="button" data-q-remove="${t.id}" class="pill-btn text-[10px] px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-400 cursor-pointer">移除</button>` : ''}
+          </div>
+        </div>
+        <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+          <div class="h-full bg-gradient-to-r from-cyan-400 to-fuchsia-500 transition-all duration-200" style="width: ${Math.max(0, Math.min(100, t.progress || 0))}%"></div>
+        </div>
+        <div class="text-[10px] text-slate-400 truncate">${safeMsg || (t.status === 'pending' ? '排队等待上一首完成...' : '')}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function cancelActiveAnalysis() {
+  const active = state.taskQueue.find((t) => t.id === state.activeQueueTaskId);
+  if (active) {
+    active.status = 'cancelled';
+    active.message = '正在取消...';
+  }
+  if (state.activeRemoteFetch) {
+    state.activeRemoteFetch.cancelled = true;
+    const { baseUrl, jobId, abortCtrl } = state.activeRemoteFetch;
+    if (baseUrl && jobId) {
+      fetch(`${baseUrl}/api/jobs/${encodeURIComponent(jobId)}/cancel`, {
+        method: 'POST',
+        headers: buildRemoteHeaders()
+      }).catch(() => {});
+    }
+    try { abortCtrl.abort(); } catch (_) {}
+  }
+  if (isTauriApp) {
+    try {
+      await window.__TAURI__.core.invoke('cancel_remote_gpu_native');
+    } catch (_) {}
+  }
+  hideAnalyzeOverlay();
+  renderQueueUI();
+  showToast('已请求取消当前解析任务');
+}
+
+async function cancelQueueTask(taskId) {
+  const item = state.taskQueue.find((t) => t.id === taskId);
+  if (!item) return;
+  if (item.status === 'pending') {
+    item.status = 'cancelled';
+    item.message = '已从队列取消';
+    renderQueueUI();
+    return;
+  }
+  if (item.status === 'running') {
+    await cancelActiveAnalysis();
+  }
+}
+
+async function cancelAllQueueTasks() {
+  for (const t of state.taskQueue) {
+    if (t.status === 'pending') {
+      t.status = 'cancelled';
+      t.message = '已取消';
+    }
+  }
+  await cancelActiveAnalysis();
+  renderQueueUI();
+}
+
+function clearDoneQueueTasks() {
+  state.taskQueue = state.taskQueue.filter((t) => t.status === 'pending' || t.status === 'running');
+  renderQueueUI();
+}
+
+function enqueueImportItems(items) {
+  if (!Array.isArray(items) || items.length === 0) return;
+  if (items.length === 1) {
+    const first = items[0];
+    const name = _itemFileName(first);
+    if (_isNonQueueSingleAsset(name)) {
+      if (first.kind === 'tauriPath') void processTauriSelectedPath(first.path);
+      else void handleBrowserImportedFile(first.file);
+      return;
+    }
+  }
+
+  const added = [];
+  for (const raw of items) {
+    const name = _itemFileName(raw);
+    const title = name.replace(/\.[^.]+$/, '');
+    const task = {
+      id: `q_${Date.now()}_${queueIdCounter++}`,
+      kind: raw.kind,
+      path: raw.path || null,
+      file: raw.file || null,
+      title,
+      status: 'pending',
+      progress: 0,
+      message: '等待排队解析...',
+      songHash: null,
+      sessionEntry: null
+    };
+    state.taskQueue.push(task);
+    added.push(task);
+  }
+
+  if (added.length > 1 || queueWorkerRunning) {
+    showToast(`已加入解析队列（新增 ${added.length} 首，共 ${state.taskQueue.filter((t) => t.status === 'pending' || t.status === 'running').length} 首待处理）`);
+  }
+  renderQueueUI();
+  if (!queueWorkerRunning) {
+    void processNextQueueItem();
+  }
+}
+
+async function processNextQueueItem() {
+  if (queueWorkerRunning) return;
+  queueWorkerRunning = true;
+  let loadedAnyInBatch = false;
+  try {
+    while (true) {
+      const next = state.taskQueue.find((t) => t.status === 'pending');
+      if (!next) break;
+
+      state.activeQueueTaskId = next.id;
+      next.status = 'running';
+      next.progress = 2;
+      next.message = '正在启动解析...';
+      renderQueueUI();
+
+      const autoApply = !loadedAnyInBatch && !state.playing;
+      try {
+        let res = null;
+        if (next.kind === 'tauriPath') {
+          res = await processTauriSelectedPath(next.path, { autoApply, onErrorThrow: true });
+        } else {
+          res = await handleBrowserImportedFile(next.file, { autoApply, onErrorThrow: true });
+        }
+        if (next.status === 'cancelled') {
+          next.message = '任务已取消';
+        } else {
+          next.status = 'completed';
+          next.progress = 100;
+          next.message = '解析完成并已离线缓存';
+          if (res && res.song_hash) next.songHash = res.song_hash;
+          else if (res && res.title) next.sessionEntry = res;
+          if (autoApply) loadedAnyInBatch = true;
+        }
+      } catch (err) {
+        const msg = String(err?.message || err || '解析失败');
+        if (next.status === 'cancelled' || msg.includes('任务已取消')) {
+          next.status = 'cancelled';
+          next.message = '任务已取消';
+        } else {
+          next.status = 'failed';
+          next.message = msg;
+          showToast(`${next.title} 解析失败：${msg}`, 4200);
+        }
+      } finally {
+        state.activeQueueTaskId = null;
+        hideAnalyzeOverlay();
+        renderQueueUI();
+      }
+    }
+  } finally {
+    queueWorkerRunning = false;
+    state.queueOverlayHidden = false;
+    state.activeQueueTaskId = null;
+    renderQueueUI();
+  }
+}
+
+async function handleBrowserImportedFile(file, { autoApply = true, onErrorThrow = false } = {}) {
+  if (!file) return null;
+  if (autoApply) {
+    state.playing = false;
+    audio.releaseAudioBuffers(els.hiddenVideo);
+    updatePlayButtonUI();
+  }
 
   const decodedName = decodeDisplayTitle(file.name);
   const name = decodedName.toLowerCase();
@@ -3153,10 +3544,11 @@ async function handleBrowserImportedFile(file) {
 
     if (state.computeMode === 'remote_gpu') {
       try {
-        showAnalyzeOverlay(`远程 RTX 4060 解析：${decodedName}`, '准备上传音视频至远程 GPU 服务...', 6);
-        await runRemoteGpuAnalysis({ targetPath: null, browserFile: file, baseName: decodedName, title });
+        showAnalyzeOverlay(`远程 ${getRemoteGpuDisplayName()} 解析：${decodedName}`, '准备上传音视频至远程 GPU 服务...', 6);
+        return await runRemoteGpuAnalysis({ targetPath: null, browserFile: file, baseName: decodedName, title, autoApply });
       } catch (remoteErr) {
-        hideAnalyzeOverlay();
+        if (autoApply) hideAnalyzeOverlay();
+        if (onErrorThrow) throw remoteErr;
         showRemoteErrorModal(
           `${remoteErr.message || remoteErr}（目标：${normalizeRemoteUrl(state.remoteUrl) || '未填写'}）`,
           async () => {
@@ -3164,7 +3556,7 @@ async function handleBrowserImportedFile(file) {
           }
         );
       }
-      return;
+      return null;
     }
 
     showAnalyzeOverlay(`正在本地解析：${decodedName}`, '正在提取音频并执行 9 乐器端侧频谱分离与扒谱...', 12);
@@ -3753,9 +4145,9 @@ els.importBtn.addEventListener('click', () => {
 });
 
 els.fileInput.addEventListener('change', (e) => {
-  const f = e.target.files && e.target.files[0];
+  const files = Array.from(e.target.files || []);
   els.fileInput.value = '';
-  if (f) handleBrowserImportedFile(f);
+  if (files.length > 0) enqueueImportItems(files.map((f) => ({ kind: 'browserFile', file: f })));
 });
 
 // Browser Drag & Drop fallback
@@ -3780,8 +4172,8 @@ window.addEventListener('drop', (e) => {
   els.dropOverlay.classList.add('hidden');
   els.dropOverlay.classList.remove('flex');
   if (isTauriApp) return; // handled by native onDragDropEvent
-  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-  if (f) handleBrowserImportedFile(f);
+  const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []);
+  if (files.length > 0) enqueueImportItems(files.map((f) => ({ kind: 'browserFile', file: f })));
 });
 
 els.playBtn.addEventListener('click', togglePlay);
@@ -4321,7 +4713,7 @@ els.computeModeRemoteBtn.addEventListener('click', () => {
   saveEngineConfig();
   syncEngineModeUI();
   refreshLocal4060HostUI();
-  showToast('已切换为「远程 GPU 高精引擎（RTX 4060 / 云端）」');
+  showToast('已切换为「远程 GPU 高精引擎（云端 / 局域网）」');
 });
 els.remoteUrlInput.addEventListener('change', (e) => {
   state.remoteUrl = normalizeRemoteUrl(e.target.value);
@@ -4341,7 +4733,7 @@ if (els.remoteTranscriptionModeSelect) {
     const v = String(e.target.value || 'stems_default');
     state.remoteTranscriptionMode = ['stems_default', 'dettato_mix', 'yourmt3_mix', 'muscriptor_mix'].includes(v) ? v : 'stems_default';
     saveEngineConfig();
-    showToast(`已切换 4060 转录模式：${els.remoteTranscriptionModeSelect.options[els.remoteTranscriptionModeSelect.selectedIndex].text}`);
+    showToast(`已切换远程 GPU 转录模式：${els.remoteTranscriptionModeSelect.options[els.remoteTranscriptionModeSelect.selectedIndex].text}`);
   });
 }
 els.testRemoteBtn.addEventListener('click', testRemoteGpuConnection);
@@ -4404,7 +4796,7 @@ if (els.start4060Btn) {
       if (ready) {
         await testRemoteGpuConnection();
       } else {
-        showToast('本机 4060 服务已拉起（首次加载模型可能需数秒），可稍候点击「测试连接」查看状态', 5000);
+        showToast('本机 GPU 服务已拉起（首次加载模型可能需数秒），可稍候点击「测试连接」查看状态', 5000);
       }
     } catch (err) {
       showToast(`${err}`, 5200);
@@ -4423,7 +4815,7 @@ if (els.stop4060Btn) {
         token: state.remoteToken || null
       });
       await refreshLocal4060HostUI();
-      showToast('已停止本机 RTX 4060 服务并释放显存');
+      showToast('已停止本机 GPU 服务并释放显存');
     } catch (err) {
       showToast(`停止失败：${err}`);
     }
@@ -4441,9 +4833,90 @@ if (els.local4060AutoStopToggle) {
     }
     showToast(
       state.localGpuAutoStop
-        ? '已开启：关闭软件窗口时自动停止本机 4060 服务并释放显存'
-        : '已关闭：关闭软件窗口后将保留 4060 服务在后台继续供手机连接'
+        ? '已开启：关闭软件窗口时自动停止本机 GPU 服务并释放显存'
+        : '已关闭：关闭软件窗口后将保留本机 GPU 服务在后台继续供手机连接'
     );
+  });
+}
+
+if (els.analyzeBgBtn) {
+  els.analyzeBgBtn.addEventListener('click', () => {
+    state.queueOverlayHidden = true;
+    els.analyzeOverlay.classList.add('hidden');
+    els.analyzeOverlay.classList.remove('flex');
+    renderQueueUI();
+    showToast('已转入后台队列解析，可点击顶部「队列」按钮查看进度');
+  });
+}
+if (els.analyzeCancelBtn) {
+  els.analyzeCancelBtn.addEventListener('click', () => {
+    void cancelActiveAnalysis();
+  });
+}
+if (els.queueBtn) {
+  els.queueBtn.addEventListener('click', () => {
+    renderQueueUI();
+    els.queueModal?.classList.remove('hidden');
+    els.queueModal?.classList.add('flex');
+  });
+}
+if (els.queueCloseBtn) {
+  els.queueCloseBtn.addEventListener('click', () => {
+    els.queueModal?.classList.add('hidden');
+    els.queueModal?.classList.remove('flex');
+  });
+}
+if (els.queueModal) {
+  els.queueModal.addEventListener('click', (e) => {
+    if (e.target === els.queueModal) {
+      els.queueModal.classList.add('hidden');
+      els.queueModal.classList.remove('flex');
+    }
+  });
+}
+if (els.queueClearDoneBtn) {
+  els.queueClearDoneBtn.addEventListener('click', clearDoneQueueTasks);
+}
+if (els.queueCancelAllBtn) {
+  els.queueCancelAllBtn.addEventListener('click', () => {
+    void cancelAllQueueTasks();
+  });
+}
+if (els.queueList) {
+  els.queueList.addEventListener('click', async (e) => {
+    const cancelId = e.target?.getAttribute?.('data-q-cancel');
+    if (cancelId) {
+      await cancelQueueTask(cancelId);
+      return;
+    }
+    const removeId = e.target?.getAttribute?.('data-q-remove');
+    if (removeId) {
+      state.taskQueue = state.taskQueue.filter((t) => t.id !== removeId);
+      renderQueueUI();
+      return;
+    }
+    const playId = e.target?.getAttribute?.('data-q-play');
+    if (playId) {
+      const item = state.taskQueue.find((t) => t.id === playId);
+      if (item?.songHash) {
+        els.queueModal?.classList.add('hidden');
+        els.queueModal?.classList.remove('flex');
+        await loadCachedSongByHash(item.songHash, item.title);
+      } else if (item?.sessionEntry) {
+        els.queueModal?.classList.add('hidden');
+        els.queueModal?.classList.remove('flex');
+        applyLoadedSong({
+          notes: item.sessionEntry.notes,
+          duration: item.sessionEntry.duration,
+          bpm: item.sessionEntry.bpm,
+          beatOffset: 0,
+          title: item.sessionEntry.title,
+          sourceMode: item.sessionEntry.sourceMode,
+          badgeText: item.sessionEntry.badgeText
+        });
+        startPlayback();
+      }
+    }
   });
 }
 
@@ -4842,6 +5315,24 @@ stage3d.applyCamera(1);
 if (isTauriApp) {
   window.__TAURI__.core.invoke('set_local_gpu_auto_stop', { enabled: state.localGpuAutoStop }).catch(() => {});
   refreshRuntimeAndCacheUI();
+}
+if (state.computeMode === 'remote_gpu' && normalizeRemoteUrl(state.remoteUrl)) {
+  fetchWithTimeout(`${normalizeRemoteUrl(state.remoteUrl)}/health`, {
+    method: 'GET',
+    headers: buildRemoteHeaders()
+  }, 4000)
+    .then((r) => (r.ok ? r.json() : null))
+    .then((info) => {
+      if (info && info.gpu_name) {
+        const short = formatShortGpuName(info.gpu_name);
+        if (short) {
+          state.remoteGpuName = short;
+          saveEngineConfig();
+          syncEngineModeUI();
+        }
+      }
+    })
+    .catch(() => {});
 }
 void refreshSoundFontsAndAutoLoad(true);
 startAnimationLoop();

@@ -141,7 +141,7 @@
         </svg>
         <span>导入</span><span class="hidden sm:inline">音视频/MIDI</span>
       </button>
-      <input id="file-input" type="file" accept=".mp3,.wav,.flac,.ogg,.oga,.opus,.m4a,.m4b,.aac,.alac,.aiff,.aif,.caf,.mp4,.m4v,.mov,.mkv,.mka,.webm,.3gp,.avi,.wmv,.flv,.ts,.wma,.amr,.ac3,.mid,.midi,.kar,audio/*,video/*" class="sr-file-input" />
+      <input id="file-input" type="file" multiple accept=".mp3,.wav,.flac,.ogg,.oga,.opus,.m4a,.m4b,.aac,.alac,.aiff,.aif,.caf,.mp4,.m4v,.mov,.mkv,.mka,.webm,.3gp,.avi,.wmv,.flv,.ts,.wma,.amr,.ac3,.mid,.midi,.kar,audio/*,video/*" class="sr-file-input" />
 
       <!-- Live Chord & BPM HUD -->
       <div class="hidden sm:flex items-center gap-1 pl-1 border-l border-slate-700/70 shrink-0">
@@ -172,7 +172,12 @@
         省电: 关
       </button>
 
-      <button id="settings-btn" type="button" class="pill-btn px-2.5 py-1 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-100 border border-slate-700/80 flex items-center gap-1.5 text-xs shrink-0 cursor-pointer" title="引擎设置（手机离线 / RTX 4060 远程 GPU）、音轨音量与离线缓存">
+      <button id="queue-btn" type="button" class="hidden pill-btn px-2 py-1 rounded-xl bg-fuchsia-950/75 hover:bg-fuchsia-900/80 text-fuchsia-200 border border-fuchsia-500/40 flex items-center gap-1.5 text-xs shrink-0 cursor-pointer" title="查看批量解析队列与后台任务进度">
+        <span id="queue-btn-dot" class="w-1.5 h-1.5 rounded-full bg-fuchsia-400 animate-pulse shrink-0"></span>
+        <span id="queue-btn-label" class="whitespace-nowrap font-medium">队列 0</span>
+      </button>
+
+      <button id="settings-btn" type="button" class="pill-btn px-2.5 py-1 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-100 border border-slate-700/80 flex items-center gap-1.5 text-xs shrink-0 cursor-pointer" title="引擎设置（手机离线 / 远程 GPU）、音轨音量与离线缓存">
         <span id="engine-status-dot" class="w-2 h-2 rounded-full bg-cyan-400 shrink-0"></span>
         <svg class="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
           <path stroke-linecap="round" stroke-linejoin="round" d="M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z" />
@@ -203,7 +208,7 @@
       </div>
 
       <div class="p-4 overflow-y-auto space-y-4 text-xs">
-        <!-- Dual-Engine Mode Switcher (Local Offline vs Remote RTX 4060 GPU) -->
+        <!-- Dual-Engine Mode Switcher (Local Offline vs Remote GPU) -->
         <div class="space-y-2.5">
           <div class="text-[11px] font-semibold text-cyan-300 uppercase tracking-wider">算力引擎架构（本地离线 / 远程 GPU）</div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
@@ -217,9 +222,9 @@
             <button id="compute-mode-remote" type="button" class="text-left p-2.5 rounded-xl border border-slate-700 bg-slate-900/75 hover:border-fuchsia-400/50 transition cursor-pointer">
               <div class="flex items-center justify-between">
                 <span class="font-semibold text-fuchsia-200">远程 GPU 高精引擎</span>
-                <span class="text-[10px] px-1.5 py-0.5 rounded bg-fuchsia-500/20 text-fuchsia-200">RTX 4060</span>
+                <span id="remote-gpu-card-badge" class="text-[10px] px-1.5 py-0.5 rounded bg-fuchsia-500/20 text-fuchsia-200">云端 / 局域网</span>
               </div>
-              <div class="text-[10px] text-slate-400 mt-1">BS-RoFormer-SW 录音室级 20–35 秒出轨，自动回存离线缓存</div>
+              <div class="text-[10px] text-slate-400 mt-1">BS-RoFormer-SW 录音室级分轨与高精扒谱，自动回存离线缓存</div>
             </button>
           </div>
 
@@ -239,10 +244,10 @@
               </label>
             </div>
             <label class="flex flex-col gap-1">
-              <span class="text-slate-300">4060 转录模式（整曲混音模式保留原始时间、GM 乐器号与鼓轨）</span>
+              <span class="text-slate-300">远程 GPU 转录模式（整曲混音模式保留原始时间、GM 乐器号与鼓轨）</span>
               <select id="remote-transcription-mode-select" class="bg-slate-950/90 text-slate-100 rounded-xl px-2.5 py-1.5 border border-slate-700 text-[11px]">
                 <option value="stems_default">分轨专模默认（BS-RoFormer-SW + ByteDance钢琴 + BasicPitch）</option>
-                <option value="dettato_mix">整曲混音 · Dettato 2.0（4060 优选 · &lt;2GB显存 · 保留同音高双声部）</option>
+                <option value="dettato_mix">整曲混音 · Dettato 2.0（轻量高精 · 保留同音高双声部）</option>
                 <option value="yourmt3_mix">整曲混音 · YourMT3+（YPTF.MoE+Multi 基线 · 保留GM与鼓轨）</option>
                 <option value="muscriptor_mix">整曲混音 · MuScriptor medium（需HF授权 · CC BY-NC 4.0非商权重）</option>
               </select>
@@ -257,13 +262,13 @@
               </button>
             </div>
             <div id="remote-health-box" class="rounded-lg bg-slate-950/75 border border-slate-800 px-2.5 py-2 text-[11px] text-slate-400">
-              填写 4060 电脑局域网 IP 后点击「测试连接」检查显卡与模型就绪状态。解析完成后将自动原子回存至手机离线缓存，断网也可 0 算力秒播。
+              填写局域网或云端 GPU 服务地址后点击「测试连接」检查实际显卡型号与模型就绪状态。解析完成后将自动原子回存至离线缓存，断网也可秒播。
             </div>
 
-            <!-- Desktop-Only One-Click RTX 4060 Local Host Manager (auto-hidden on Android/Web) -->
+            <!-- Desktop-Only One-Click Local GPU Host Manager (auto-hidden on Android/Web) -->
             <div id="local-4060-host-box" class="hidden rounded-xl border border-violet-500/35 bg-slate-950/70 p-2.5 space-y-2">
               <div class="flex items-center justify-between gap-2">
-                <span class="text-[11px] font-semibold text-violet-200">本机 RTX 4060 服务一键管理（仅 PC 端）</span>
+                <span class="text-[11px] font-semibold text-violet-200">本机 GPU 服务一键管理（仅 PC 端）</span>
                 <span id="local-4060-badge" class="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">检测中...</span>
               </div>
               <label class="flex flex-col gap-1">
@@ -272,10 +277,10 @@
               </label>
               <div class="flex flex-wrap items-center gap-1.5">
                 <button id="install-4060-btn" type="button" class="pill-btn px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-amber-200 border border-amber-500/35 text-[11px] font-medium cursor-pointer">
-                  一键部署 4060 环境
+                  一键部署本机 CUDA 环境
                 </button>
                 <button id="start-4060-btn" type="button" class="pill-btn px-2.5 py-1.5 rounded-lg bg-gradient-to-r from-emerald-500 to-cyan-600 hover:from-emerald-400 hover:to-cyan-500 text-white text-[11px] font-semibold cursor-pointer">
-                  一键启动本机 4060 服务
+                  一键启动本机 GPU 服务
                 </button>
                 <button id="stop-4060-btn" type="button" class="hidden pill-btn px-2.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/40 text-[11px] cursor-pointer">
                   停止服务
@@ -283,7 +288,7 @@
               </div>
               <div class="flex items-center justify-between gap-2 bg-slate-900/75 rounded-lg px-2 py-1.5 border border-slate-800">
                 <div class="min-w-0">
-                  <div class="text-[11px] text-slate-200 font-medium">退出软件时自动关闭 4060 服务</div>
+                  <div class="text-[11px] text-slate-200 font-medium">退出软件时自动关闭本机 GPU 服务</div>
                   <div class="text-[10px] text-slate-400">关闭窗口自动释放显存；若要关窗口继续给手机算可关闭</div>
                 </div>
                 <button id="local-4060-autostop-toggle" type="button" class="pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-cyan-500/20 text-cyan-200 border border-cyan-400/40 whitespace-nowrap cursor-pointer shrink-0">
@@ -291,7 +296,7 @@
                 </button>
               </div>
               <div id="local-4060-info" class="text-[10px] text-slate-400 leading-relaxed break-all">
-                首次使用点击「一键部署 4060 环境」自动安装 CUDA 12.4 与 BS-RoFormer-SW 依赖；部署完成后点「一键启动」即可供本机与手机局域网共用。
+                首次使用点击「一键部署本机 CUDA 环境」自动安装 CUDA 12.4 与 BS-RoFormer-SW 依赖；部署完成后点「一键启动」即可供本机与手机局域网共用。
               </div>
             </div>
           </div>
@@ -430,7 +435,7 @@
           <div id="battery-opt-row" class="hidden items-center justify-between gap-2 bg-fuchsia-950/25 rounded-xl px-2.5 py-2 border border-fuchsia-500/35">
             <div class="min-w-0">
               <div class="text-fuchsia-200 font-medium">后台保活防杀（忽略电池优化）</div>
-              <div id="battery-opt-desc" class="text-[10px] text-slate-400">锁屏或切走时确保 4060 远程传输与本地 AI 解析持续运行</div>
+              <div id="battery-opt-desc" class="text-[10px] text-slate-400">锁屏或切走时确保远程 GPU 传输与本地 AI 解析持续运行</div>
             </div>
             <button id="battery-opt-btn" type="button" class="pill-btn text-[11px] px-2.5 py-1 rounded-lg bg-fuchsia-500/25 hover:bg-fuchsia-500/35 text-fuchsia-100 border border-fuchsia-400/45 whitespace-nowrap cursor-pointer shrink-0">
               去设置
@@ -539,6 +544,39 @@
           <div id="analyze-step-bar" class="h-full progress-shimmer bg-gradient-to-r from-emerald-400 via-cyan-400 to-emerald-400 transition-all duration-200 rounded-full" style="width: 5%"></div>
         </div>
         <div id="analyze-desc" class="text-[11px] text-slate-400 leading-snug break-words">端侧高精度频谱分轨与 9 乐器音色归类</div>
+      </div>
+
+      <div id="analyze-queue-info" class="hidden text-[11px] text-fuchsia-200/90 bg-fuchsia-950/40 border border-fuchsia-500/30 rounded-xl px-3 py-1.5 text-center"></div>
+
+      <div class="grid grid-cols-2 gap-2 pt-0.5 text-xs">
+        <button id="analyze-bg-btn" type="button" class="pill-btn py-1.5 px-3 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer">
+          转入后台队列
+        </button>
+        <button id="analyze-cancel-btn" type="button" class="pill-btn py-1.5 px-3 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/40 cursor-pointer">
+          取消当前任务
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Batch Task Queue Modal -->
+  <div id="queue-modal" class="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-sm hidden items-center justify-center p-3 sm:p-5">
+    <div class="glass-panel rounded-2xl w-full max-w-lg max-h-[82dvh] flex flex-col overflow-hidden border border-slate-700/60">
+      <div class="px-4 py-3 border-b border-slate-800 flex items-center justify-between shrink-0">
+        <div>
+          <h2 class="text-sm font-bold text-white">解析任务队列</h2>
+          <p id="queue-summary" class="text-[11px] text-slate-400 mt-0.5">支持多首音视频排队自动解析与单任务取消</p>
+        </div>
+        <button id="queue-close-btn" type="button" class="pill-btn w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 flex items-center justify-center cursor-pointer">✕</button>
+      </div>
+      <div id="queue-list" class="p-3 overflow-y-auto space-y-2 text-xs flex-1"></div>
+      <div class="px-4 py-2.5 border-t border-slate-800 flex items-center justify-between gap-2 shrink-0 text-xs">
+        <button id="queue-clear-done-btn" type="button" class="pill-btn px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer">
+          清空已完成
+        </button>
+        <button id="queue-cancel-all-btn" type="button" class="pill-btn px-3 py-1.5 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/40 cursor-pointer">
+          全部取消
+        </button>
       </div>
     </div>
   </div>

@@ -1,4 +1,4 @@
-//! Native Rust Tokio HTTP/1.1 pipeline for the RTX 4060 Remote GPU Server.
+//! Native Rust Tokio HTTP/1.1 pipeline for the Remote GPU Server.
 //!
 //! Runs completely inside Rust background threads (outside the Android WebView JS runtime),
 //! so locking the phone screen or switching to another App NEVER freezes upload, polling,
@@ -15,7 +15,8 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -469,9 +470,53 @@ struct JobPollResponse {
     #[serde(default)]
     stem_format: Option<String>,
     #[serde(default)]
+    gpu_name: Option<String>,
+    #[serde(default)]
     result: Option<RemoteJobResult>,
     #[serde(default)]
     error: Option<String>,
+}
+
+static CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
+static ACTIVE_REMOTE_JOB: OnceLock<Mutex<Option<(String, String, String)>>> = OnceLock::new();
+
+fn active_job_slot() -> &'static Mutex<Option<(String, String, String)>> {
+    ACTIVE_REMOTE_JOB.get_or_init(|| Mutex::new(None))
+}
+
+struct ActiveJobGuard;
+
+impl Drop for ActiveJobGuard {
+    fn drop(&mut self) {
+        if let Ok(mut slot) = active_job_slot().lock() {
+            *slot = None;
+        }
+    }
+}
+
+pub async fn cancel_active_remote_job() -> Result<bool> {
+    CANCEL_REQUESTED.store(true, Ordering::SeqCst);
+    let target = {
+        let mut slot = active_job_slot()
+            .lock()
+            .map_err(|_| anyhow!("active remote job lock poisoned"))?;
+        slot.take()
+    };
+    if let Some((base_url, token, job_id)) = target {
+        let parsed = parse_http_url(&base_url)?;
+        let headers = auth_headers(&token);
+        let _ = http_request(
+            &parsed,
+            "POST",
+            &format!("/api/jobs/{job_id}/cancel"),
+            &headers,
+            Some(&[]),
+            Duration::from_secs(5),
+        )
+        .await;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn auth_headers(token: &str) -> Vec<(&'static str, String)> {
@@ -501,6 +546,9 @@ pub async fn run_remote_gpu_pipeline<F>(
 where
     F: FnMut(f32, &str),
 {
+    CANCEL_REQUESTED.store(false, Ordering::SeqCst);
+    let _job_guard = ActiveJobGuard;
+
     if let Some(drm_label) = detect_drm_encrypted_file(file_path) {
         bail!(
             "该文件为平台加密格式（{drm_label}），请导入未加密的标准音视频（如 MP3 / FLAC / WAV / M4A / MP4）。"
@@ -539,11 +587,15 @@ where
 
     if let Some(cached) = load_cached_result(cache_root, &song_hash) {
         // Reserve 90%..100% for audio stream initialization so progress never regresses from 100% -> 73%!
-        emit_progress(0.90, "命中 RTX 4060 离线缓存，正在加载音轨准备播放...");
+        emit_progress(0.90, "命中远程 GPU 离线缓存，正在加载音轨准备播放...");
         return Ok(cached);
     }
 
-    emit_progress(0.05, "正在读取本地音视频并上传至 4060（Rust 后台线程保活）...");
+    if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+        bail!("任务已取消");
+    }
+
+    emit_progress(0.05, "正在读取本地音视频并上传至远程 GPU（Rust 后台线程保活）...");
     let file_path_owned = file_path.to_path_buf();
     let file_bytes = tokio::task::spawn_blocking(move || std::fs::read(&file_path_owned))
         .await
@@ -584,21 +636,34 @@ where
 
     if submit_resp.status < 200 || submit_resp.status >= 300 {
         let detail = String::from_utf8_lossy(&submit_resp.body);
-        bail!("4060 上传失败 (HTTP {}): {}", submit_resp.status, detail.trim());
+        bail!("远程 GPU 上传失败 (HTTP {}): {}", submit_resp.status, detail.trim());
     }
     let submitted: SubmitResponse =
-        serde_json::from_slice(&submit_resp.body).context("解析 4060 任务提交响应失败")?;
+        serde_json::from_slice(&submit_resp.body).context("解析远程 GPU 任务提交响应失败")?;
     let job_id = submitted.job_id;
+    if let Ok(mut slot) = active_job_slot().lock() {
+        *slot = Some((base_url.to_string(), token.to_string(), job_id.clone()));
+    }
+    if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+        let _ = cancel_active_remote_job().await;
+        bail!("任务已取消");
+    }
     let mut final_fmt = submitted.stem_format.unwrap_or_else(|| fmt.to_string());
 
     let mut last_emitted_p = 0.09f32;
     let mut last_server_seq = 0u64;
-    emit_progress(last_emitted_p, "上传完成，4060 GPU 正在后台执行四阶段高精分离与扒谱...");
+    emit_progress(last_emitted_p, "上传完成，远程 GPU 正在后台执行四阶段高精分离与扒谱...");
 
     let poll_headers = auth_headers(token);
     let mut consecutive_errors = 0u32;
     let remote_res: RemoteJobResult = loop {
+        if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+            bail!("任务已取消");
+        }
         tokio::time::sleep(Duration::from_millis(850)).await;
+        if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+            bail!("任务已取消");
+        }
         match http_request(
             &parsed,
             "GET",
@@ -611,19 +676,19 @@ where
         {
             Ok(resp) => {
                 if resp.status == 404 {
-                    bail!("4060 服务端任务已过期或不存在");
+                    bail!("远程 GPU 服务端任务已过期或不存在");
                 }
                 if resp.status < 200 || resp.status >= 300 {
                     consecutive_errors += 1;
                     if consecutive_errors >= 6 {
                         let detail = String::from_utf8_lossy(&resp.body);
-                        bail!("轮询 4060 进度失败 (HTTP {}): {}", resp.status, detail.trim());
+                        bail!("轮询远程 GPU 进度失败 (HTTP {}): {}", resp.status, detail.trim());
                     }
                     continue;
                 }
                 consecutive_errors = 0;
                 let state: JobPollResponse =
-                    serde_json::from_slice(&resp.body).context("解析 4060 任务进度 JSON 失败")?;
+                    serde_json::from_slice(&resp.body).context("解析远程 GPU 任务进度 JSON 失败")?;
                 if let Some(f) = state.stem_format {
                     final_fmt = f;
                 }
@@ -635,8 +700,10 @@ where
                 let _stage_hint = &state.stage;
                 if is_fresh_seq {
                     last_emitted_p = mapped_p;
+                    let gpu_label = state.gpu_name.as_deref().filter(|s| !s.is_empty()).unwrap_or("远程 GPU");
+                    let default_msg = format!("{gpu_label} 正在分离与高精扒谱...");
                     let msg = if state.message.is_empty() {
-                        "4060 GPU 正在分离与高精扒谱..."
+                        default_msg.as_str()
                     } else {
                         state.message.as_str()
                     };
@@ -647,7 +714,10 @@ where
                     "completed" => {
                         break state
                             .result
-                            .ok_or_else(|| anyhow!("4060 任务完成但未返回乐谱数据"))?;
+                            .ok_or_else(|| anyhow!("远程 GPU 任务完成但未返回乐谱数据"))?;
+                    }
+                    "cancelled" => {
+                        bail!("任务已取消");
                     }
                     "failed" => {
                         bail!(
@@ -655,7 +725,7 @@ where
                             state
                                 .error
                                 .or_else(|| if state.message.is_empty() { None } else { Some(state.message) })
-                                .unwrap_or_else(|| "4060 服务端解析失败".to_string())
+                                .unwrap_or_else(|| "远程 GPU 服务端解析失败".to_string())
                         );
                     }
                     _ => {}
@@ -664,12 +734,12 @@ where
             Err(err) => {
                 consecutive_errors += 1;
                 if consecutive_errors >= 8 {
-                    return Err(err.context("4060 进度轮询连续中断"));
+                    return Err(err.context("远程 GPU 进度轮询连续中断"));
                 }
                 // Keep monotonic `last_emitted_p` instead of jumping to an arbitrary 0.50!
                 emit_progress(
                     last_emitted_p,
-                    &format!("网络波动，正在自动重连 4060（第 {consecutive_errors} 次）..."),
+                    &format!("网络波动，正在自动重连远程 GPU（第 {consecutive_errors} 次）..."),
                 );
                 tokio::time::sleep(Duration::from_millis(1200)).await;
             }
@@ -687,6 +757,9 @@ where
     let main_stems = ["drums", "bass", "guitar", "piano", "vocals", "other"];
     let mut local_paths: HashMap<String, String> = HashMap::new();
     for (idx, &stem_name) in main_stems.iter().enumerate() {
+        if CANCEL_REQUESTED.load(Ordering::SeqCst) {
+            bail!("任务已取消");
+        }
         let pct = (0.75 + 0.12 * ((idx as f32 + 0.5) / main_stems.len() as f32)).max(last_emitted_p);
         last_emitted_p = pct;
         emit_progress(
@@ -768,7 +841,11 @@ where
         bpm: remote_res.bpm,
         beat_offset: remote_res.beat_offset,
         mode: remote_res.mode,
-        accelerator: format!("4060 GPU · {}", remote_res.accelerator),
+        accelerator: if remote_res.accelerator.trim().is_empty() {
+            "远程 GPU".to_string()
+        } else {
+            remote_res.accelerator.clone()
+        },
         stems: StemPaths {
             drums: local_paths.remove("drums").unwrap_or_default(),
             bass: local_paths.remove("bass").unwrap_or_default(),
@@ -801,7 +878,7 @@ where
         .map_err(|e| anyhow!("{e}"))??;
 
     // Reserve 92%..100% for audio playback engine initialization so UI never jumps 100% -> 73%!
-    emit_progress(0.92, "4060 高精分轨已原子缓存，正在初始化播放器音轨...");
+    emit_progress(0.92, "高精分轨已原子缓存，正在初始化播放器音轨...");
     Ok(result)
 }
 

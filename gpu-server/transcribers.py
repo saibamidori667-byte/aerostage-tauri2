@@ -1744,7 +1744,7 @@ def run_wholemix_transcription(
 
     try:
         if mode == "dettato_mix":
-            on_progress(0.50, "阶段 2/4 · 加载整曲多乐器转录模型 Dettato 2.0 (RTX 4060 CUDA)...")
+            on_progress(0.50, "阶段 2/4 · 加载整曲多乐器转录模型 Dettato 2.0 (CUDA GPU)...")
             from dettato import Dettato
 
             model = Dettato.from_pretrained(device)
@@ -1760,7 +1760,7 @@ def run_wholemix_transcription(
                 release_gpu_memory()
 
         elif mode == "yourmt3_mix":
-            on_progress(0.50, "阶段 2/4 · 加载整曲多乐器转录模型 YourMT3+ YPTF.MoE (RTX 4060 CUDA)...")
+            on_progress(0.50, "阶段 2/4 · 加载整曲多乐器转录模型 YourMT3+ YPTF.MoE (CUDA GPU)...")
             import librosa
             from types import MethodType
             from mt3_infer import load_model

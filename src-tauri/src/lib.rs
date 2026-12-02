@@ -599,6 +599,13 @@ async fn analyze_remote_gpu_native(
     res
 }
 
+#[tauri::command]
+async fn cancel_remote_gpu_native() -> Result<bool, String> {
+    remote_gpu::cancel_active_remote_job()
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Clone, Serialize)]
 struct RemoteCacheCheck {
     song_hash: String,
@@ -1534,6 +1541,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             analyze_media_file,
             analyze_remote_gpu_native,
+            cancel_remote_gpu_native,
             probe_media_info,
             prepare_remote_cache_check,
             read_media_binary,
