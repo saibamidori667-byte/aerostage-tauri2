@@ -76,6 +76,10 @@ const state = {
   remoteUrl: savedEngineCfg.remoteUrl || 'http://192.168.1.100:8765',
   remoteToken: savedEngineCfg.remoteToken || '',
   remoteGpuName: savedEngineCfg.remoteGpuName || '',
+  remoteCloudBilled: !!savedEngineCfg.remoteCloudBilled,
+  remoteGpuRatePerSec: Number(savedEngineCfg.remoteGpuRatePerSec || 0),
+  monthlyCreditUsd: Number(savedEngineCfg.monthlyCreditUsd || 30),
+  recentTaskDurations: [],
   remoteStemFormat: savedEngineCfg.remoteStemFormat === 'ogg' ? 'ogg' : 'mp3',
   remoteTranscriptionMode: ['stems_default', 'dettato_mix', 'yourmt3_mix', 'muscriptor_mix'].includes(savedEngineCfg.remoteTranscriptionMode)
     ? savedEngineCfg.remoteTranscriptionMode
@@ -144,6 +148,9 @@ function saveEngineConfig() {
       remoteUrl: state.remoteUrl,
       remoteToken: state.remoteToken,
       remoteGpuName: state.remoteGpuName,
+      remoteCloudBilled: state.remoteCloudBilled,
+      remoteGpuRatePerSec: state.remoteGpuRatePerSec,
+      monthlyCreditUsd: state.monthlyCreditUsd,
       remoteStemFormat: state.remoteStemFormat,
       remoteTranscriptionMode: state.remoteTranscriptionMode,
       localGpuProxy: state.localGpuProxy,
@@ -372,6 +379,11 @@ const els = {
   remoteTranscriptionModeSelect: $('remote-transcription-mode-select'),
   testRemoteBtn: $('test-remote-btn'),
   remoteHealthBox: $('remote-health-box'),
+  cloudBudgetBox: $('cloud-budget-box'),
+  cloudRateText: $('cloud-rate-text'),
+  cloudBudgetText: $('cloud-budget-text'),
+  cloudBudgetBar: $('cloud-budget-bar'),
+  cloudBudgetResetBtn: $('cloud-budget-reset-btn'),
   local4060HostBox: $('local-4060-host-box'),
   local4060Badge: $('local-4060-badge'),
   localGpuProxyInput: $('local-gpu-proxy-input'),
@@ -422,6 +434,9 @@ const els = {
   analyzePct: $('analyze-pct'),
   analyzeOverallSub: $('analyze-overall-sub'),
   analyzeElapsed: $('analyze-elapsed'),
+  analyzeEta: $('analyze-eta'),
+  analyzeCostSep: $('analyze-cost-sep'),
+  analyzeCost: $('analyze-cost'),
   analyzeHeartbeat: $('analyze-heartbeat'),
   analyzeStages: $('analyze-stages'),
   analyzeStepLabel: $('analyze-step-label'),
@@ -643,6 +658,150 @@ function renderAnalyzeStagePills(activeStage) {
   });
 }
 
+const CLOUD_USAGE_STORAGE_KEY = 'aerostage_cloud_usage_v1';
+
+function _currentMonthKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function loadCloudUsage() {
+  const curMonth = _currentMonthKey();
+  try {
+    const raw = JSON.parse(localStorage.getItem(CLOUD_USAGE_STORAGE_KEY) || '{}');
+    if (raw && raw.month === curMonth) {
+      return {
+        month: curMonth,
+        totalCostUsd: Number(raw.totalCostUsd || 0),
+        totalGpuSec: Number(raw.totalGpuSec || 0),
+        songCount: Number(raw.songCount || 0)
+      };
+    }
+  } catch (_) {}
+  return { month: curMonth, totalCostUsd: 0, totalGpuSec: 0, songCount: 0 };
+}
+
+function saveCloudUsage(usage) {
+  try {
+    localStorage.setItem(CLOUD_USAGE_STORAGE_KEY, JSON.stringify(usage));
+  } catch (_) {}
+}
+
+function recordCloudUsage(gpuSec, costUsd) {
+  const u = loadCloudUsage();
+  u.totalGpuSec += Math.max(0, Number(gpuSec || 0));
+  u.totalCostUsd += Math.max(0, Number(costUsd || 0));
+  u.songCount += 1;
+  saveCloudUsage(u);
+  renderCloudBudgetUI();
+}
+
+function resetCloudUsage() {
+  saveCloudUsage({ month: _currentMonthKey(), totalCostUsd: 0, totalGpuSec: 0, songCount: 0 });
+  renderCloudBudgetUI();
+  showToast('已重置本月云端消耗估算统计');
+}
+
+function isCloudBilledEndpoint(url = state.remoteUrl) {
+  if (state.computeMode !== 'remote_gpu') return false;
+  if (/modal\.run/i.test(String(url || ''))) return true;
+  return !!state.remoteCloudBilled && !/^https?:\/\/(127\.0\.0\.1|localhost|192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(String(url || ''));
+}
+
+function getEstimatedGpuRatePerSec() {
+  if (Number(state.remoteGpuRatePerSec) > 0) return Number(state.remoteGpuRatePerSec);
+  const g = String(state.remoteGpuName || '').toUpperCase();
+  if (g.includes('A100')) return 0.000671;
+  if (g.includes('A10')) return 0.000394;
+  if (g.includes('T4')) return 0.000252;
+  return 0.000310; // L4 + 4vCPU + 16GiB RAM
+}
+
+function getDefaultTaskDurationSec() {
+  if (state.recentTaskDurations && state.recentTaskDurations.length > 0) {
+    const avg = state.recentTaskDurations.reduce((a, b) => a + b, 0) / state.recentTaskDurations.length;
+    return Math.max(15, Math.round(avg));
+  }
+  if (state.computeMode !== 'remote_gpu') return 75;
+  if (state.remoteTranscriptionMode === 'yourmt3_mix') return 65;
+  if (state.remoteTranscriptionMode === 'dettato_mix') return 55;
+  return 95;
+}
+
+function recordTaskDuration(sec) {
+  const s = Number(sec);
+  if (!Number.isFinite(s) || s < 3 || s > 1800) return;
+  state.recentTaskDurations = [...(state.recentTaskDurations || []).slice(-7), s];
+}
+
+function formatDurationShort(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m === 0) return `${r}s`;
+  return `${m}:${r < 10 ? '0' : ''}${r}`;
+}
+
+function formatUsd(val) {
+  const n = Math.max(0, Number(val || 0));
+  if (n >= 1) return `$${n.toFixed(2)}`;
+  return `$${n.toFixed(3)}`;
+}
+
+function renderCloudBudgetUI() {
+  if (!els.cloudBudgetBox) return;
+  const show = state.computeMode === 'remote_gpu' && isCloudBilledEndpoint(state.remoteUrl);
+  els.cloudBudgetBox.classList.toggle('hidden', !show);
+  if (!show) return;
+  const rate = getEstimatedGpuRatePerSec();
+  const credit = Number(state.monthlyCreditUsd || 30);
+  const usage = loadCloudUsage();
+  const remaining = Math.max(0, credit - usage.totalCostUsd);
+  const pct = Math.max(0, Math.min(100, (usage.totalCostUsd / Math.max(1, credit)) * 100));
+  const gpuShort = getRemoteGpuDisplayName();
+  const estPerSong = rate * getDefaultTaskDurationSec();
+  if (els.cloudRateText) {
+    els.cloudRateText.textContent = `${gpuShort} 约 ${formatUsd(estPerSong)}/首（${(rate * 3600).toFixed(2)} $/h）`;
+  }
+  if (els.cloudBudgetText) {
+    els.cloudBudgetText.textContent = `本月估算消耗 ${formatUsd(usage.totalCostUsd)} / $${credit.toFixed(2)}（${usage.songCount} 首）· 剩余约 ${formatUsd(remaining)}`;
+  }
+  if (els.cloudBudgetBar) {
+    els.cloudBudgetBar.style.width = `${pct.toFixed(1)}%`;
+  }
+}
+
+let analyzeEtaSec = null;
+let analyzeLastPct = 0;
+let analyzeServerCostUsd = null;
+
+function refreshAnalyzeTelemetry(pctOverride = null) {
+  const elapsedSec = analyzeStartMs > 0 ? Math.max(0, (performance.now() - analyzeStartMs) / 1000) : 0;
+  const pct = pctOverride !== null ? pctOverride : analyzeLastPct;
+  if (els.analyzeEta) {
+    if (pct >= 98) {
+      els.analyzeEta.textContent = '即将完成';
+    } else if (analyzeEtaSec !== null) {
+      els.analyzeEta.textContent = `预计剩余 ~${formatDurationShort(analyzeEtaSec)}`;
+    } else {
+      els.analyzeEta.textContent = '正在估算剩余时长...';
+    }
+  }
+  const showCost = state.computeMode === 'remote_gpu' && isCloudBilledEndpoint(state.remoteUrl);
+  if (els.analyzeCostSep) els.analyzeCostSep.classList.toggle('hidden', !showCost);
+  if (els.analyzeCost) {
+    els.analyzeCost.classList.toggle('hidden', !showCost);
+    if (showCost) {
+      const rate = getEstimatedGpuRatePerSec();
+      const remSec = analyzeEtaSec !== null ? analyzeEtaSec : Math.max(10, getDefaultTaskDurationSec() - elapsedSec);
+      const estTotalCost = Math.max(analyzeServerCostUsd || 0, (elapsedSec + remSec) * rate);
+      els.analyzeCost.textContent = analyzeServerCostUsd !== null
+        ? `已用 ${formatUsd(analyzeServerCostUsd)} / 预计 ~${formatUsd(estTotalCost)}`
+        : `预计消耗 ~${formatUsd(estTotalCost)}`;
+    }
+  }
+}
+
 function updateAnalyzeProgress(pct, desc = null, meta = {}) {
   const res = progressTracker.apply({
     taskId: meta.taskId || null,
@@ -666,6 +825,20 @@ function updateAnalyzeProgress(pct, desc = null, meta = {}) {
   if (els.analyzeStepPct) els.analyzeStepPct.textContent = `${stepPct}%`;
   if (els.analyzeStepBar) els.analyzeStepBar.style.width = `${stepPct}%`;
   renderAnalyzeStagePills(stage);
+
+  analyzeLastPct = safePct;
+  if (meta.serverCostUsd !== undefined && meta.serverCostUsd !== null && Number.isFinite(Number(meta.serverCostUsd))) {
+    analyzeServerCostUsd = Number(meta.serverCostUsd);
+  }
+  const elapsedSec = analyzeStartMs > 0 ? Math.max(0, (performance.now() - analyzeStartMs) / 1000) : 0;
+  if (safePct >= 12 && safePct < 99 && elapsedSec >= 4) {
+    const rawRem = Math.max(1, Math.min(900, (elapsedSec * (100 - safePct)) / safePct));
+    analyzeEtaSec = analyzeEtaSec === null ? rawRem : (analyzeEtaSec * 0.72 + rawRem * 0.28);
+  } else if (safePct >= 99) {
+    analyzeEtaSec = 1;
+  }
+  refreshAnalyzeTelemetry(safePct);
+
   if (state.activeQueueTaskId) {
     const qItem = state.taskQueue.find((t) => t.id === state.activeQueueTaskId);
     if (qItem && qItem.status === 'running') {
@@ -685,6 +858,9 @@ function showAnalyzeOverlay(title, desc, pct = 4, stage = 'prepare_decode') {
   }
   els.analyzeTitle.textContent = title;
   analyzeStartMs = performance.now();
+  analyzeEtaSec = null;
+  analyzeLastPct = pct;
+  analyzeServerCostUsd = null;
   if (els.analyzeElapsed) els.analyzeElapsed.textContent = '已用 0:00';
   if (els.analyzeHeartbeat) els.analyzeHeartbeat.textContent = '实时运行中';
   updateAnalyzeProgress(pct, desc, { taskId, stage });
@@ -700,6 +876,10 @@ function showAnalyzeOverlay(title, desc, pct = 4, stage = 'prepare_decode') {
     if (els.analyzeElapsed) {
       els.analyzeElapsed.textContent = `已用 ${m}:${r < 10 ? '0' : ''}${r}`;
     }
+    if (analyzeEtaSec !== null && analyzeEtaSec > 1) {
+      analyzeEtaSec = Math.max(1, analyzeEtaSec - 0.5);
+    }
+    refreshAnalyzeTelemetry();
     dotPhase = (dotPhase + 1) % 4;
     if (els.analyzeHeartbeat) {
       els.analyzeHeartbeat.textContent = `实时运行中${'.'.repeat(dotPhase)}`;
@@ -2517,6 +2697,7 @@ function syncEngineModeUI() {
   els.thermalSelect.value = state.thermalMode;
   if (els.guitarToneSelect) els.guitarToneSelect.value = state.guitarTone;
   if (els.bassToneSelect) els.bassToneSelect.value = state.bassTone;
+  renderCloudBudgetUI();
 }
 
 function syncLocal4060AutoStopUI() {
@@ -2593,6 +2774,9 @@ async function testRemoteGpuConnection() {
     const rtt = Math.round(performance.now() - t0);
     const gpuName = info.gpu_name || (info.cuda_available ? 'CUDA GPU' : 'CPU 模式');
     state.remoteGpuName = formatShortGpuName(gpuName) || gpuName;
+    state.remoteCloudBilled = !!info.is_cloud_billed;
+    if (Number(info.gpu_rate_per_sec) > 0) state.remoteGpuRatePerSec = Number(info.gpu_rate_per_sec);
+    if (Number(info.monthly_credit_usd) > 0) state.monthlyCreditUsd = Number(info.monthly_credit_usd);
     saveEngineConfig();
     syncEngineModeUI();
     const vramStr = info.vram_total_gb ? `${Number(info.vram_total_gb).toFixed(1)} GB 显存` : '';
@@ -2661,6 +2845,7 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title, 
         'prepare_upload'
       );
 
+      const tNativeStart = performance.now();
       const committed = await window.__TAURI__.core.invoke('analyze_remote_gpu_native', {
         filePath: targetPath,
         baseUrl,
@@ -2670,6 +2855,14 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title, 
         displayTitle: cleanTitle,
         taskId
       });
+      const nativeElapsedSec = Math.max(1, (performance.now() - tNativeStart) / 1000);
+      recordTaskDuration(nativeElapsedSec);
+      let costTag = '';
+      if (isCloudBilledEndpoint(baseUrl)) {
+        const estCost = nativeElapsedSec * getEstimatedGpuRatePerSec();
+        recordCloudUsage(nativeElapsedSec, estCost);
+        costTag = ` · 估算消耗 ~${formatUsd(estCost)}`;
+      }
       if (autoApply) {
         await applyTauriAnalysisResult(committed);
         hideAnalyzeOverlay();
@@ -2677,7 +2870,7 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title, 
         await refreshRuntimeAndCacheUI();
       }
       const doneGpu = formatShortGpuName(committed.accelerator) || getRemoteGpuDisplayName();
-      showToast(`${doneGpu} 高精解析完成并已离线缓存：${decodeDisplayTitle(committed.title)}（${Math.round(committed.bpm)} BPM）`, 4600);
+      showToast(`${doneGpu} 高精解析完成并已离线缓存：${decodeDisplayTitle(committed.title)}（${Math.round(committed.bpm)} BPM${costTag}）`, 4600);
       return committed;
     }
 
@@ -2790,6 +2983,9 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title, 
           syncEngineModeUI();
         }
       }
+      if (Number(job.gpu_rate_per_sec) > 0) {
+        state.remoteGpuRatePerSec = Number(job.gpu_rate_per_sec);
+      }
       const pct = Math.max(0, Math.min(1, Number(job.progress || 0)));
       if (pct !== lastPct) {
         lastPct = pct;
@@ -2799,13 +2995,20 @@ async function runRemoteGpuAnalysis({ targetPath, browserFile, baseName, title, 
       updateAnalyzeProgress(Math.round(mappedP * 100), job.message || null, {
         taskId: fallbackTaskId,
         stage: job.stage || null,
-        seq: job.seq || null
+        seq: job.seq || null,
+        serverCostUsd: job.estimated_cost_usd
       });
       updateAnalysisKeepAlive(job.message || `${getRemoteGpuDisplayName()} 解析中...`, mappedP);
 
       if (job.status === 'completed' && job.result) {
         jobResult = job.result;
         if (job.stem_format) stemExt = job.stem_format;
+        const gpuSec = Number(jobResult.billing_estimate?.gpu_seconds || jobResult.stage_timings?.total_s || (Date.now() - pollStart) / 1000);
+        recordTaskDuration(gpuSec);
+        if (isCloudBilledEndpoint(baseUrl)) {
+          const finalCost = Number(job.estimated_cost_usd || jobResult.billing_estimate?.estimated_cost_usd || (gpuSec * getEstimatedGpuRatePerSec()));
+          recordCloudUsage(gpuSec, finalCost);
+        }
         break;
       }
       if (job.status === 'cancelled') {
@@ -3264,6 +3467,12 @@ function renderQueueUI() {
   const q = state.taskQueue || [];
   const pendingOrRunning = q.filter((t) => t.status === 'pending' || t.status === 'running');
   const active = q.find((t) => t.id === state.activeQueueTaskId);
+  const pendingCount = q.filter((t) => t.status === 'pending').length;
+  const perPendingSec = getDefaultTaskDurationSec();
+  const activeRemSec = active ? Math.max(5, analyzeEtaSec !== null ? analyzeEtaSec : perPendingSec * (1 - (active.progress || 0) / 100)) : 0;
+  const totalRemSec = Math.round(activeRemSec + pendingCount * perPendingSec);
+  const cloudBilled = isCloudBilledEndpoint(state.remoteUrl);
+  const totalRemCostUsd = cloudBilled ? totalRemSec * getEstimatedGpuRatePerSec() : 0;
 
   if (els.queueBtn) {
     if (q.length === 0) {
@@ -3275,7 +3484,8 @@ function renderQueueUI() {
         const idx = active ? q.indexOf(active) + 1 : doneCount + 1;
         els.queueBtnDot?.classList.add('animate-pulse', 'bg-fuchsia-400');
         els.queueBtnDot?.classList.remove('bg-emerald-400');
-        if (els.queueBtnLabel) els.queueBtnLabel.textContent = `队列 ${idx}/${q.length}${active ? ` · ${active.progress}%` : ''}`;
+        const etaTag = totalRemSec > 0 ? ` · ~${formatDurationShort(totalRemSec)}` : '';
+        if (els.queueBtnLabel) els.queueBtnLabel.textContent = `队列 ${idx}/${q.length}${etaTag}`;
       } else {
         els.queueBtnDot?.classList.remove('animate-pulse', 'bg-fuchsia-400');
         els.queueBtnDot?.classList.add('bg-emerald-400');
@@ -3285,10 +3495,10 @@ function renderQueueUI() {
   }
 
   if (els.analyzeQueueInfo) {
-    const waitingCount = q.filter((t) => t.status === 'pending').length;
-    if (waitingCount > 0) {
+    if (pendingCount > 0) {
       els.analyzeQueueInfo.classList.remove('hidden');
-      els.analyzeQueueInfo.textContent = `队列中还有 ${waitingCount} 首等待自动解析`;
+      const extraCost = cloudBilled ? ` · 队列总预计 ~${formatUsd(totalRemCostUsd)}` : '';
+      els.analyzeQueueInfo.textContent = `队列中还有 ${pendingCount} 首等待 · 全部预计剩余 ~${formatDurationShort(totalRemSec)}${extraCost}`;
     } else {
       els.analyzeQueueInfo.classList.add('hidden');
     }
@@ -3303,8 +3513,13 @@ function renderQueueUI() {
 
   if (els.queueSummary) {
     const done = q.filter((t) => t.status === 'completed').length;
-    const wait = q.filter((t) => t.status === 'pending' || t.status === 'running').length;
-    els.queueSummary.textContent = `共 ${q.length} 首 · 进行/等待 ${wait} · 已完成 ${done}`;
+    const wait = pendingOrRunning.length;
+    if (wait > 0) {
+      const costPart = cloudBilled ? ` · 预计消耗 ~${formatUsd(totalRemCostUsd)}` : '';
+      els.queueSummary.textContent = `共 ${q.length} 首 · 剩余 ${wait} 首 · 预计总剩余 ~${formatDurationShort(totalRemSec)}${costPart}`;
+    } else {
+      els.queueSummary.textContent = `共 ${q.length} 首 · 已全部完成 (${done}/${q.length})`;
+    }
   }
 
   els.queueList.innerHTML = q.map((t) => {
@@ -3451,6 +3666,7 @@ async function processNextQueueItem() {
       next.status = 'running';
       next.progress = 2;
       next.message = '正在启动解析...';
+      const itemStartMs = performance.now();
       renderQueueUI();
 
       const autoApply = !loadedAnyInBatch && !state.playing;
@@ -3464,9 +3680,13 @@ async function processNextQueueItem() {
         if (next.status === 'cancelled') {
           next.message = '任务已取消';
         } else {
+          const itemSec = Math.max(1, Math.round((performance.now() - itemStartMs) / 1000));
+          const itemCostTag = isCloudBilledEndpoint(state.remoteUrl)
+            ? ` · 估算 ~${formatUsd(itemSec * getEstimatedGpuRatePerSec())}`
+            : '';
           next.status = 'completed';
           next.progress = 100;
-          next.message = '解析完成并已离线缓存';
+          next.message = `解析完成（用时 ${formatDurationShort(itemSec)}${itemCostTag}）`;
           if (res && res.song_hash) next.songHash = res.song_hash;
           else if (res && res.title) next.sessionEntry = res;
           if (autoApply) loadedAnyInBatch = true;
@@ -4737,6 +4957,9 @@ if (els.remoteTranscriptionModeSelect) {
   });
 }
 els.testRemoteBtn.addEventListener('click', testRemoteGpuConnection);
+if (els.cloudBudgetResetBtn) {
+  els.cloudBudgetResetBtn.addEventListener('click', resetCloudUsage);
+}
 
 // Desktop-only One-Click Local RTX 4060 Deploy / Start / Stop
 if (els.localGpuProxyInput) {
@@ -5325,11 +5548,12 @@ if (state.computeMode === 'remote_gpu' && normalizeRemoteUrl(state.remoteUrl)) {
     .then((info) => {
       if (info && info.gpu_name) {
         const short = formatShortGpuName(info.gpu_name);
-        if (short) {
-          state.remoteGpuName = short;
-          saveEngineConfig();
-          syncEngineModeUI();
-        }
+        if (short) state.remoteGpuName = short;
+        if (info.is_cloud_billed !== undefined) state.remoteCloudBilled = !!info.is_cloud_billed;
+        if (Number(info.gpu_rate_per_sec) > 0) state.remoteGpuRatePerSec = Number(info.gpu_rate_per_sec);
+        if (Number(info.monthly_credit_usd) > 0) state.monthlyCreditUsd = Number(info.monthly_credit_usd);
+        saveEngineConfig();
+        syncEngineModeUI();
       }
     })
     .catch(() => {});

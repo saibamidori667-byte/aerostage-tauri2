@@ -265,6 +265,21 @@
               填写局域网或云端 GPU 服务地址后点击「测试连接」检查实际显卡型号与模型就绪状态。解析完成后将自动原子回存至离线缓存，断网也可秒播。
             </div>
 
+            <!-- Modal Cloud Credit & Cost Estimator (auto-shown for Modal/cloud endpoints) -->
+            <div id="cloud-budget-box" class="hidden rounded-lg bg-slate-950/75 border border-amber-500/30 px-2.5 py-2 space-y-1.5 text-[11px]">
+              <div class="flex items-center justify-between gap-2">
+                <span id="cloud-rate-text" class="text-amber-200 font-medium truncate">云端按秒计费估算</span>
+                <button id="cloud-budget-reset-btn" type="button" class="pill-btn text-[10px] px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 shrink-0 cursor-pointer">
+                  重置统计
+                </button>
+              </div>
+              <div id="cloud-budget-text" class="text-[10px] font-mono text-slate-200">本月估算消耗 $0.000 / $30.00 · 剩余约 $30.00</div>
+              <div class="w-full h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                <div id="cloud-budget-bar" class="h-full bg-gradient-to-r from-emerald-400 via-amber-400 to-rose-400 transition-all duration-300" style="width: 0%"></div>
+              </div>
+              <div class="text-[10px] text-slate-400">本地估算（不含 45s 缩容缓冲与下载带宽，实际以 Modal 账单为准）</div>
+            </div>
+
             <!-- Desktop-Only One-Click Local GPU Host Manager (auto-hidden on Android/Web) -->
             <div id="local-4060-host-box" class="hidden rounded-xl border border-violet-500/35 bg-slate-950/70 p-2.5 space-y-2">
               <div class="flex items-center justify-between gap-2">
@@ -505,8 +520,12 @@
         <div class="w-9 h-9 rounded-full border-2 border-cyan-400 border-t-transparent animate-spin shrink-0"></div>
         <div class="min-w-0 flex-1 text-left">
           <div id="analyze-title" class="text-sm font-semibold text-white truncate">正在提取音轨与 9 乐器音符...</div>
-          <div class="flex items-center gap-2 mt-0.5 text-[11px] font-mono text-slate-400">
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5 text-[11px] font-mono text-slate-400">
             <span id="analyze-elapsed">已用 0:00</span>
+            <span class="text-slate-600">·</span>
+            <span id="analyze-eta" class="text-cyan-300">预计剩余 --</span>
+            <span id="analyze-cost-sep" class="hidden text-slate-600">·</span>
+            <span id="analyze-cost" class="hidden text-amber-300">预计消耗 ~$0.000</span>
             <span class="text-slate-600">·</span>
             <span id="analyze-heartbeat" class="text-emerald-300">实时运行中</span>
           </div>

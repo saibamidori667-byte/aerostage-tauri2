@@ -194,6 +194,21 @@ class _JobCancelled(Exception):
     pass
 
 
+def _modal_rate_per_sec(gpu_name: str) -> float:
+    """Modal published active rate ($/s) for GPU + 4 vCPU + 16 GiB RAM."""
+    overhead = 0.00008792  # 4 * $0.0000131 + 16 * $0.00000222
+    up = (gpu_name or "").upper()
+    if "A100" in up:
+        return 0.000583 + overhead
+    if "A10" in up:
+        return 0.000306 + overhead
+    if "T4" in up:
+        return 0.000164 + overhead
+    if "L4" in up:
+        return 0.000222 + overhead
+    return 0.000222 + overhead
+
+
 # -----------------------------------------------------------------------------
 # GPU Worker Function (L4 preferred, automatic fallback to A10/A10G, scales to 0)
 # -----------------------------------------------------------------------------
@@ -242,10 +257,13 @@ def run_analysis_gpu(
         release_fn = release_gpu_memory
         gpu_info = detect_gpu_info()
         actual_gpu = gpu_info.get("gpu_name") or ("CUDA GPU" if gpu_info.get("cuda_available") else "CPU")
+        gpu_started_at = time.time()
+        rate_per_sec = _modal_rate_per_sec(actual_gpu)
         try:
             job_store["__runtime_gpu__"] = {
                 "gpu_name": actual_gpu,
                 "vram_total_gb": float(gpu_info.get("vram_total_gb") or 24.0),
+                "gpu_rate_per_sec": round(rate_per_sec, 6),
                 "updated_at": time.time(),
             }
         except Exception as exc:
@@ -317,6 +335,9 @@ def run_analysis_gpu(
                 "message": j.message,
                 "stem_format": j.stem_format,
                 "gpu_name": actual_gpu,
+                "gpu_started_at": gpu_started_at,
+                "gpu_rate_per_sec": round(rate_per_sec, 6),
+                "estimated_cost_usd": round(max(0.0, time.time() - gpu_started_at) * rate_per_sec, 5),
                 "result": None,
                 "has_result_file": False,
                 "error": j.error,
@@ -328,6 +349,16 @@ def run_analysis_gpu(
         srv._process_job_sync(job, input_path, on_progress=lambda j: sync_progress(j, force=False))
         if isinstance(job_store.get(job_id), dict) and job_store[job_id].get("status") == "cancelled":
             raise _JobCancelled("任务已取消")
+
+        elapsed_gpu_s = max(0.0, time.time() - gpu_started_at)
+        est_cost = round(elapsed_gpu_s * rate_per_sec, 5)
+        if isinstance(job.result, dict):
+            job.result["billing_estimate"] = {
+                "gpu_name": actual_gpu,
+                "gpu_seconds": round(elapsed_gpu_s, 2),
+                "rate_per_sec": round(rate_per_sec, 6),
+                "estimated_cost_usd": est_cost,
+            }
 
         job.status = "completed"
         result_file = work_dir / "result.json"
@@ -348,6 +379,9 @@ def run_analysis_gpu(
             "message": job.message,
             "stem_format": job.stem_format,
             "gpu_name": actual_gpu,
+            "gpu_started_at": gpu_started_at,
+            "gpu_rate_per_sec": round(rate_per_sec, 6),
+            "estimated_cost_usd": est_cost,
             "result": None,
             "has_result_file": True,
             "error": None,
@@ -544,6 +578,9 @@ def web_app():
             "vram_allocated_gb": 0.0,
             "fp16": True,
             "max_concurrency": 2,
+            "is_cloud_billed": True,
+            "gpu_rate_per_sec": round(_modal_rate_per_sec(gpu_name), 6),
+            "monthly_credit_usd": 30.0,
             "separator_model": "BS-RoFormer-SW",
             "separator_tier": "SOTA",
             "drum_separator_model": "DrumSep",
